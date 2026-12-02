@@ -12,7 +12,7 @@ env:
 jobs:
   check-macos:
     name: Build & Test (macOS)
-    runs-on: macos-latest
+    runs-on: macos-15
     # cmake and Xcode Command Line Tools are preinstalled on GitHub macOS
     # runners; audio uses CoreAudio and fonts use CoreText (no PipeWire/ALSA).
     timeout-minutes: 30
