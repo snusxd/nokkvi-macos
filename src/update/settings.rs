@@ -95,6 +95,7 @@ impl Nokkvi {
             seekbar_style: crate::theme::seekbar_style().as_label().into(),
             mini_player_seekbar_style: crate::theme::mini_player_seekbar_style().as_label().into(),
             slot_text_links: crate::theme::is_slot_text_links(),
+            number_keys_follow_tab_order: self.settings.number_keys_follow_tab_order,
             scrollbar_visibility: crate::theme::scrollbar_visibility().as_label().into(),
             icon_set: crate::theme::icon_set().as_label().into(),
             font_size_px: i64::from(crate::theme::font_size_px()),
@@ -193,6 +194,7 @@ impl Nokkvi {
             rating_reminder_enabled: self.settings.rating_reminder_enabled,
             rating_change_notification_enabled: self.settings.rating_change_notification_enabled,
             love_change_notification_enabled: self.settings.love_change_notification_enabled,
+            song_change_notification: self.settings.song_change_notification.as_label().into(),
             rating_reminder_trigger: self.settings.rating_reminder_trigger.as_label().into(),
             rating_reminder_percent: i64::from(self.settings.rating_reminder_percent),
             server_player_override: self.server_player_override.clone(),
@@ -206,6 +208,7 @@ impl Nokkvi {
             theme_file,
             active_theme_stem,
             hotkey_config: self.hotkey_config.clone(),
+            tab_numbers: self.tab_numbers(),
             is_light_mode: crate::theme::is_light_mode(),
             rounded_mode: crate::theme::rounded_mode(),
             opacity_gradient: crate::theme::is_opacity_gradient(),
@@ -439,6 +442,10 @@ impl Nokkvi {
             }
             crate::views::SettingsAction::OpenResetHotkeysDialog => {
                 self.text_input_dialog.open_reset_hotkeys_confirmation();
+                Task::none()
+            }
+            crate::views::SettingsAction::ResetTabOrder => {
+                self.handle_reset_nav_tab_order();
                 Task::none()
             }
             crate::views::SettingsAction::OpenDefaultPlaylistPicker => {
@@ -1076,7 +1083,7 @@ impl Nokkvi {
         // `update/components.rs`. Logout is silent (user took the action,
         // no toast); the helper handles the engine-stop Task + redb
         // session clear + storage caching for re-login.
-        let teardown = self.reset_session_state();
+        let teardown = self.reset_session_state(crate::update::components::SessionEnd::Ended);
         Task::batch([revoke, teardown])
     }
 }

@@ -20,7 +20,7 @@ use tracing::warn;
 use super::{KEY_QUEUE_ORDER, KEY_QUEUE_SONGS};
 use crate::{
     services::{
-        state_storage::StateStorage,
+        state_storage::{StateStorage, StorageTxn},
         storage_keys::{ACTIVE_LIBRARY_IDS, QUEUE_OWNER, QUEUE_SLOT_PREFIX},
     },
     types::{active_playlist::ActivePlaylistRecord, queue::Queue},
@@ -30,7 +30,7 @@ use crate::{
 /// never appears in a URL or a Navidrome username, so `server + user` pairs
 /// cannot collide the way a `/` join of `http://x/a` + `b` and `http://x` +
 /// `a/b` would.
-const SEP: char = '\u{1f}';
+pub(crate) const SEP: char = '\u{1f}';
 
 /// The form of a server URL that keys per-server storage: the session's queue
 /// owner and the waveform cache directory. Scheme and host are lowercased by
@@ -269,6 +269,34 @@ pub fn claim(
     Ok(QueueClaim::Replaced { playlist, restored })
 }
 
+/// The `(server URL, username)` pairs that have a queue in storage: the live
+/// queue's owner first, then every parked queue's, in key order. Both halves
+/// are in their key form (the URL normalized, the username lowercased). The
+/// saved-account list starts from these the first time it is read
+/// (`crate::accounts`).
+pub(crate) fn known_owners(txn: &StorageTxn<'_, '_>) -> Result<Vec<(String, String)>> {
+    let mut owners: Vec<(String, String)> = Vec::new();
+    let mut note = |owner_key: &str| {
+        if let Some((server, user)) = owner_key.split_once(SEP)
+            && !server.is_empty()
+            && !user.is_empty()
+            && !owners.iter().any(|(s, u)| s == server && u == user)
+        {
+            owners.push((server.to_owned(), user.to_owned()));
+        }
+    };
+    if let Some(live) = txn.get_json::<String>(QUEUE_OWNER)? {
+        note(&live);
+    }
+    let prefix = format!("{QUEUE_SLOT_PREFIX}{SEP}");
+    for key in txn.keys_with_prefix(&prefix)? {
+        if let Some((owner_key, _part)) = key[prefix.len()..].rsplit_once(SEP) {
+            note(owner_key);
+        }
+    }
+    Ok(owners)
+}
+
 /// The owner key stamped on the live queue, if any.
 fn live_owner(storage: &StateStorage) -> Result<Option<String>> {
     storage.load::<String>(QUEUE_OWNER)
@@ -319,6 +347,31 @@ mod tests {
             claim(storage, owner, None, LegacyVerdict::Belongs).expect("claim"),
             QueueClaim::Kept
         );
+    }
+
+    /// A session's queue outlives it in memory (an iced task still holding
+    /// the old backend). Once the teardown has retired that session's storage
+    /// view, its late save fails instead of putting the old account's rows
+    /// under the next account's keys.
+    #[test]
+    fn a_retired_sessions_late_queue_save_leaves_the_next_sessions_queue() {
+        let (root, _dir) = storage();
+        let old_view = root.session_view();
+        let mut old_queue = QueueManager::new(old_view.clone()).expect("queue manager");
+        let _ = old_queue.set_queue(vec![make_test_song("a1"), make_test_song("a2")], Some(0));
+        stamp(&root, &local());
+
+        // The switch: the old session is retired, the next one claims and
+        // fills its own queue.
+        old_view.retire();
+        let next_view = root.session_view();
+        claim(&next_view, &demo(), None, LegacyVerdict::Unknown).expect("claim");
+        save_live_queue(&next_view, &["b1"]);
+
+        // The old session's straggler lands now.
+        let _ = old_queue.set_queue(vec![make_test_song("a3")], Some(0));
+
+        assert_eq!(live_ids(&root), vec!["b1"]);
     }
 
     /// The exact keys, since the waveform cache's directory names hash them:

@@ -10,7 +10,7 @@ mod queue;
 mod star_rating;
 
 use iced::Task;
-use nokkvi_data::types::info_modal::InfoModalItem;
+use nokkvi_data::types::{hotkey_config::HotkeyAction, info_modal::InfoModalItem};
 pub(in crate::update) use star_rating::CenterItem;
 use tracing::{debug, trace};
 
@@ -333,6 +333,7 @@ impl Nokkvi {
             HotkeyMessage::MoveTrackDown => self.handle_move_track(false),
             HotkeyMessage::GetInfo => self.handle_get_info(),
             HotkeyMessage::SimilarArtists => self.handle_similar_artists_hotkey(),
+            HotkeyMessage::InstantMix => self.handle_instant_mix_hotkey(),
             HotkeyMessage::FindSimilar => self.handle_find_similar_for_playing_track(),
             HotkeyMessage::FindTopSongs => self.handle_find_top_songs_for_playing_track(),
             HotkeyMessage::EditValue(up) => self.handle_edit_value(up),
@@ -496,6 +497,13 @@ impl Nokkvi {
 
         // --- Editing mode: a value/name input is focused ------------------
         if mode == crate::state::FormMode::Editing {
+            // Ctrl+Enter: commit the cell, then preview. Ahead of the captured
+            // split: the edit bar's fields leave Enter uncaptured.
+            if named == Some(Named::Enter) && modifiers.control() {
+                let commit = self.update(Message::RulesEditor(R::CommitEditing));
+                let preview = self.update(Message::RulesEditor(R::Preview));
+                return Some(Task::batch([commit, preview]));
+            }
             if captured {
                 return match named {
                     // Escape reverts the CELL only — never the session.
@@ -542,6 +550,12 @@ impl Nokkvi {
                     Some(self.update(Message::RulesEditor(R::SwitchPane)))
                 }
                 Some(Named::Tab) => Some(self.update(Message::RulesEditor(R::StepCell))),
+                // A value cell's `on_submit` committed this Ctrl+Enter (its
+                // CommitEditing runs before the raw event), so the field is
+                // gone: it is the preview key, never typing to adopt.
+                Some(Named::Enter) if modifiers.control() => {
+                    Some(self.update(Message::RulesEditor(R::Preview)))
+                }
                 _ => {
                     // Snapshot the edit-bar text so a later Escape can revert
                     // the cell. Best-effort on this path: the click focused the
@@ -796,6 +810,21 @@ impl Nokkvi {
             iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab)
         );
 
+        // The EQ modal's band table (Parametric view, modal on top) moves
+        // between its fields on Tab / Shift+Tab and nudges the focused one on
+        // Up / Down. Ahead of the text-field guard below, because a focused
+        // field captures the arrows. The table asks which field has focus:
+        // with none, Tab lands on the first field and the arrows do nothing.
+        if let Some(table_key) = self.eq_table_key(&key, modifiers) {
+            return Self::eq_table_key_task(table_key);
+        }
+        // Its AutoEq panel moves the highlight on Up / Down from the search
+        // field (which captures the arrows), and takes an Enter no field
+        // took (`eq_autoeq_key`).
+        if let Some(panel_key) = self.eq_autoeq_key(&key, modifiers, status) {
+            return self.handle_eq_modal(crate::widgets::EqModalMessage::AutoEq(panel_key));
+        }
+
         // When a widget (e.g. text_input search bar) has captured the
         // key event, suppress hotkey dispatch to avoid triggering actions
         // while the user is typing. Exceptions:
@@ -829,8 +858,7 @@ impl Nokkvi {
 
         // Look up the key event against the user's hotkey config once — reused
         // by the modal-open guard below and the final dispatch.
-        let resolved_action =
-            crate::hotkeys::resolve_action(&key, unnamed, modifiers, &self.hotkey_config);
+        let resolved_action = self.resolve_hotkey(&key, unnamed, modifiers);
         let resolved = resolved_action.map(crate::hotkeys::action_to_message);
 
         // The modal on top owns the keyboard (`ActiveModal::STACK`). One
@@ -967,6 +995,25 @@ impl Nokkvi {
             Some(msg) => self.update(msg),
             None => Task::none(),
         }
+    }
+
+    /// The action a key press fires: its binding, then the tab order while
+    /// Number Keys Follow Tab Order is on.
+    fn resolve_hotkey(
+        &self,
+        key: &iced::keyboard::Key,
+        unnamed: Option<u32>,
+        modifiers: iced::keyboard::Modifiers,
+    ) -> Option<HotkeyAction> {
+        let bound = crate::hotkeys::resolve_action(key, unnamed, modifiers, &self.hotkey_config);
+        let Some(order) = self.tab_numbers() else {
+            return bound;
+        };
+        let combo = crate::hotkeys::key_combo(
+            crate::hotkeys::key_press_to_keycode(key, unnamed)?,
+            modifiers,
+        );
+        crate::hotkeys::by_tab_order(&combo, bound, &order)
     }
 
     /// Settings sidebar category motion: forward = next category, backward =

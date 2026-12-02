@@ -6,19 +6,153 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- Private Mode in the app menu stops reporting what you play: no play counts, scrobbles, now playing, Discord status or rating reminders.
+- Private Mode is off at every launch.
+- A song heard in Private Mode stays unreported to its end, even after you turn it off.
+- Turning Private Mode on takes the current song off Navidrome's now-playing list (Navidrome 0.62 or newer).
+- Ctrl+P, the tray menu and `nokkvi private` toggle Private Mode.
+- `nokkvi status` reports whether Private Mode is on as `private`.
+- The app menu's button shows a hat and glasses while Private Mode is on.
+- Settings → Playback → Song Change Notification shows a desktop notification with the cover when a new song plays, off by default.
+- Set to When Unfocused, the song change notification stays silent while nokkvi's window has the focus.
+- Skipping through songs shows one song change notification, for the song you end on.
+- On a radio station, the song change notification follows the titles the stream sends and names the station under them.
+- Song change notifications are marked transient, which keeps them out of the history of desktops that honour it.
+- Private Mode shows no song change notifications.
+- `nokkvi now-playing` shows what's playing as a desktop notification, with every notification setting off and in Private Mode too.
+- Instant Mix in the right-click menus builds up to 50 songs like the row, replaces the queue with them and plays.
+- Song, album, artist, genre and playlist rows, an artist's section headers, Similar results, queue rows and the now-playing strip all offer Instant Mix.
+- Instant Mix on one song plays that song first, then the songs like it.
+- Instant Mix on the song that is playing keeps it playing and replaces the rest of the queue.
+- Instant Mix on a paused song resumes it where it was, with the mix queued behind it.
+- An Instant Mix that gets no answer from the server within a minute is given up.
+- Instant Mix on a multi-selection builds one mix like up to five of the selected rows.
+- Album rows offer Find Similar in their right-click menu.
+- Ctrl+M plays an Instant Mix like the focused row, or like the ticked rows as one mix.
+- `nokkvi instant-mix` plays an Instant Mix like the focused row from the command line.
+
+### Changed
+- Harbour's Instant Mix leaves the queue, the Playing From header and a playing station alone until the mix is ready to play.
+- A toast says an Instant Mix is being built until it plays.
+- An Instant Mix that is ready after you started something else is dropped, where it replaced what you had just played.
+- The right-click menus are grouped by dividers: what plays now, what adds, what opens a panel, then what is about the row.
+- Delete Playlist and Delete Station sit last in their menus, under a divider of their own.
+- Top Songs shows a star in the library menus, as in the queue's menu.
+
+### Fixed
+
+- Pausing and resuming a radio station no longer tells Navidrome that your last queue song is playing.
+- With Repeat One on, every lap of a song is scrobbled, where every second lap went uncounted.
+- With Repeat One on, a song no longer stops and reloads at the end of every second lap.
+- A play the server had not accepted by the song's end is no longer sometimes counted for the next song.
+- A song played again from its start (its row clicked again, or Stop then Play) counts as its own play.
+- A song played again from its start is announced to Navidrome as playing again.
+- The song restored at launch is announced to Navidrome as playing when you first press Play.
+- A song stopped or paused in its first two seconds is announced to Navidrome only once it plays again.
+- Resuming a paused song with the player bar's Play button announces it to Navidrome as playing again, as the play/pause hotkey already did.
+- A scrobble the server answers after the next song has started no longer leaves that song uncounted.
+- With Consume and Repeat both on, Autoplay adds songs as the queue empties, where the music stopped.
+- Rating and favorite notifications show `&`, `<` and `>` in song names as they are where the notification service renders markup.
+- After the desktop's notification service restarts, a rating reminder no longer takes over another application's notification.
+- Sorting or shuffling the queue stays on the playing row when the same song is queued twice.
+- Starting a library play from a radio station no longer tells Navidrome your last queue song is playing while the station still sounds.
+- While a library play started from a radio station loads, the player bar and MPRIS name the station, not your last queue song.
+- Switching from a radio station back to the queue no longer resets the queue song's listening time, which could lose its scrobble.
+- With Auto-Follow Playing off, sorting the queue centres the playing row when the same song is queued twice.
+- An Instant Mix that finds nothing no longer clears the Playing From header or stops a running queue load.
+- Instant Mix says when the server failed its requests, where it reported that no similar songs were found.
+- Add to Mix on a multi-selection in the Songs view adds every selected song, where it added only the clicked one.
+
+### Removed
+
+## v0.33.1 — 2026-11-30
+
+### Added
+
+- Settings → Interface → Number Keys Follow Tab Order makes 1 to 7 open the first to seventh tab, wherever you dragged them.
+- With number keys following the tab order, a tab on any other key keeps its view.
+- With number keys following the tab order, a number bound to something other than a tab keeps it.
+- With number keys following the tab order, each tab's row in Settings → Hotkeys says which number opens it.
+
+### Changed
+
+- Monstercat smoothing in the Bars visualizer uses far less CPU on wide windows.
+- Bars and lines in the visualizer fall more slowly, at cava's own speed.
+
+### Fixed
+
+- Saving smart playlist rules no longer warns that the playlist changed when the server had only re-evaluated it.
+- Saving smart playlist rules now warns when the playlist was made public or private elsewhere meanwhile, instead of reverting that.
+- In the smart playlist rules editor, Ctrl+Enter now previews while a text field has focus.
+- The Bars and Lines visualizers no longer draw stereo music an octave too low.
+- The visualizer's Lower and Upper Cutoff Freq now cut at the frequencies they name on stereo music, instead of an octave above.
+- Bars and Lines no longer understate bass and mids that are out of phase between the left and right channels.
+- Raising the visualizer's Upper Cutoff Freq past about 11 kHz shows treble, not a mirror image of the stereo difference.
+- Bars, Lines and Scope update 60 times a second on mono files, up from 30.
+- Bars and Lines no longer flicker on frequencies the music does not contain, from small gaps in the audio they analysed.
+- Bars and Lines no longer show the wrong frequencies on streams whose sample rate is below twice the Upper Cutoff Freq.
+- Bars and Lines no longer show the wrong frequencies on files above 384 kHz.
+- MilkDrop presets no longer read a mono file as separate left and right channels.
+- The visualizers read the front left and right channels of surround files, instead of mixing up all channels.
+
+## v0.33.0 — 2026-11-28
+
+### Added
+
+- The equalizer has a Parametric view beside the ten sliders: up to 32 bands of peak, shelf and pass filters.
+- Parametric bands are points on a response curve that can be dragged, with the wheel setting a band's width.
+- Every parametric band value can be typed, with Tab and Shift+Tab moving between the fields.
+- The Parametric view imports and exports Equalizer APO and AutoEq ParametricEQ.txt profiles.
+- Parametric band lists can be saved as named profiles and switched from the equalizer's header.
+- The Parametric view has an AutoEq search that finds your headphones and loads their profile.
+- The AutoEq headphone list is downloaded from GitHub only when you open that search.
+- An imported profile file or an AutoEq headphone is added to the saved profiles under its own name.
+- Every server and user you log in to is saved as an account, without its password.
+- Switch Account in the app menu moves to another saved account with no password while its session is still good.
+- Shift+U opens the account switcher.
+- The login screen lists your saved accounts.
+- Clicking a saved account on the login screen logs in to it while its session is still good.
+- A saved account whose session has ended is marked password needed.
+- Picking an account marked password needed opens the login form with its server and username filled in.
+- Saved accounts can be removed from the login screen and from the account switcher.
+- The `nokkvi accounts` command lists the saved accounts and the one in use.
+- The `nokkvi switch-account user@server` command switches to a saved account.
+- `nokkvi status` reports the account in use.
+- The app menu has Close to Tray above Quit while the tray icon is on.
+- Drag a tab along the top bar or sidebar to move it.
+- The tab order is kept across restarts.
+- Escape while dragging a tab puts it back where it was.
+- Settings → Interface → Reset Tab Order puts the tabs back in their original order.
+
 ### Changed
 
 - A paused or stopped visualizer now holds still once its bars have fallen, so an idle nokkvi uses almost no CPU.
-- The Harbour sea pauses while nothing plays and the window is unfocused or untouched for a minute, and resumes where it stopped.
-- While paused, long now-playing titles rest at their start instead of scrolling; hovering one scrolls it.
-- Playing music now uses a fraction of the CPU it did, since the seek bar and now-playing glow no longer redraw the whole window every frame.
+- The Harbour sea pauses while nothing plays and the window is unfocused or untouched for a minute.
+- A paused Harbour sea resumes where it stopped.
+- While paused, long now-playing titles rest at their start instead of scrolling.
+- Hovering a resting now-playing title scrolls it.
+- Playing music now uses a fraction of the CPU it did.
 - The Harbour scene animates at 60 fps on high-refresh displays, which cuts its CPU use while music plays.
+- A boosting equalizer curve now lowers the overall level by its largest boost, so presets like Bass Boost play about 5 dB quieter.
+- Changing the equalizer while music plays now fades to the new curve over 20 ms instead of switching at once.
+- The app menu keeps Settings and About in a group of their own, between dividers.
+- A tab in the top bar or sidebar opens when the mouse button is released instead of when it is pressed.
 
 ### Fixed
 
 - A count of one reads singular, like 1 song, 1 album or 1 play, instead of 1 songs.
 - Harbour's Most Played genres read 1 of your top tracks instead of 1 of your top track.
 - Leaving the Harbour view with the visualizer off now stops the background audio analysis it had started.
+- Equalizer boosts no longer distort loud music.
+- An equalizer setting that fails to save now says Failed to save once, not twice.
+- Dragging an equalizer slider no longer shows an empty notification box above the player bar.
+- Text typed into a search box after clearing it with its X button keeps the app's font.
+- Logging in to another server now follows that server's library updates instead of the previous server's.
+- Quit in the app menu and the tray now waits briefly for unfinished background work, as the window's X does.
+- With the nav bar hidden, the app menu opens above its button, so clicking the button again closes it.
+- A wrongly typed value under `[settings]` in config.toml no longer makes nokkvi ignore and delete the settings beside it at startup.
+- A wrongly typed value under `[settings]`, `[hotkeys]` or `[views]` in config.toml keeps the value already in use.
+- When config.toml reloads, a warning names any value under those three sections that couldn't be read.
 
 ### Removed
 
@@ -113,6 +247,7 @@ All notable changes to this project will be documented in this file.
 
 ## Older releases
 
+- **v0.32.x** (2026-11-22 → 2026-11-23, v0.32.0–v0.32.1): [CHANGELOG-0.32.md](./changelog-archive/CHANGELOG-0.32.md)
 - **v0.31.x** (2026-11-18, v0.31.0): [CHANGELOG-0.31.md](./changelog-archive/CHANGELOG-0.31.md)
 - **v0.30.x** (2026-11-12 → 2026-11-13, v0.30.0–v0.30.1): [CHANGELOG-0.30.md](./changelog-archive/CHANGELOG-0.30.md)
 - **v0.29.x** (2026-11-10, v0.29.0): [CHANGELOG-0.29.md](./changelog-archive/CHANGELOG-0.29.md)

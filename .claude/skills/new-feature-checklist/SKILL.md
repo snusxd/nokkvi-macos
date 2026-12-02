@@ -11,6 +11,7 @@ Adding a new slot-list **view**? Follow [new-view.md](new-view.md) (ordered wiri
 - [ ] API endpoints in `data/src/services/api/`
 - [ ] Service methods in `data/src/backend/`
 - [ ] Persistence: redb (structured state) or TOML (user-editable config)
+- [ ] **Saved state that belongs to one account** (several accounts are saved, and switching between them is one click): put it in the queue slot (`data/src/services/queue/slots.rs`) or give it an owner-checked writer beside the session's (`data/src/accounts.rs`); a new session-bound `Nokkvi` field is placed in `reset_session_state`'s pattern. State under a fixed key with no owner shows up in the next account
 - [ ] Batch-aware actions: `BatchPayload` / `BatchItem` from `data/src/types/batch.rs`
 
 ## UI Layer
@@ -24,7 +25,7 @@ Adding a new slot-list **view**? Follow [new-view.md](new-view.md) (ordered wiri
 
 ## Cross-Cutting
 - [ ] **Cross-view sync**: star/rating/play-count changes propagate across views
-- [ ] **Context menu**: `LibraryContextEntry` / `QueueContextEntry` / `StripContextEntry`. An entry added to an expansion view's row menu (`*Page::parent_menu` / `child_menu`) needs a handler arm; `update/tests/row_menus.rs` fails on one that does nothing
+- [ ] **Context menu**: `LibraryContextEntry` / `QueueContextEntry` / `StripContextEntry`. An entry added to an expansion view's row menu (`*Page::parent_menu` / `child_menu`) needs a handler arm; `update/tests/row_menus.rs` fails on one that does nothing. Menus are groups joined by `join_groups`: put the entry in the group it belongs to (plays now / adds / opens a panel / about the row / destructive last), and give it a per-lane test like `update/tests/mix_menu.rs`
 - [ ] **Toasts**: `toast_success()` / `toast_error()` / `toast_warn()` / `toast_info()`
 - [ ] **Hotkeys**: add a variant to the `define_hotkey_actions!` table in `data/src/types/hotkey_config/action.rs` (it emits the enum, `ALL` / `RESERVED` slices, default-binding, and TOML wire string from one declaration)
 - [ ] **MPRIS**: update `services/mpris.rs` for playback-related changes

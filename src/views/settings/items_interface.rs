@@ -2,7 +2,7 @@
 //! metadata strip.
 //!
 //! 25 rows come from `define_settings!` via `build_interface_tab_settings_items`
-//! (2 Navigation + 7 Slot List + 3 Player Bar + 1 Font & Icons (`icon_set`) +
+//! (3 Navigation + 7 Slot List + 3 Player Bar + 1 Font & Icons (`icon_set`) +
 //! 5 Metadata Strip + 5 Artwork Column: mode dropdown, `artwork_cover`
 //! dropdown, `cover_beat_strength` dropdown, `artwork_auto_max_pct` slider,
 //! `artwork_vertical_height_pct` slider + 2 Theater: `theater_controls`
@@ -20,7 +20,8 @@
 //! settings) is hand-inserted beneath the mini Seekbar Style row only when
 //! `TrackInfoDisplay::MiniPlayer` is the active strip mode. Section headers, the
 //! three ToggleSet rows (`__toggle_artwork_overlays`, `__toggle_strip_fields`,
-//! `__toggle_mini_player_controls`), the theme-routed `font_family` text row, and
+//! `__toggle_mini_player_controls`), the Reset Tab Order action row, the
+//! theme-routed `font_family` text row, and
 //! the conditional `general.artwork_column_stretch_fit` knob (shown when
 //! `ArtworkColumnMode::is_stretched()` — i.e. either horizontal or vertical
 //! stretched mode) stay hand-written.
@@ -32,7 +33,10 @@ use nokkvi_data::{
     types::player_settings::{ArtworkColumnMode, ArtworkStretchFit, TrackInfoDisplay},
 };
 
-use super::items::{ActivateKind, MacroRows, SettingItem, SettingMeta, SettingsEntry};
+use super::{
+    items::{ActivateKind, MacroRows, SettingItem, SettingMeta, SettingsEntry},
+    sentinel::SentinelKind,
+};
 
 /// Build settings entries for the Interface tab.
 pub(crate) fn build_interface_items(data: &InterfaceSettingsData) -> Vec<SettingsEntry> {
@@ -66,6 +70,20 @@ pub(crate) fn build_interface_items(data: &InterfaceSettingsData) -> Vec<Setting
         macro_rows.take("general.nav_layout"),
         macro_rows.take("general.nav_display_mode"),
         macro_rows.take("general.now_playing_sidebar"),
+        macro_rows.take("general.number_keys_follow_tab_order"),
+        SettingItem::text(
+            SettingMeta::new(
+                SentinelKind::ResetTabOrder.to_key(),
+                "⟲ Reset Tab Order",
+                "Navigation",
+            )
+            .with_subtitle(
+                "Puts the tabs back in their original order. Drag a tab along the top bar or \
+                 sidebar to move it.",
+            ),
+            "Press Enter",
+            "Press Enter",
+        ),
         // --- Slot List ---
         SettingsEntry::Header {
             label: "Slot List",

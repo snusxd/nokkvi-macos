@@ -31,7 +31,7 @@ Full guides, config reference, keyboard shortcuts, theming, and visualizer detai
 
 ## Highlights
 
-- **CoreAudio** playback: gapless transitions, crossfade, a 10-band EQ, and ReplayGain *(no PipeWire engine or bit-perfect output on macOS)*.
+- **CoreAudio** playback: gapless transitions, crossfade, a graphic and parametric EQ with AutoEq headphone profiles, and ReplayGain *(no PipeWire engine or bit-perfect output on macOS)*.
 - GPU visualizer (`bars`, `lines`, `scope`) with beat glow, bloom, reflection, and CRT effects, plus a **MilkDrop** mode with a live-preview preset picker and nokkvi's own theme-colored presets.
 - **Theater Mode** (F11): the playing track's cover, visualizer, and lyrics fill the window.
 - **Smart playlists** (Navidrome 0.61+) built in-app with a rules editor and server-evaluated previews; also imports `.nsp`.
@@ -39,7 +39,7 @@ Full guides, config reference, keyboard shortcuts, theming, and visualizer detai
 - Scriptable from the shell: `nokkvi <verb>` controls the running player (playback, volume, ratings, queue).
 - **23 built-in themes** (default **Svalbard**), custom `.toml` themes that hot-reload, and optional accent and visualizer colors taken from the playing album cover.
 - Adaptive layout: a width-adaptive player bar and a **slot-paginated list** that fits a whole number of rows to the window.
-- Plus the essentials: browse albums (with notes from the server), artists (discographies grouped by release type), songs, genres, playlists, and radio; a **Harbour** home screen with a one-press Instant Mix (songs like what's playing, or like a few of your recent plays); Autoplay, which tops up a low queue with similar songs; persistent queue with drag-and-drop; star ratings; lyrics synced by line or by word; similar songs, plus similar artists from ListenBrainz and Deezer; five seek bar styles (one draws the waveform); server queue sync; scrobbling; **Now Playing / Control Center** integration and **media keys**; and full keyboard control with **Cmd** shortcuts. *(Menu-bar tray icon and desktop notifications are not implemented on macOS yet.)*
+- Plus the essentials: browse albums (with notes from the server), artists (discographies grouped by release type), songs, genres, playlists, and radio; a **Harbour** home screen with a one-press Instant Mix (songs like what's playing, or like a few of your recent plays); Autoplay, which tops up a low queue with similar songs; persistent queue with drag-and-drop; saved accounts to switch between; star ratings; lyrics synced by line or by word; similar songs, plus similar artists from ListenBrainz and Deezer; five seek bar styles (one draws the waveform); server queue sync; scrobbling; **Now Playing / Control Center** integration and **media keys**; and full keyboard control with **Cmd** shortcuts. *(Menu-bar tray icon and desktop notifications are not implemented on macOS yet.)*
 
 ### Fork additions
 

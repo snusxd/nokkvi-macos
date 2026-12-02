@@ -38,6 +38,7 @@
 //! exists for the same reason — `#[derive(Default)]` cannot express
 //! `NonZeroUsize` capacities at compile time.
 
+mod accounts;
 mod album_info;
 mod artist_info;
 mod artist_recs;
@@ -58,6 +59,7 @@ mod pending;
 mod playback;
 mod playlist_appends;
 mod playlist_editor;
+mod private_mode;
 mod roulette;
 mod rules_session;
 mod scrobble;
@@ -65,6 +67,7 @@ mod seek;
 mod session;
 mod similar;
 mod snapshotted_lru;
+mod song_notification;
 mod stale_drop;
 mod theater;
 mod toast;
@@ -72,6 +75,7 @@ mod trawl;
 mod waveform;
 mod window;
 
+pub(crate) use accounts::*;
 pub(crate) use album_info::*;
 pub(crate) use artist_info::*;
 pub(crate) use artist_recs::*;
@@ -92,12 +96,14 @@ pub(crate) use pending::*;
 pub(crate) use playback::*;
 pub(crate) use playlist_appends::*;
 pub(crate) use playlist_editor::*;
+pub(crate) use private_mode::*;
 pub(crate) use roulette::*;
 pub(crate) use rules_session::*;
 pub(crate) use scrobble::*;
 pub(crate) use seek::*;
 pub(crate) use session::*;
 pub(crate) use similar::*;
+pub(crate) use song_notification::*;
 pub(crate) use stale_drop::*;
 pub(crate) use theater::*;
 pub(crate) use toast::*;

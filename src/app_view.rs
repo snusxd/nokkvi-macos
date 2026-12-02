@@ -185,8 +185,11 @@ fn map_nav_bar_message(msg: widgets::NavBarMessage) -> Message {
         widgets::NavBarMessage::SwitchView(nav_view) => {
             Message::Navigation(NavigationMessage::SwitchView(nav_view.into()))
         }
-        widgets::NavBarMessage::ReorderTabs { from, to } => {
-            Message::Navigation(NavigationMessage::ReorderTabs { from, to })
+        widgets::NavBarMessage::MoveTab { tab, to } => {
+            Message::Navigation(NavigationMessage::MoveTab { tab, to })
+        }
+        widgets::NavBarMessage::TabDragCancelled => {
+            Message::Navigation(NavigationMessage::TabDragCancelled)
         }
         widgets::NavBarMessage::SwitchToEditor => {
             Message::Navigation(NavigationMessage::SwitchView(View::PlaylistEditor))
@@ -212,9 +215,16 @@ fn map_nav_bar_message(msg: widgets::NavBarMessage) -> Message {
         widgets::NavBarMessage::LibraryToggle(id) => {
             Message::Library(crate::app_message::LibraryMessage::Toggle(id))
         }
+        widgets::NavBarMessage::TogglePrivateMode => {
+            Message::Playback(crate::app_message::PlaybackMessage::TogglePrivateMode)
+        }
+        widgets::NavBarMessage::SwitchAccount => {
+            Message::AccountPicker(crate::widgets::account_picker::AccountPickerMessage::Open)
+        }
         widgets::NavBarMessage::About => {
             Message::AboutModal(crate::widgets::about_modal::AboutModalMessage::Open)
         }
+        widgets::NavBarMessage::CloseToTray => Message::CloseToTray,
         widgets::NavBarMessage::Quit => Message::QuitApp,
     }
 }
@@ -710,7 +720,17 @@ impl Nokkvi {
 
     /// Login screen view - delegates to LoginPage component
     fn login_view(&self) -> Element<'_, Message> {
-        self.login_page.view().map(Message::Login).boxed()
+        self.login_page
+            .view(self.login_view_data())
+            .map(Message::Login)
+            .boxed()
+    }
+
+    /// What the login screen draws from root: the saved accounts.
+    pub(crate) fn login_view_data(&self) -> views::LoginViewData<'_> {
+        views::LoginViewData {
+            accounts: self.accounts.rows().collect(),
+        }
     }
 
     /// Home screen layout (nav bar + content + player bar)
@@ -784,6 +804,8 @@ impl Nokkvi {
                 }),
             ),
             is_light_mode: crate::theme::is_light_mode(),
+            show_close_to_tray: self.settings.show_tray_icon,
+            private_mode: self.private_mode.is_on(),
             // For radio playback the station name lives on `radio_name` and
             // ICY values fill the title/artist slots — empty when no ICY has
             // arrived yet (vs. echoing the station name into slot 2). For
@@ -1011,6 +1033,8 @@ impl Nokkvi {
                     Some(crate::app_message::OpenMenu::Hamburger)
                 ),
                 is_light_mode: crate::theme::is_light_mode(),
+                show_close_to_tray: self.settings.show_tray_icon,
+                private_mode: self.private_mode.is_on(),
             };
             // Side-nav mode: sidebar runs the FULL window height; the
             // top-bar strip, content, and player bar all live in the
@@ -1840,27 +1864,24 @@ impl Nokkvi {
                 .map(|overlay| overlay.map(Message::TextInputDialog).boxed())
             }
             ActiveModal::Eq => {
+                let eq = &self.playback.eq_state;
+                let enabled = eq.is_enabled();
                 // When EQ is disabled, show flat gains in the UI so sliders read 0 —
                 // avoids the misleading appearance of active boosts. Real gains are
-                // preserved in EqState and restore visually when re-enabled.
-                let eq_enabled = self.playback.eq_state.is_enabled();
-                let eq_gains = if eq_enabled {
-                    let mut gains = [0.0; 10];
-                    for (i, g) in gains.iter_mut().enumerate() {
-                        *g = self.playback.eq_state.get_band_gain(i);
-                    }
-                    gains
+                // preserved in EqState and restore visually when re-enabled. The
+                // Parametric view shows its real bands while off, dimmed.
+                let gains = if enabled {
+                    eq.graphic_gains()
                 } else {
-                    [0.0; 10]
+                    [0.0; nokkvi_data::audio::eq::EQ_BAND_COUNT]
                 };
-                crate::widgets::eq_modal_overlay(
-                    self.eq_modal.open,
-                    eq_enabled,
-                    eq_gains,
-                    &self.eq_modal.custom_presets,
-                    self.eq_modal.save_mode,
-                    &self.eq_modal.save_name,
-                )
+                crate::widgets::eq_modal_overlay(crate::widgets::EqModalViewData {
+                    state: &self.eq_modal,
+                    enabled,
+                    mode: eq.mode(),
+                    gains,
+                    bands: eq.parametric_bands(),
+                })
                 .map(|overlay| overlay.map(Message::EqModal).boxed())
             }
             ActiveModal::About => crate::widgets::about_modal::about_modal_overlay(
@@ -1880,6 +1901,15 @@ impl Nokkvi {
                     self.window.height,
                 )
                 .map(Message::SimilarArtistsModal)
+                .boxed()
+            }),
+            ActiveModal::AccountPicker => self.accounts.picker.as_ref().map(|picker_state| {
+                crate::widgets::account_picker::account_picker_overlay(
+                    picker_state,
+                    &self.accounts,
+                    self.window.height,
+                )
+                .map(Message::AccountPicker)
                 .boxed()
             }),
             ActiveModal::DefaultPlaylistPicker => {
@@ -2696,6 +2726,7 @@ impl Nokkvi {
         let nav_bar_data = widgets::NavBarViewData {
             tab_order: self.nav_tab_order(),
             current_view: current_nav_view,
+            tab_order: self.nav_tab_order(),
             nav_focus: self.nav_focus,
             editor_session_active: self.playlist_editor.is_some(),
             editor_active: matches!(self.current_view, View::PlaylistEditor),
@@ -2711,6 +2742,8 @@ impl Nokkvi {
             bitrate_kbps: self.playback.bitrate,
             window_width: effective_width,
             is_light_mode: crate::theme::is_light_mode(),
+            show_close_to_tray: self.settings.show_tray_icon,
+            private_mode: self.private_mode.is_on(),
             settings_open,
             local_music_path: self.settings.local_music_path.clone(),
             is_current_starred: self.is_current_track_starred(),
@@ -3223,7 +3256,7 @@ mod tests {
     /// 7 overlapping variants.
     #[test]
     fn nav_view_to_view_round_trips() {
-        for &nav in widgets::NavView::ALL {
+        for nav in widgets::NavView::ALL {
             let v: View = nav.into();
             let back: Option<widgets::NavView> = v.into();
             assert_eq!(back, Some(nav), "round-trip failed for {nav:?}");

@@ -261,6 +261,25 @@ pub(crate) fn tick_matches_active_item(
     }
 }
 
+/// A station and its stream's art URL, as a tick carries them.
+type TickStation = (
+    nokkvi_data::types::radio_station::RadioStation,
+    Option<String>,
+);
+
+/// The station a tick describes: the active one, or the one a play just left
+/// while the engine still streams it. `guard_play_action` switches to queue
+/// mode at once and the station sounds on until the play reaches the engine
+/// (its songs are looked up first), so a tick built as a queue tick meanwhile
+/// would name the queue's resting song as playing.
+fn tick_station(
+    active: Option<TickStation>,
+    left: Option<TickStation>,
+    engine_streams: impl Fn(&str) -> bool,
+) -> Option<TickStation> {
+    active.or_else(|| left.filter(|(station, _)| engine_streams(&station.stream_url)))
+}
+
 /// Bundled MPRIS state pushed to D-Bus on each playback tick.
 struct MprisUpdate<'a> {
     playing: bool,
@@ -456,18 +475,33 @@ impl Nokkvi {
         // epoch; a seek landing in the gap bumps it and the update is dropped.
         let seek_epoch = self.seek.epoch.current();
         let track_artwork = self.settings.track_artwork;
-        let radio_station = self.active_playback.radio_station().cloned();
-        let station_id = radio_station.as_ref().map(|s| s.id.clone());
-        let icy_url = if let crate::state::ActivePlayback::Radio(ref state) = self.active_playback {
-            state.icy_url.clone()
-        } else {
-            None
+        let announced_row = self.song_notifier.announced_row();
+        // The station this tick may describe: the active one, or in queue
+        // mode the one a play just left (`tick_station` picks, under the
+        // engine lock).
+        let active_station = match &self.active_playback {
+            crate::state::ActivePlayback::Radio(state) => {
+                Some((state.station.clone(), state.icy_url.clone()))
+            }
+            crate::state::ActivePlayback::Queue => None,
         };
+        let left_station = self
+            .playback
+            .station_left_for_play
+            .as_ref()
+            .filter(|_| active_station.is_none())
+            .map(|left| (left.radio.station.clone(), left.radio.icy_url.clone()));
 
         self.shell_task(
             move |shell| async move {
                 let engine_arc = shell.audio_engine();
                 let mut engine = engine_arc.lock().await;
+                let (radio_station, icy_url) = tick_station(active_station, left_station, |url| {
+                    engine.is_playing_source(url)
+                })
+                .unzip();
+                let icy_url = icy_url.flatten();
+                let station_id = radio_station.as_ref().map(|s| s.id.clone());
                 let pos = engine.position();
                 let dur = engine.duration();
                 let playing = engine.playing();
@@ -502,6 +536,9 @@ impl Nokkvi {
                 let seek_failure = engine.take_seek_failure();
                 let stream_lost = engine.take_stream_lost();
                 let seek_kind = engine.seek_kind();
+                let on_station = radio_station
+                    .as_ref()
+                    .is_some_and(|station| engine.is_playing_source(&station.stream_url));
                 drop(engine);
                 // A stream that opened has a codec; the facts of one that
                 // never did (nothing loaded, a load that failed) are blank.
@@ -521,9 +558,12 @@ impl Nokkvi {
 
                 let qm_arc = shell.queue().queue_manager();
                 let qm = qm_arc.lock().await;
+                let read_at = std::time::Instant::now();
                 let song = qm.get_current_song();
                 let current_index = qm.current_index();
                 let current_entry_id = current_index.and_then(|i| qm.entry_id_at(i));
+                let announced_row_gone =
+                    announced_row.filter(|entry_id| qm.index_of_entry(*entry_id).is_none());
                 let autoplay_runway = qm.runway();
                 let queue_ran_out_epoch = shell.queue_ran_out_epoch();
                 let (
@@ -582,6 +622,10 @@ impl Nokkvi {
                     )
                 };
                 drop(qm);
+                let engine_on_item = match &radio_station {
+                    Some(_) => on_station,
+                    None => stream_origin != StreamOrigin::Pending,
+                };
 
                 // MPRIS art: `mpris_art_writer` owns the rules. A current song
                 // or station always gets an artUrl (cover or logo as a
@@ -589,7 +633,7 @@ impl Nokkvi {
                 // icon), and no credentialed getCoverArt URL reaches D-Bus.
                 // A cover that takes longer than the writer's bounded wait
                 // lands on a later tick; this update is never held for it.
-                let art_url = {
+                let art = {
                     let (server_url, _credential) = shell.queue().get_server_config().await;
                     let albums = shell.albums().clone();
                     mpris_art_writer::resolve_art_for_mpris(
@@ -642,7 +686,11 @@ impl Nokkvi {
                     title,
                     artist,
                     album,
-                    art_url,
+                    art_url: art.uri,
+                    cover: art.cover,
+                    engine_on_item,
+                    announced_row_gone,
+                    read_at,
                     random,
                     repeat,
                     repeat_queue,
@@ -688,6 +736,10 @@ impl Nokkvi {
             artist,
             album,
             art_url,
+            cover,
+            engine_on_item,
+            announced_row_gone,
+            read_at,
             random,
             repeat,
             repeat_queue,
@@ -713,6 +765,14 @@ impl Nokkvi {
             autoplay_runway,
             queue_ran_out_epoch,
         } = update;
+
+        // Whether this tick was built for the item that is active now. One
+        // built for a station can land in queue mode: after a play left the
+        // station, and for as long as the station still sounds
+        // (`tick_station`). It says nothing about a queue song.
+        let tick_current = tick_matches_active_item(station_id.as_deref(), &self.active_playback);
+        let queue_tick = tick_current && self.active_playback.is_queue();
+        self.playback.engine_elsewhere = !(tick_current && engine_on_item);
 
         // A seek that reopened the stream failed (a busy server, the
         // network); the old stream played on. The engine hands it over once.
@@ -1009,7 +1069,23 @@ impl Nokkvi {
             self.sfx_engine.set_output_title(pw_title);
         }
 
-        if self.active_playback.is_queue() {
+        // A queue song starts being heard (a resume by any control, a Play
+        // from stopped, a load that took its time): announce it. A
+        // now-playing that came due while nothing played was not sent
+        // (`handle_scrobble_now_playing`), and the heartbeat ends at a
+        // pause, so this edge is what brings both back. A song change arms
+        // its own below.
+        let heard = queue_tick && engine_on_item && playing && !paused && song_id.is_some();
+        if heard
+            && !self.scrobble.heard
+            && !song_changed
+            && let Some(sid) = &song_id
+        {
+            tasks.push(self.arm_now_playing(sid.clone()));
+        }
+        self.scrobble.heard = heard;
+
+        if queue_tick {
             if song_changed {
                 // Reset gapless flag BEFORE scrobble updates current_song_id.
                 // Must happen here because consume mode can cause the queue index
@@ -1174,7 +1250,14 @@ impl Nokkvi {
             // a base the playhead has left, which on a small BACKWARD seek
             // reads as honest forward progress under the 10 s backstop.
             if position_is_current {
-                self.track_listening_time(playing, paused, &song_id, pos, dur, &mut tasks);
+                if engine_on_item {
+                    self.track_listening_time(playing, paused, &song_id, pos, dur, &mut tasks);
+                } else {
+                    // The engine is not on this song yet (a skip's decoder
+                    // still building): its position is another song's, so
+                    // only the base follows it.
+                    self.scrobble.last_position = pos as f32;
+                }
             }
 
             // Queue focus tracking + gapless preparation
@@ -1190,6 +1273,12 @@ impl Nokkvi {
             }
             if playing && !paused && dur > 0 {
                 let threshold = (f64::from(dur) * 0.8) as u32;
+                // A lap began: this tick reads the new lap (below the prep
+                // point), so its next lap may be prepared in its turn.
+                if self.engine.lap_reopens_prep && pos < threshold {
+                    self.engine.lap_reopens_prep = false;
+                    self.engine.gapless_preparing = false;
+                }
                 if pos >= threshold {
                     tasks.push(Task::done(Message::Playback(
                         PlaybackMessage::PrepareNextForGapless,
@@ -1216,12 +1305,25 @@ impl Nokkvi {
             }
         }
 
+        // Private mode: mark or let go of what plays. Radio scrobbling and
+        // Discord below read what is hidden from here on.
+        self.observe_private_play();
+
+        // Desktop notification on a song change. After private mode, which it
+        // asks. A tick built for the item before a station or queue/radio
+        // switch says nothing about what plays.
+        if tick_current {
+            let now_playing = self.now_playing(song_id.as_deref(), current_entry_id, cover);
+            let heard = playing && !paused && engine_on_item;
+            self.observe_song_change(read_at, now_playing, heard, announced_row_gone);
+        }
+
         // Autoplay: the run-out edge, the pending resume, and the fill trigger.
         // After the mode reconcile above, so Repeat is this tick's.
         if let Some(task) = self.autoplay_tick(
             autoplay_runway,
             queue_ran_out_epoch,
-            song_changed,
+            song_changed && tick_current,
             std::time::Instant::now(),
         ) {
             tasks.push(task);
@@ -1246,10 +1348,7 @@ impl Nokkvi {
             album: &album,
             duration: dur,
             position: position_is_current.then_some(pos),
-            metadata_current: tick_matches_active_item(
-                station_id.as_deref(),
-                &self.active_playback,
-            ),
+            metadata_current: tick_current,
             item: match (station_id.as_deref(), song_id.as_deref()) {
                 (Some(station), _) => crate::services::mpris::MprisItem::Station(station),
                 (None, Some(song)) => crate::services::mpris::MprisItem::Song(song),
@@ -1267,7 +1366,7 @@ impl Nokkvi {
             &album,
             dur,
             position_is_current.then_some(pos),
-            tick_matches_active_item(station_id.as_deref(), &self.active_playback),
+            tick_current,
             playing,
             paused,
         ) {
@@ -1306,31 +1405,23 @@ impl Nokkvi {
         tasks: &mut Vec<Task<Message>>,
     ) {
         // Scrobble previous song if conditions were met but not yet scrobbled.
-        // Judge the FINISHED song against ITS OWN duration
-        // (`current_song_duration`, captured at the last reset_for_new_song),
-        // never `self.playback.duration` — that field was already overwritten
-        // with the successor's duration earlier in handle_playback_state_updated.
-        if let Some(prev_song_id) = &self.scrobble.current_song_id
-            && self.scrobble.should_scrobble(
-                self.scrobble.current_song_duration,
-                self.settings.scrobble_threshold,
-            )
-        {
+        let owed = self.finished_song_to_submit();
+        if let Some(prev_song_id) = &owed {
             debug!(
                 "📊 [SCROBBLE] Submitting previous song on change: {} (listened {:.0}s)",
                 prev_song_id, self.scrobble.listening_time
             );
-            tasks.push(Task::done(Message::Scrobble(ScrobbleMessage::Submit(
-                prev_song_id.clone(),
-            ))));
         }
 
         // Reset scrobble state for new song. `self.playback.duration` was
         // overwritten with the incoming song's duration earlier in
         // handle_playback_state_updated, so it is the correct duration for the
         // NEW song we are now tracking.
-        self.scrobble
-            .reset_for_new_song(song_id.clone(), pos as f32, self.playback.duration);
+        if let Some(submit) =
+            self.track_new_play(owed, song_id.clone(), pos as f32, self.playback.duration)
+        {
+            tasks.push(Task::done(Message::Scrobble(submit)));
+        }
 
         // Start the debounce timer for "now playing" via the shared helper.
         if let Some(sid) = song_id {
@@ -1343,13 +1434,33 @@ impl Nokkvi {
         // stale pre-consume data.
     }
 
+    /// The tracked song, when a change away from it should submit it: heard
+    /// past its threshold and not submitted yet.
+    ///
+    /// Judges the FINISHED song against ITS OWN duration
+    /// (`current_song_duration`, captured at the last `reset_for_new_song`),
+    /// never `self.playback.duration`, which by then holds the successor's.
+    pub(crate) fn finished_song_to_submit(&self) -> Option<String> {
+        let song_id = self.scrobble.current_song_id.as_ref()?;
+        if self.hides_song(song_id) {
+            return None;
+        }
+        self.scrobble
+            .should_scrobble(
+                self.scrobble.current_song_duration,
+                self.settings.scrobble_threshold,
+            )
+            .then(|| song_id.clone())
+    }
+
     /// Track listening time for scrobble anti-seek-fraud detection.
     ///
     /// Only counts forward progress in 0-10 second range (excludes seeks).
     /// Submits a scrobble when conditions are met mid-playback.
     ///
-    /// Repeat-one loop handling is done by the engine-level `TrackLooped` signal
-    /// (the loop receiver `PlaybackController::new` returns), not here.
+    /// The same song starting again (a lap, a start by hand) is handled by
+    /// the backend's `SongStartedAgain` signal (the loop receiver
+    /// `PlaybackController::new` returns), not here.
     fn track_listening_time(
         &mut self,
         playing: bool,
@@ -1361,6 +1472,15 @@ impl Nokkvi {
     ) {
         if !playing || paused || song_id.is_none() {
             return;
+        }
+
+        // The tracked play's own length, where it started without one: a
+        // song restored at login is seeded before anything names its
+        // length, and a play that starts from stopped can be told ahead of
+        // the first tick. Left at 0, the song-change fallback
+        // (`finished_song_to_submit`) never submitted that play.
+        if self.scrobble.current_song_duration == 0 {
+            self.scrobble.current_song_duration = dur;
         }
 
         let current_pos = pos as f32;
@@ -1389,6 +1509,7 @@ impl Nokkvi {
             .scrobble
             .should_scrobble(dur, self.settings.scrobble_threshold)
             && let Some(sid) = song_id
+            && !self.hides_song(sid)
         {
             debug!(
                 "📊 [SCROBBLE] Conditions met! Submitting: {} (listened {:.0}s / {} total)",
@@ -1398,9 +1519,10 @@ impl Nokkvi {
             // re-dispatching while the GET is pending; `submitted` is set only
             // when the server confirms in handle_scrobble_submission_result.
             self.scrobble.submission_in_flight = true;
-            tasks.push(Task::done(Message::Scrobble(ScrobbleMessage::Submit(
-                sid.clone(),
-            ))));
+            tasks.push(Task::done(Message::Scrobble(ScrobbleMessage::Submit {
+                song_id: sid.clone(),
+                play: self.scrobble.play.current(),
+            })));
         }
     }
 
@@ -1595,12 +1717,14 @@ impl Nokkvi {
         }
 
         // Paused → resume. A loaded source is guaranteed here too, so keep the
-        // instant optimistic feedback. Also re-arm the now-playing heartbeat so
-        // the server's ephemeral entry refreshes after the resume.
+        // instant optimistic feedback. The now-playing heartbeat ended with
+        // the pause: the first tick that hears the song again re-arms it
+        // (`handle_playback_state_updated`), for this control and for Play
+        // alike.
         if self.playback.paused {
             self.playback.playing = true;
             self.playback.paused = false;
-            let resume_task = self.shell_task(
+            return self.shell_task(
                 |shell| async move {
                     if let Err(e) = shell.play_pause().await {
                         warn!(" Play/pause failed: {e:#}");
@@ -1608,12 +1732,6 @@ impl Nokkvi {
                 },
                 |_| Message::Playback(PlaybackMessage::Tick),
             );
-            let rearm_task = self
-                .scrobble
-                .current_song_id
-                .clone()
-                .map_or_else(Task::none, |sid| self.arm_now_playing(sid));
-            return Task::batch([resume_task, rearm_task]);
         }
 
         // Cold start (nothing loaded, queue non-empty). The engine may no-op
@@ -2102,7 +2220,7 @@ impl Nokkvi {
         let gate = crate::state::AutoplayGate {
             enabled: self.settings.autoplay_enabled,
             queue_mode: self.active_playback.is_queue(),
-            repeat_off: !self.modes.repeat && !self.modes.repeat_queue,
+            repeat_off: self.modes.repeat_in_effect() == RepeatMode::None,
             runway,
             transport_active,
             progressive_load: self.library.queue_loading_total().is_some(),
@@ -2910,14 +3028,20 @@ impl Nokkvi {
                 Ok(())
             });
         }
-        // Apply EQ settings
+        // Apply EQ settings: both layouts' values first, then the layout that
+        // plays and the master switch, so a stream reading `eq_state` midway
+        // never runs a new mode on the old values.
+        self.playback.eq_state.set_all_gains(&settings.eq_gains);
+        self.playback
+            .eq_state
+            .set_parametric_bands(&settings.eq_bands);
+        self.playback.eq_state.set_mode(settings.eq_mode);
         self.playback.eq_state.set_enabled(settings.eq_enabled);
-        for (i, &gain) in settings.eq_gains.iter().enumerate() {
-            self.playback.eq_state.set_band_gain(i, gain);
-        }
 
-        // Load custom EQ presets into UI cache
+        // Load custom EQ presets and the saved Parametric profiles into the
+        // modal.
         self.eq_modal.custom_presets = settings.custom_eq_presets.clone();
+        self.eq_modal.profiles = settings.eq_profiles.clone();
 
         debug!(
             "⚙️ [SETTINGS LOADED] crossfade_enabled={}, crossfade_duration_secs={}, volume_normalization={}, normalization_level={:?}",
@@ -3216,7 +3340,11 @@ impl Nokkvi {
         // This prevents false "song change" detection on app startup
         if let Some(id) = song_id {
             debug!(" [SCROBBLE] Initializing scrobble state with song: {}", id);
-            self.scrobble.current_song_id = Some(id);
+            // The same song after a re-login keeps its seconds; another one
+            // (an account switch) starts on its own.
+            if self.scrobble.current_song_id.as_deref() != Some(id.as_str()) {
+                self.scrobble.reset_for_new_song(Some(id), 0.0, 0);
+            }
         } else {
             debug!(" [SCROBBLE] No current song in queue, scrobble state remains None");
         }
@@ -3415,6 +3543,7 @@ impl Nokkvi {
             PlaybackMessage::ToggleConsume => self.handle_toggle_consume(),
             PlaybackMessage::ConsumeToggled(consume) => self.handle_consume_toggled(consume),
             PlaybackMessage::ToggleAutoplay => self.handle_toggle_autoplay(),
+            PlaybackMessage::TogglePrivateMode => self.handle_toggle_private_mode(),
             PlaybackMessage::AutoplayFilled {
                 after_run_out,
                 fill,
@@ -3484,6 +3613,37 @@ fn tick_duration_secs(engine_ms: u64, on_station: bool, current_song_secs: Optio
 #[cfg(test)]
 mod tick_duration_tests {
     use super::tick_duration_secs;
+
+    #[test]
+    fn a_tick_describes_the_left_station_while_the_engine_streams_it() {
+        let station = |id: &str| -> super::TickStation {
+            (
+                nokkvi_data::types::radio_station::RadioStation {
+                    id: id.into(),
+                    name: id.into(),
+                    stream_url: format!("http://{id}"),
+                    home_page_url: None,
+                    cover_art: None,
+                },
+                Some(format!("http://{id}/art")),
+            )
+        };
+        let id = |picked: Option<super::TickStation>| picked.map(|(station, _)| station.id);
+        // The active station, whatever the engine is on (it may still be starting).
+        let picked = super::tick_station(Some(station("a")), Some(station("b")), |_| false);
+        assert_eq!(id(picked).as_deref(), Some("a"));
+        // Queue mode, and the station a play left still streams.
+        let picked = super::tick_station(None, Some(station("b")), |url| url == "http://b");
+        assert_eq!(
+            picked.as_ref().and_then(|(_, art)| art.as_deref()),
+            Some("http://b/art")
+        );
+        assert_eq!(id(picked).as_deref(), Some("b"));
+        // The play reached the engine: the queue's song is described.
+        let picked = super::tick_station(None, Some(station("b")), |url| url == "http://song");
+        assert_eq!(id(picked), None);
+        assert_eq!(id(super::tick_station(None, None, |_| true)), None);
+    }
 
     #[test]
     fn a_song_takes_the_engines_length_or_its_own_tag() {

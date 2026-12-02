@@ -125,6 +125,9 @@ keyword_table! {
         "hotkey.choose_preset" => &["milkdrop", "preset", "picker", "list", "select", "browse"],
         "hotkey.lock_preset" => &["milkdrop", "preset", "hold", "pin", "freeze"],
         "hotkey.toggle_eq_modal" => &["eq", "bands", "tone", "treble", "bass"],
+        "hotkey.switch_account" => &[
+            "server", "user", "login", "profile", "accounts", "switcher", "saved",
+        ],
         "hotkey.open_trawl" => &["mix", "trawl", "crate", "builder", "blend", "anchor"],
         "hotkey.toggle_crossfade" => &["fade", "blend", "gapless"],
         "hotkey.toggle_lyrics" => &[
@@ -169,6 +172,13 @@ keyword_table! {
             "discover",
         ],
         "hotkey.find_similar" => &["related", "more like this", "recommendations", "discover"],
+        "hotkey.instant_mix" => &[
+            "radio",
+            "song radio",
+            "more like this",
+            "similar",
+            "recommendations",
+        ],
         "hotkey.find_top_songs" => &["best of", "popular", "greatest hits", "most played"],
         "hotkey.move_track_up" | "hotkey.move_track_down" => &["reorder", "rearrange", "shift"],
         "hotkey.save_queue_as_playlist" => &["export", "store", "create playlist"],
@@ -221,6 +231,10 @@ keyword_table! {
         // ── Interface · Navigation / Slot List / Player Bar / Font ───────────
         "general.nav_layout" => &["sidebar", "menu position", "tabs"],
         "general.nav_display_mode" => &["labels", "glyphs", "tab style"],
+        "general.number_keys_follow_tab_order" => {
+            &["hotkeys", "shortcuts", "digits", "position", "workspace", "rearrange"]
+        },
+        "__reset_tab_order" => &["rearrange", "reorder", "move tabs", "sort tabs", "default order"],
         "general.slot_row_height" => &["compact", "spacing", "list density"],
         "general.horizontal_volume" => &["volume layout", "slider orientation"],
         "general.seekbar_style" | "general.mini_player_seekbar_style" => &[
@@ -491,6 +505,15 @@ keyword_table! {
         // ── Playback · Scrobbling / Rating ───────────────────────────────────
         "general.scrobbling_enabled" => &["last.fm", "lastfm", "listenbrainz", "play history"],
         "general.scrobble_threshold" => &["last.fm", "lastfm", "play count", "submit point"],
+        "general.song_change_notification" => &[
+            "now playing",
+            "track change",
+            "popup",
+            "toast",
+            "notify",
+            "album art",
+            "desktop alert",
+        ],
         "general.rating_reminder_enabled" => &["stars", "rate prompt"],
         "general.rating_change_notification_enabled" => &[
             "stars",

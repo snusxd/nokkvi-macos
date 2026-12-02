@@ -38,6 +38,9 @@ impl Nokkvi {
             PlayerBarMessage::ToggleConsume => {
                 Task::done(Message::Playback(PlaybackMessage::ToggleConsume))
             }
+            PlayerBarMessage::TogglePrivateMode => {
+                Task::done(Message::Playback(PlaybackMessage::TogglePrivateMode))
+            }
             PlayerBarMessage::ToggleAutoplay => {
                 Task::done(Message::Playback(PlaybackMessage::ToggleAutoplay))
             }
@@ -82,9 +85,14 @@ impl Nokkvi {
             }
             PlayerBarMessage::ToggleLightMode => Task::done(Message::ToggleLightMode),
             PlayerBarMessage::SetOpenMenu(next) => Task::done(Message::SetOpenMenu(next)),
+            // Opened in place, like `ToggleLyrics`: the re-dispatch hop adds
+            // nothing.
+            PlayerBarMessage::SwitchAccount => self
+                .handle_account_picker(crate::widgets::account_picker::AccountPickerMessage::Open),
             PlayerBarMessage::About => Task::done(Message::AboutModal(
                 crate::widgets::about_modal::AboutModalMessage::Open,
             )),
+            PlayerBarMessage::CloseToTray => self.handle_close_to_tray(),
             PlayerBarMessage::Quit => Task::done(Message::QuitApp),
         }
     }

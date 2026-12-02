@@ -1,7 +1,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use anyhow::Result;
-use redb::{Database, ReadableDatabase, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 const STATE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("queue");
@@ -16,6 +16,11 @@ const STATE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("queue");
 #[derive(Clone)]
 pub struct StateStorage {
     db: Arc<Database>,
+    /// Set once the session this handle was made for has ended
+    /// ([`Self::retire`]): every write through it, and through its clones,
+    /// then fails. A fresh [`Self::session_view`] of the same database is
+    /// unaffected.
+    retired: Arc<std::sync::atomic::AtomicBool>,
     /// Test-only fault switch, shared by every clone: while set, every write
     /// fails before it starts.
     #[cfg(test)]
@@ -53,13 +58,46 @@ impl StateStorage {
 
         Ok(Self {
             db: Arc::new(db),
+            retired: Arc::default(),
             #[cfg(test)]
             fail_writes: Arc::default(),
         })
     }
 
+    /// A handle on the same database for ONE session: its own retire switch,
+    /// shared by its clones and by nothing else. `AppService` takes one, so
+    /// everything a session builds (queue, settings, its token writers)
+    /// stores through it, and ending the session ([`Self::retire`]) cuts all
+    /// of them off at once.
+    #[must_use]
+    pub fn session_view(&self) -> Self {
+        Self {
+            db: self.db.clone(),
+            retired: Arc::default(),
+            #[cfg(test)]
+            fail_writes: self.fail_writes.clone(),
+        }
+    }
+
+    /// The session this handle was made for is over: refuse every later
+    /// write through it and its clones. Reads still work.
+    ///
+    /// A session's tasks can outlive it (an iced task holding the backend
+    /// keeps running after a logout or an account switch). Their saves are
+    /// whole blobs under fixed keys (the queue, the settings), so one landing
+    /// after the next session started would put the old account's data under
+    /// the new account's keys. The teardown retires the old session's handle
+    /// as its last step, so such a save fails instead.
+    pub fn retire(&self) {
+        self.retired
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Every write starts here, so the test-only fault switch covers them all.
     fn begin_write(&self) -> Result<redb::WriteTransaction> {
+        if self.retired.load(std::sync::atomic::Ordering::Acquire) {
+            anyhow::bail!("not saved: the session this belongs to has ended");
+        }
         #[cfg(test)]
         if self.fail_writes.load(std::sync::atomic::Ordering::Relaxed) {
             anyhow::bail!("injected write failure");
@@ -168,6 +206,22 @@ impl StateStorage {
         Ok(())
     }
 
+    /// Run `f` inside ONE redb write transaction: it reads and writes through
+    /// the [`StorageTxn`] it is handed, and everything it wrote commits
+    /// together when it returns `Ok`. An `Err` writes nothing. redb runs one
+    /// write transaction at a time, so a read here cannot go stale before
+    /// the write that depends on it: the check-then-write shape the saved
+    /// sessions need (`crate::accounts`).
+    pub fn transact<T>(&self, f: impl FnOnce(&mut StorageTxn<'_, '_>) -> Result<T>) -> Result<T> {
+        let write_txn = self.begin_write()?;
+        let out = {
+            let mut table = write_txn.open_table(STATE_TABLE)?;
+            f(&mut StorageTxn { table: &mut table })?
+        };
+        write_txn.commit()?;
+        Ok(out)
+    }
+
     /// The raw bytes stored under `key`, undecoded.
     pub fn load_raw(&self, key: &str) -> Result<Option<Vec<u8>>> {
         let read_txn = self.db.begin_read()?;
@@ -212,6 +266,61 @@ impl StateStorage {
         }
         write_txn.commit()?;
         Ok(())
+    }
+}
+
+/// The open write transaction [`StateStorage::transact`] hands its closure.
+pub struct StorageTxn<'a, 'txn> {
+    table: &'a mut redb::Table<'txn, &'static str, &'static [u8]>,
+}
+
+impl StorageTxn<'_, '_> {
+    /// The raw bytes stored under `key`, as this transaction sees them.
+    pub fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self.table.get(key)?.map(|value| value.value().to_vec()))
+    }
+
+    /// The JSON value stored under `key`.
+    pub fn get_json<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Result<Option<T>> {
+        match self.get(key)? {
+            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether anything is stored under `key`.
+    pub fn contains(&self, key: &str) -> Result<bool> {
+        Ok(self.table.get(key)?.is_some())
+    }
+
+    /// Store `bytes` under `key` as given.
+    pub fn put(&mut self, key: &str, bytes: &[u8]) -> Result<()> {
+        self.table.insert(key, bytes)?;
+        Ok(())
+    }
+
+    /// Store `value` under `key` as JSON, the way [`StateStorage::save`] does.
+    pub fn put_json<T: Serialize>(&mut self, key: &str, value: &T) -> Result<()> {
+        self.put(key, &serde_json::to_vec(value)?)
+    }
+
+    /// Remove `key`; nothing happens when it is absent.
+    pub fn remove(&mut self, key: &str) -> Result<()> {
+        self.table.remove(key)?;
+        Ok(())
+    }
+
+    /// Every key that starts with `prefix`, in key order.
+    pub fn keys_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        let mut keys = Vec::new();
+        for entry in self.table.range::<&str>(prefix..)? {
+            let (key, _) = entry?;
+            if !key.value().starts_with(prefix) {
+                break;
+            }
+            keys.push(key.value().to_owned());
+        }
+        Ok(keys)
     }
 }
 
@@ -262,6 +371,79 @@ mod tests {
 
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "app.redb must be created 0600, got {mode:o}");
+    }
+
+    /// A transaction's reads see its own writes, everything commits
+    /// together, and an `Err` leaves the store as it was.
+    #[test]
+    fn transact_commits_together_or_not_at_all() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = StateStorage::new(dir.path().join("txn.redb")).unwrap();
+        storage.save("kept", &1_u32).unwrap();
+
+        let seen = storage
+            .transact(|txn| {
+                txn.put_json("a", &"one")?;
+                txn.remove("kept")?;
+                txn.get_json::<String>("a")
+            })
+            .unwrap();
+        assert_eq!(seen.as_deref(), Some("one"));
+        assert_eq!(storage.load::<u32>("kept").unwrap(), None);
+
+        let failed: Result<()> = storage.transact(|txn| {
+            txn.put_json("b", &"two")?;
+            txn.remove("a")?;
+            anyhow::bail!("changed my mind")
+        });
+        assert!(failed.is_err());
+        assert_eq!(storage.load::<String>("a").unwrap().as_deref(), Some("one"));
+        assert_eq!(storage.load::<String>("b").unwrap(), None);
+    }
+
+    /// A retired session's handle refuses writes, clones included, while the
+    /// database itself and the next session's handle carry on.
+    #[test]
+    fn a_retired_session_view_refuses_writes_and_only_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = StateStorage::new(dir.path().join("retire.redb")).unwrap();
+        let old_session = root.session_view();
+        let old_clone = old_session.clone();
+        old_session.save("queue", &"old account's queue").unwrap();
+
+        old_session.retire();
+        let next_session = root.session_view();
+        next_session.save("queue", &"new account's queue").unwrap();
+
+        assert!(old_session.save("queue", &"a late save").is_err());
+        assert!(old_clone.save_binary("queue", &1_u8).is_err());
+        assert!(old_clone.write_batch(&[("queue", b"x")], &[]).is_err());
+        assert!(old_clone.remove("queue").is_err());
+        assert!(old_clone.transact(|txn| txn.remove("queue")).is_err());
+        assert_eq!(
+            root.load::<String>("queue").unwrap().as_deref(),
+            Some("new account's queue"),
+            "the late save changed nothing"
+        );
+        assert_eq!(
+            old_session.load::<String>("queue").unwrap().as_deref(),
+            Some("new account's queue"),
+            "reads still work"
+        );
+        root.save("other", &1_u8).unwrap();
+    }
+
+    #[test]
+    fn keys_with_prefix_stops_at_the_prefix() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = StateStorage::new(dir.path().join("prefix.redb")).unwrap();
+        for key in ["slot\u{1f}a", "slot\u{1f}b", "slots", "other", "sloz"] {
+            storage.save(key, &0_u8).unwrap();
+        }
+        let keys = storage
+            .transact(|txn| txn.keys_with_prefix("slot\u{1f}"))
+            .unwrap();
+        assert_eq!(keys, vec!["slot\u{1f}a", "slot\u{1f}b"]);
     }
 
     #[test]

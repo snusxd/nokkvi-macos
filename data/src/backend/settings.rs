@@ -18,6 +18,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::{
+    audio::eq::{EqBand, EqMode},
     services::settings::{ColumnPersist, SettingsManager},
     types::{
         hotkey_config::{HotkeyAction, HotkeyConfig, KeyCombo},
@@ -87,9 +88,7 @@ impl SettingsService {
 
     /// Reload settings from config.toml. See
     /// [`SettingsManager::reload_from_toml`] for the `Ok` / `Err` contract.
-    pub async fn reload_from_toml(
-        &self,
-    ) -> anyhow::Result<Vec<crate::services::toml_settings_io::TomlSection>> {
+    pub async fn reload_from_toml(&self) -> anyhow::Result<Vec<String>> {
         let mut sm = self.settings_manager.lock().await;
         sm.reload_from_toml()
     }
@@ -190,7 +189,24 @@ impl SettingsService {
     delegate_setter!(set_discord_app_id, String);
     delegate_setter!(set_eq_enabled, bool);
     delegate_setter!(set_eq_gains, [f32; 10]);
+    delegate_setter!(
+        /// Pick the equalizer layout that plays (Graphic / Parametric)
+        set_eq_mode,
+        EqMode
+    );
+    delegate_setter!(
+        /// Replace the Parametric layout's band list (clamped, at most
+        /// `EQ_MAX_BANDS` kept)
+        set_eq_bands,
+        Vec<EqBand>
+    );
     delegate_setter!(delete_custom_eq_preset, usize);
+    delegate_setter!(
+        /// Delete the saved Parametric profile at an index (nothing, past the
+        /// list)
+        delete_eq_profile,
+        usize
+    );
     delegate_setter!(set_crossfade_enabled, bool);
     delegate_setter!(
         /// Toggle Autoplay outside the Settings tab (player bar, hotkey, CLI)
@@ -200,6 +216,11 @@ impl SettingsService {
     delegate_setter!(set_bit_perfect, BitPerfectMode);
     delegate_setter!(set_font_family, String);
     delegate_setter!(set_now_playing_sidebar, bool);
+    delegate_setter!(
+        /// Set the nav tabs' order (tab keys, dragged along the bar)
+        set_nav_tab_order,
+        Vec<String>
+    );
     delegate_setter!(
         /// Set the nav tabs' order (tab keys, dragged along the bar)
         set_nav_tab_order,
@@ -239,6 +260,20 @@ impl SettingsService {
     ) -> anyhow::Result<()> {
         let mut sm = self.settings_manager.lock().await;
         sm.save_custom_eq_preset(name, gains)
+    }
+
+    /// Save a Parametric band list as a named profile (clamped, at most
+    /// `EQ_MAX_BANDS` bands kept)
+    pub async fn save_eq_profile(&self, name: String, bands: Vec<EqBand>) -> anyhow::Result<()> {
+        let mut sm = self.settings_manager.lock().await;
+        sm.save_eq_profile(name, bands)
+    }
+
+    /// Keep a loaded profile (an imported file, an AutoEq download) under
+    /// `name`, in place of a saved profile of that name
+    pub async fn put_eq_profile(&self, name: String, bands: Vec<EqBand>) -> anyhow::Result<()> {
+        let mut sm = self.settings_manager.lock().await;
+        sm.put_eq_profile(name, bands)
     }
 
     /// Set default playlist for quick-add and persist

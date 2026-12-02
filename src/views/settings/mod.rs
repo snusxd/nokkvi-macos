@@ -521,6 +521,8 @@ pub(crate) enum SettingsAction {
     OpenResetVisualizerDialog,
     /// Open the confirmation dialog for resetting all hotkey bindings
     OpenResetHotkeysDialog,
+    /// Put the nav tabs back in the built-in order
+    ResetTabOrder,
     /// Open the default-playlist picker modal (root-level overlay).
     OpenDefaultPlaylistPicker,
     /// Open the masked dialog to set/clear the ListenBrainz scrobble token.
@@ -556,6 +558,8 @@ pub(crate) struct SettingsViewData {
     pub theme_file: ThemeFile,
     pub active_theme_stem: String,
     pub hotkey_config: nokkvi_data::types::hotkey_config::HotkeyConfig,
+    /// The tab order the number keys follow, `None` while they keep their views.
+    pub tab_numbers: Option<crate::widgets::nav_bar::NavTabOrder>,
     pub is_light_mode: bool,
     pub rounded_mode: nokkvi_data::types::player_settings::RoundedMode,
     pub opacity_gradient: bool,
@@ -1015,6 +1019,9 @@ impl SettingsPage {
                                     | sentinel::SentinelKind::RestoreAllHotkeys,
                                 ) => {
                                     return Self::handle_restore_defaults(key_ref.as_ref());
+                                }
+                                Some(sentinel::SentinelKind::ResetTabOrder) => {
+                                    return SettingsAction::ResetTabOrder;
                                 }
                                 Some(sentinel::SentinelKind::SetListenBrainzToken) => {
                                     return SettingsAction::OpenListenBrainzTokenDialog;

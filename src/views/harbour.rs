@@ -129,7 +129,7 @@ pub enum HarbourSectionId {
 }
 
 /// The five one-press random draws of the Random block, in render order —
-/// mirroring the top nav's built-in tab order (`NAV_TABS`: Albums, Artists, Songs,
+/// mirroring the nav's built-in tab order (`NAV_TABS`: Albums, Artists, Songs,
 /// Genres, Playlists). Activation plays the row's PRE-DRAWN pick — exactly what
 /// the row previews (`play_random_kind` in `update::harbour`); a shelves reload
 /// is what re-rolls it.
@@ -426,7 +426,7 @@ pub(crate) const INSTANT_MIX_ICON: &str = "assets/icons/sparkles.svg";
 pub(crate) const INSTANT_MIX_TITLE: &str = "Instant Mix";
 
 /// The queue song playing now, as the Instant Mix row needs it: a mix of
-/// songs like it continues the queue (`AppService::continue_with_instant_mix`).
+/// songs like it continues the queue (`AppService::continue_with_mix`).
 /// Built by `Nokkvi::instant_mix_playing` only while a queue song plays
 /// (not paused, not stopped, not internet radio).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -783,7 +783,7 @@ pub(crate) fn build_harbour_rows(
         }
         // The "Random" block: five one-press quick-play rows (no expansion, no
         // picks to browse — each previews the pre-drawn pick activation plays),
-        // ordered to mirror the top nav's tab order (`NAV_TABS`). Pushed
+        // ordered to mirror the nav's built-in tab order (`NAV_TABS`). Pushed
         // unconditionally: a row whose draw hasn't landed shows its action copy
         // and its entity glyph rather than vanishing from the index.
         for kind in RandomKind::ALL {

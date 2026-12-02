@@ -64,6 +64,10 @@ pub(super) fn make_playback_update() -> PlaybackStateUpdate {
         artist: "Test Artist".to_string(),
         album: "Test Album".to_string(),
         art_url: None,
+        cover: crate::services::mpris_art_writer::CoverFile::None,
+        engine_on_item: true,
+        announced_row_gone: None,
+        read_at: std::time::Instant::now(),
         random: true,
         repeat: false,
         repeat_queue: false,
@@ -1925,7 +1929,7 @@ fn reset_session_state_clears_an_outstanding_seek() {
     );
     let epoch = app.seek.epoch.current();
 
-    let _ = app.reset_session_state();
+    let _ = app.reset_session_state(crate::update::components::SessionEnd::Ended);
 
     assert!(!app.seek.in_flight());
     assert_eq!(app.seek.queued(), None);

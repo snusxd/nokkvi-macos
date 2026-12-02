@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::{
-    audio::eq::{CustomEqPreset, EQ_BAND_COUNT},
+    audio::eq::{CustomEqPreset, EQ_BAND_COUNT, EqBand, EqMode, EqProfile},
     types::{
         player_settings::{
             ArtworkColumnMode, ArtworkCover, ArtworkResolution, ArtworkStretchFit, BitPerfectMode,
@@ -15,10 +15,11 @@ use crate::{
             FONT_SIZE_PX_DEFAULT, FadeOnSkip, FontWeight, IconSet, LYRICS_FONT_SIZE_PX_DEFAULT,
             LibraryPageSize, LyricsAlignment, LyricsBackdropBlur, LyricsMode, LyricsWordHighlight,
             NavDisplayMode, NavLayout, NormalizationLevel, RatingReminderTrigger, RoundedMode,
-            ScrollbarVisibility, SeekbarStyle, SlotRowHeight, StreamFormat, StreamMaxBitrate,
-            StripClickAction, TheaterControls, TrackArtwork, TrackInfoDisplay, VerboseConfig,
-            VisualizationMode, VolumeNormalizationMode, deserialize_bit_perfect_with_bool_compat,
-            deserialize_rounded_mode_with_bool_compat, deserialize_verbose_config_with_bool_compat,
+            ScrollbarVisibility, SeekbarStyle, SlotRowHeight, SongChangeNotification, StreamFormat,
+            StreamMaxBitrate, StripClickAction, TheaterControls, TrackArtwork, TrackInfoDisplay,
+            VerboseConfig, VisualizationMode, VolumeNormalizationMode,
+            deserialize_bit_perfect_with_bool_compat, deserialize_rounded_mode_with_bool_compat,
+            deserialize_string_list_lenient, deserialize_verbose_config_with_bool_compat,
         },
         view_columns::ViewColumns,
     },
@@ -146,8 +147,10 @@ pub struct TomlSettings {
     /// Whether the Now Playing sidebar is shown (default false).
     pub now_playing_sidebar: bool,
     /// The nav tabs' order (tab keys); empty = the built-in order.
-    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_string_list_lenient")]
     pub nav_tab_order: Vec<String>,
+    /// Whether 1 to 7 open the tab in that place instead of a fixed view.
+    pub number_keys_follow_tab_order: bool,
     pub horizontal_volume: bool,
     /// Whether the view-header toolbar auto-hides to a thin line until hovered
     /// or a sort/search shortcut is used (default true). Missing keys fill from
@@ -301,6 +304,18 @@ pub struct TomlSettings {
     #[serde(serialize_with = "round_f32_array")]
     pub eq_gains: [f32; EQ_BAND_COUNT],
     pub custom_eq_presets: Vec<CustomEqPreset>,
+    /// The layout that plays: `eq_mode = "parametric"` or `"graphic"`.
+    pub eq_mode: EqMode,
+    /// The Parametric layout's band list, written as an array of tables
+    /// (`[[settings.eq_bands]]` with `kind`, `freq`, `gain`, `q`, `enabled`)
+    /// with tidy numbers; read with `EqBand`'s own serde.
+    #[serde(serialize_with = "tidy_eq_bands")]
+    pub eq_bands: Vec<EqBand>,
+    /// Saved Parametric profiles: `[[settings.eq_profiles]]` with a `name`
+    /// and its `[[settings.eq_profiles.bands]]`, the bands as tidy as
+    /// `eq_bands`'.
+    #[serde(serialize_with = "tidy_eq_profiles")]
+    pub eq_profiles: Vec<EqProfile>,
 
     // -- System tray --
     #[serde(default)]
@@ -319,6 +334,9 @@ pub struct TomlSettings {
     /// the love hotkey or the `nokkvi love` IPC verb (default false).
     #[serde(default)]
     pub love_change_notification_enabled: bool,
+    /// When a song change shows a desktop notification (default off).
+    #[serde(default)]
+    pub song_change_notification: SongChangeNotification,
     #[serde(default)]
     pub rating_reminder_trigger: RatingReminderTrigger,
     #[serde(default = "default_rating_reminder_percent")]
@@ -359,6 +377,27 @@ fn round_f32<S: Serializer>(val: &f32, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_f64(rounded)
 }
 
+/// Write each band at the text precision (`tidied`: hundredths of a hertz and
+/// a decibel, thousandths of Q). Rounding a value read back from that text
+/// changes nothing, so a re-save never drifts.
+fn tidy_eq_bands<S: Serializer>(bands: &[EqBand], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(bands.iter().map(|band| crate::audio::eq::tidied(*band)))
+}
+
+/// Write each saved profile with its bands at the same text precision as
+/// `eq_bands` (see [`tidy_eq_bands`]).
+fn tidy_eq_profiles<S: Serializer>(profiles: &[EqProfile], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(profiles.iter().map(|profile| {
+        EqProfile {
+            name: profile.name.clone(),
+            bands: profile
+                .bands
+                .iter()
+                .map(|band| crate::audio::eq::tidied(*band))
+                .collect(),
+        }
+    }))
+}
 /// Serialize an f32 array with each element rounded to 4 decimal places.
 fn round_f32_array<S: Serializer, const N: usize>(arr: &[f32; N], s: S) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeSeq;
@@ -423,6 +462,7 @@ impl Default for TomlSettings {
             font_weight: FontWeight::default(),
             now_playing_sidebar: false,
             nav_tab_order: Vec::new(),
+            number_keys_follow_tab_order: false,
             horizontal_volume: false,
             autohide_toolbar: true,
             autohide_toolbar_height: 4,
@@ -489,11 +529,15 @@ impl Default for TomlSettings {
             eq_enabled: false,
             eq_gains: [0.0; EQ_BAND_COUNT],
             custom_eq_presets: Vec::new(),
+            eq_mode: EqMode::Graphic,
+            eq_bands: Vec::new(),
+            eq_profiles: Vec::new(),
             show_tray_icon: false,
             close_to_tray: false,
             rating_reminder_enabled: false,
             rating_change_notification_enabled: false,
             love_change_notification_enabled: false,
+            song_change_notification: SongChangeNotification::default(),
             rating_reminder_trigger: RatingReminderTrigger::default(),
             rating_reminder_percent: 75,
         }
@@ -571,6 +615,24 @@ mod tests {
     /// `Default` impl, this fails — that field would silently drift when the
     /// sparse writer omits it. (This guard caught `strip_separator` flipping
     /// Slash → Dot.)
+    /// A hand-written `nav_tab_order` of the wrong type must not fail the
+    /// section it sits in.
+    #[test]
+    fn a_wrongly_typed_tab_order_keeps_the_rest_of_the_section() {
+        for (written, read) in [
+            ("\"radio, queue\"", vec![]),
+            ("7", vec![]),
+            ("[1, 2]", vec![]),
+            ("[\"radio\", 3]", vec!["radio"]),
+            ("[\"radio\", \"queue\"]", vec!["radio", "queue"]),
+        ] {
+            let text = format!("crossfade_duration_secs = 11\nnav_tab_order = {written}\n");
+            let parsed: TomlSettings = toml::from_str(&text).expect(written);
+            assert_eq!(parsed.nav_tab_order, read, "{written}");
+            assert_eq!(parsed.crossfade_duration_secs, 11, "{written}");
+        }
+    }
+
     #[test]
     fn empty_table_deserializes_to_struct_default() {
         let empty: TomlSettings = toml::from_str("").expect("deserialize empty [settings]");
@@ -879,5 +941,188 @@ mod tests {
             !ts.light_mode,
             "None must preserve the struct default — no on-disk source means no override",
         );
+    }
+
+    fn parametric_settings() -> TomlSettings {
+        use crate::audio::eq::EqBandKind;
+        TomlSettings {
+            eq_mode: EqMode::Parametric,
+            eq_bands: vec![
+                EqBand::new(
+                    EqBandKind::LowShelf,
+                    105.123_456,
+                    5.556,
+                    std::f64::consts::FRAC_1_SQRT_2,
+                ),
+                EqBand {
+                    enabled: false,
+                    ..EqBand::new(EqBandKind::Peak, 3158.0, -1.8, 3.67)
+                },
+                EqBand::new(EqBandKind::HighPass, 25.0, 0.0, 0.5),
+            ],
+            ..TomlSettings::default()
+        }
+    }
+
+    /// A Parametric layout in `[settings]`: text → struct → text keeps the
+    /// mode and every band, writes tidy numbers (hundredths of a hertz and a
+    /// decibel, thousandths of Q), and a second save of what was read is the
+    /// same text, so re-saving never drifts.
+    #[test]
+    fn parametric_eq_round_trips_through_toml_without_drift() {
+        let settings = parametric_settings();
+        let first = toml::to_string_pretty(&settings).expect("serialize");
+        for needle in [
+            "eq_mode = \"parametric\"",
+            "[[eq_bands]]",
+            "kind = \"low_shelf\"",
+            "freq = 105.12\n",
+            "gain = 5.56\n",
+            "q = 0.707\n",
+            "enabled = false\n",
+            "kind = \"high_pass\"",
+        ] {
+            assert!(first.contains(needle), "missing {needle:?} in:\n{first}");
+        }
+
+        let read: TomlSettings = toml::from_str(&first).expect("deserialize");
+        assert_eq!(read.eq_mode, EqMode::Parametric);
+        assert_eq!(read.eq_bands.len(), settings.eq_bands.len());
+        for (wrote, got) in settings.eq_bands.iter().zip(&read.eq_bands) {
+            assert_eq!(wrote.kind, got.kind);
+            assert_eq!(wrote.enabled, got.enabled);
+            assert!(
+                (wrote.freq - got.freq).abs() <= 0.005,
+                "{wrote:?} / {got:?}"
+            );
+            assert!(
+                (wrote.gain - got.gain).abs() <= 0.005,
+                "{wrote:?} / {got:?}"
+            );
+            assert!((wrote.q - got.q).abs() <= 0.0005, "{wrote:?} / {got:?}");
+        }
+
+        let second = toml::to_string_pretty(&read).expect("re-serialize");
+        assert_eq!(first, second, "re-saving what was read must not drift");
+    }
+
+    /// `[[settings.eq_bands]]` is hand-editable: whole numbers read as
+    /// numbers, and `gain` / `enabled` may be left out (a pass filter has no
+    /// gain; a band is on unless it says otherwise).
+    #[test]
+    fn hand_written_eq_bands_load() {
+        use crate::audio::eq::EqBandKind;
+        let text = r#"
+eq_mode = "parametric"
+
+[[eq_bands]]
+kind = "peak"
+freq = 1000
+gain = -3
+q = 2
+
+[[eq_bands]]
+kind = "high_pass"
+freq = 30
+q = 0.7
+"#;
+        let ts: TomlSettings = toml::from_str(text).expect("hand-written bands parse");
+        assert_eq!(ts.eq_mode, EqMode::Parametric);
+        assert_eq!(
+            ts.eq_bands,
+            vec![
+                EqBand::new(EqBandKind::Peak, 1000.0, -3.0, 2.0),
+                EqBand::new(EqBandKind::HighPass, 30.0, 0.0, 0.7),
+            ]
+        );
+    }
+
+    fn profile_settings() -> TomlSettings {
+        use crate::audio::eq::EqBandKind;
+        TomlSettings {
+            eq_profiles: vec![
+                EqProfile {
+                    name: "HD 650".to_string(),
+                    bands: vec![
+                        EqBand::new(
+                            EqBandKind::LowShelf,
+                            105.123_456,
+                            6.504,
+                            std::f64::consts::FRAC_1_SQRT_2,
+                        ),
+                        EqBand {
+                            enabled: false,
+                            ..EqBand::new(EqBandKind::Peak, 2263.0, -3.1, 0.85)
+                        },
+                    ],
+                },
+                EqProfile {
+                    name: "Desk speakers".to_string(),
+                    bands: vec![EqBand::new(EqBandKind::HighPass, 45.0, 0.0, 0.5)],
+                },
+            ],
+            ..TomlSettings::default()
+        }
+    }
+
+    /// Saved profiles in `[settings]`: text -> struct -> text keeps every
+    /// name and band, writes the bands as tidy as `eq_bands` (hundredths of
+    /// a hertz and a decibel, thousandths of Q), and a second save of what
+    /// was read is the same text, so re-saving never drifts.
+    #[test]
+    fn eq_profiles_round_trip_through_toml_without_drift() {
+        let settings = profile_settings();
+        let first = toml::to_string_pretty(&settings).expect("serialize");
+        for needle in [
+            "[[eq_profiles]]",
+            "name = \"HD 650\"",
+            "[[eq_profiles.bands]]",
+            "kind = \"low_shelf\"",
+            "freq = 105.12\n",
+            "gain = 6.5\n",
+            "q = 0.707\n",
+            "enabled = false\n",
+            "name = \"Desk speakers\"",
+            "kind = \"high_pass\"",
+        ] {
+            assert!(first.contains(needle), "missing {needle:?} in:\n{first}");
+        }
+
+        let read: TomlSettings = toml::from_str(&first).expect("deserialize");
+        assert_eq!(read.eq_profiles.len(), 2);
+        for (wrote, got) in settings.eq_profiles.iter().zip(&read.eq_profiles) {
+            assert_eq!(wrote.name, got.name);
+            assert_eq!(wrote.bands.len(), got.bands.len());
+            for (wrote, got) in wrote.bands.iter().zip(&got.bands) {
+                assert_eq!(*got, crate::audio::eq::tidied(*wrote));
+            }
+        }
+
+        let second = toml::to_string_pretty(&read).expect("re-serialize");
+        assert_eq!(first, second, "re-saving what was read must not drift");
+        let third: TomlSettings = toml::from_str(&second).expect("deserialize again");
+        assert_eq!(
+            toml::to_string_pretty(&third).expect("serialize again"),
+            second
+        );
+    }
+
+    /// A hand-written profile may leave its bands out: it reads as an empty
+    /// list, and the rest of `[settings]` still loads.
+    #[test]
+    fn a_hand_written_profile_without_bands_loads_empty() {
+        let ts: TomlSettings = toml::from_str(
+            r#"
+eq_enabled = true
+
+[[eq_profiles]]
+name = "Empty"
+"#,
+        )
+        .expect("parses");
+        assert!(ts.eq_enabled);
+        assert_eq!(ts.eq_profiles.len(), 1);
+        assert_eq!(ts.eq_profiles[0].name, "Empty");
+        assert!(ts.eq_profiles[0].bands.is_empty());
     }
 }

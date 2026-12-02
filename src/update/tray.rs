@@ -84,6 +84,7 @@ impl Nokkvi {
                     format!("{} — {}", self.playback.title, self.playback.artist)
                 };
                 connection.set_playing_state(self.playback.playing, title);
+                connection.set_private_mode(self.private_mode.is_on());
                 self.tray_connection = Some(connection);
                 Task::none()
             }
@@ -91,8 +92,22 @@ impl Nokkvi {
             TrayEvent::PlayPause => Task::done(Message::Playback(PlaybackMessage::TogglePlay)),
             TrayEvent::Next => Task::done(Message::Playback(PlaybackMessage::NextTrack)),
             TrayEvent::Previous => Task::done(Message::Playback(PlaybackMessage::PrevTrack)),
+            TrayEvent::TogglePrivateMode => {
+                Task::done(Message::Playback(PlaybackMessage::TogglePrivateMode))
+            }
             TrayEvent::Quit => Task::done(Message::QuitApp),
         }
+    }
+
+    /// The hamburger's "Close to Tray": close the window into the tray, the
+    /// way the tray's Show / Hide does.
+    /// With the tray icon off nothing could reopen the window, so it stays.
+    pub fn handle_close_to_tray(&mut self) -> Task<Message> {
+        if !self.settings.show_tray_icon {
+            debug!(" Close to Tray with the tray icon off — keeping the window");
+            return Task::none();
+        }
+        self.set_window_hidden(true)
     }
 
     /// Window close (X button) interception. Destroys the window into the
@@ -107,18 +122,28 @@ impl Nokkvi {
     /// `Message::ShutdownComplete` regardless of whether the timeout fired —
     /// the OS reaps anything left after process exit anyway.
     pub fn handle_window_close_requested(&mut self, id: window::Id) -> Task<Message> {
-        // Theater Mode must not greet the next window (or linger into exit).
-        self.exit_theater_for_closing_window();
-        self.milkdrop_on_window_closed();
         if self.settings.show_tray_icon && self.settings.close_to_tray {
             debug!(" Close requested → destroying window (will reopen via tray)");
+            // Theater Mode must not greet the next window.
+            self.exit_theater_for_closing_window();
+            self.milkdrop_on_window_closed();
             self.tray_window_hidden = true;
             self.main_window_id = None;
+            self.window.focused = false;
             window::close(id)
         } else {
-            debug!(" Close requested → beginning bounded shutdown sequence");
-            self.begin_shutdown()
+            self.handle_quit_app()
         }
+    }
+
+    /// Quit: the app menu's, the tray's, and the X button's when it doesn't
+    /// close to the tray. Begins the bounded shutdown, which ends in the exit.
+    pub fn handle_quit_app(&mut self) -> Task<Message> {
+        debug!(" Quit → beginning bounded shutdown sequence");
+        // Theater Mode must not linger into exit.
+        self.exit_theater_for_closing_window();
+        self.milkdrop_on_window_closed();
+        self.begin_shutdown()
     }
 
     /// Fire the async shutdown future and map its completion to
@@ -210,6 +235,8 @@ impl Nokkvi {
                 return Task::none();
             };
             self.tray_window_hidden = true;
+            // It may get no word of it, and the next window is another one.
+            self.window.focused = false;
             window::close(id)
         } else {
             // Open a fresh window. handle_window_opened will set

@@ -414,6 +414,27 @@ fn a_tick_that_wants_no_fill_leaves_the_flag_alone() {
     assert!(!app.autoplay.in_flight, "progressive load");
 }
 
+/// Consume wins over Repeat: the queue drains instead of looping, so a low
+/// runway is a queue about to end and wants a batch, whichever Repeat is on.
+/// Autoplay once waited for a loop that never came and the music stopped.
+#[test]
+fn a_tick_under_consume_wants_a_fill_whatever_repeat_says() {
+    for (why, repeat, repeat_queue) in [("Repeat One", true, false), ("Repeat Queue", false, true)]
+    {
+        let tick = |consume| PlaybackStateUpdate {
+            repeat,
+            repeat_queue,
+            consume,
+            ..low_runway_tick()
+        };
+        let mut app = autoplay_app();
+        let _ = app.handle_playback_state_updated(tick(false));
+        assert!(!app.autoplay.in_flight, "{why} alone: the queue loops");
+        let _ = app.handle_playback_state_updated(tick(true));
+        assert!(app.autoplay.in_flight, "{why} with Consume: it drains");
+    }
+}
+
 #[test]
 fn a_song_change_resets_the_retry_state() {
     let mut app = autoplay_app();
@@ -568,6 +589,21 @@ fn a_run_out_while_off_or_under_repeat_marks_nothing() {
     assert!(!app.autoplay.resume_pending, "Repeat on");
 }
 
+/// The queue drained under Consume with Repeat on: that is a queue end like
+/// any other, and the next batch plays when it lands.
+#[test]
+fn a_run_out_under_consume_and_repeat_asks_for_a_batch_to_resume_into() {
+    let mut app = autoplay_app();
+    let _ = app.handle_playback_state_updated(make_playback_update());
+    let _ = app.handle_playback_state_updated(PlaybackStateUpdate {
+        repeat_queue: true,
+        consume: true,
+        ..ran_out_tick(1)
+    });
+    assert!(app.autoplay.resume_pending);
+    assert!(app.autoplay.in_flight);
+}
+
 /// An app whose queue just ran out with Autoplay on: resume pending, the
 /// fill in flight.
 fn ran_out_app() -> crate::Nokkvi {
@@ -610,7 +646,7 @@ fn the_pending_resume_clears_when_the_mode_goes_off_or_the_session_resets() {
     assert!(!app.autoplay.resume_pending, "mode off");
 
     let mut app = ran_out_app();
-    let _ = app.reset_session_state();
+    let _ = app.reset_session_state(crate::update::components::SessionEnd::Ended);
     assert_eq!(app.autoplay, AutoplayState::default(), "session reset");
 }
 

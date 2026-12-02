@@ -36,9 +36,16 @@ impl Nokkvi {
     /// Bumps `now_playing_timer_id` first so any in-flight timer from a prior
     /// context (a previous song, or a repeat-one loop) is invalidated, then
     /// returns a task that waits the debounce interval before dispatching a
-    /// single `NowPlaying`. Shared by `handle_scrobble_on_song_change` and
-    /// `handle_scrobble_track_looped` so the two paths never drift.
+    /// single `NowPlaying`. Shared by every path that announces a queue song
+    /// (a song change, a lap, a resume, the heartbeat) so they never drift.
+    ///
+    /// Arms nothing while a station plays: the tracker still names the last
+    /// queue song then (its listening time is that song's), and a resume of
+    /// the paused station once announced it to the server.
     pub(crate) fn arm_now_playing(&mut self, song_id: String) -> Task<Message> {
+        if !self.active_playback.is_queue() {
+            return Task::none();
+        }
         self.scrobble.now_playing_timer_id += 1;
         let timer_id = self.scrobble.now_playing_timer_id;
         debug!(
@@ -55,19 +62,27 @@ impl Nokkvi {
     }
 
     pub(crate) fn handle_scrobble_now_playing(
-        &self,
+        &mut self,
         timer_id: u64,
         song_id: String,
     ) -> Task<Message> {
-        // Skip if scrobbling is disabled
-        if !self.settings.scrobbling_enabled {
+        // Scrobbling off, or a private play
+        if !self.reports_song(&song_id) {
             return Task::none();
         }
         // Only send if timer_id matches (not stale from rapid song changes)
         if timer_id != self.scrobble.now_playing_timer_id {
             return Task::none();
         }
+        // Asked again where it is sent: a station started during the
+        // debounce plays by now, and the queue song does not. Nor does a
+        // song stopped or paused inside it: the tick arms a new one when it
+        // is heard again.
+        if !self.queue_song_is_playing() {
+            return Task::none();
+        }
         debug!(" [SCROBBLE] Sending now-playing for: {}", song_id);
+        self.scrobble.now_playing_song = Some(song_id.clone());
         // Capture the song id + the live timer generation so the success path
         // can chain a periodic refresh keyed on this generation. A later song
         // change / loop bumps now_playing_timer_id, which the refresh handler
@@ -111,15 +126,28 @@ impl Nokkvi {
         )
     }
 
+    /// Whether a queue song is being heard: the transport plays, unpaused,
+    /// no station has the engine, and the last tick found the engine on the
+    /// queue's song (not on a station a play just left, nor on the song
+    /// before while a skip's decoder builds). A now-playing goes out only
+    /// then, the first one and every heartbeat after it.
+    fn queue_song_is_playing(&self) -> bool {
+        self.playback.playing
+            && !self.playback.paused
+            && self.active_playback.is_queue()
+            && !self.playback.engine_elsewhere
+    }
+
     /// Map a scrobble submission's outcome to its message. A rejected session
     /// goes to login; its in-flight guard stays up, so the dead session is
     /// not asked again (`reset_session_state` clears it for the next login).
     pub(crate) fn scrobble_submission_message(
+        play: u64,
         result: Result<ScrobbledSong, ScrobbleError>,
     ) -> Message {
         match result {
             Err(ScrobbleError::SessionRejected) => Message::SessionExpired,
-            result => Message::Scrobble(ScrobbleMessage::SubmissionResult(result)),
+            result => Message::Scrobble(ScrobbleMessage::SubmissionResult { play, result }),
         }
     }
 
@@ -149,13 +177,10 @@ impl Nokkvi {
         timer_id: u64,
         song_id: String,
     ) -> Task<Message> {
-        if !self.settings.scrobbling_enabled {
+        if !self.reports_song(&song_id) {
             return Task::none();
         }
-        let live = timer_id == self.scrobble.now_playing_timer_id
-            && self.playback.playing
-            && !self.playback.paused
-            && self.active_playback.is_queue();
+        let live = timer_id == self.scrobble.now_playing_timer_id && self.queue_song_is_playing();
         if !live {
             return Task::none();
         }
@@ -166,9 +191,12 @@ impl Nokkvi {
         self.arm_now_playing(song_id)
     }
 
-    pub(crate) fn handle_scrobble_submit(&self, song_id: String) -> Task<Message> {
-        // Skip if scrobbling is disabled
-        if !self.settings.scrobbling_enabled {
+    /// Send the scrobble for `song_id`. `play` is the tracked play it was
+    /// decided for and comes back with the answer.
+    pub(crate) fn handle_scrobble_submit(&self, song_id: String, play: u64) -> Task<Message> {
+        // Scrobbling off, or a private play (the decision asked too, but this
+        // message may have waited while private mode went on)
+        if !self.reports_song(&song_id) {
             return Task::none();
         }
         debug!(" [SCROBBLE] Submitting scrobble for: {}", song_id);
@@ -192,7 +220,7 @@ impl Nokkvi {
                     Err(ScrobbleError::Failed("No API client".to_string()))
                 }
             },
-            Self::scrobble_submission_message,
+            move |result| Self::scrobble_submission_message(play, result),
         )
     }
 
@@ -233,18 +261,30 @@ impl Nokkvi {
 
     /// Handle the result of a scrobble submission. On success, dispatch a local
     /// play-count increment so the UI tracks Navidrome without needing a refetch.
+    ///
+    /// `play` is the play the submission was for. The latches belong to the
+    /// tracked play, so an answer for an earlier one (the previous song's or
+    /// lap's submission, sent at the change) leaves them alone: taken as the
+    /// tracked play's, an accepted one marked the new play submitted and it
+    /// was never scrobbled, and a failed one reopened its in-flight guard.
+    /// What the server counted is the same either way, so the play count,
+    /// the rating reminder and the list refresh follow every accepted one.
     pub(crate) fn handle_scrobble_submission_result(
         &mut self,
+        play: u64,
         result: Result<ScrobbledSong, ScrobbleError>,
     ) -> Task<Message> {
+        let tracked = self.scrobble.play.accepts(play);
         match result {
             Ok(scrobbled) => {
                 let change = scrobbled.library_change();
                 let song_id = scrobbled.song_id;
                 debug!(" [SCROBBLE] ✅ Submission accepted for {}", song_id);
                 // Latch on CONFIRMED success only, and clear the in-flight guard.
-                self.scrobble.submitted = true;
-                self.scrobble.submission_in_flight = false;
+                if tracked {
+                    self.scrobble.submitted = true;
+                    self.scrobble.submission_in_flight = false;
+                }
                 // Rating reminder (scrobble-confirmed trigger): a confirmed
                 // scrobble means the server counted a real listen — the moment
                 // to nudge the user to rate the track before it's gone. This one
@@ -274,8 +314,16 @@ impl Nokkvi {
                 // Leave `submitted` false so the next tick retries this song's
                 // scrobble; clear the in-flight guard so the retry can fire.
                 // Transient blips (offline, 5xx) thus survive within the song.
-                warn!(" [SCROBBLE] Submission failed (will retry): {}", e);
-                self.scrobble.submission_in_flight = false;
+                if tracked {
+                    warn!(" [SCROBBLE] Submission failed (will retry): {}", e);
+                    self.scrobble.submission_in_flight = false;
+                } else {
+                    // Nothing retries a play that is no longer tracked.
+                    warn!(
+                        " [SCROBBLE] Submission failed for a play already left (not retried): {}",
+                        e
+                    );
+                }
                 Task::none()
             }
             // The server answered no: asking again gets the same answer, so
@@ -293,42 +341,116 @@ impl Nokkvi {
         }
     }
 
-    /// Handle a track-looped event from the audio engine (repeat-one mode).
+    /// Whether the play that just ended (a lap, or the play before a start
+    /// by hand) is submitted: heard past its threshold, not submitted yet,
+    /// and none of it private. Judged by the tracked play, whose seconds are
+    /// on the clock, against its own length.
+    pub(crate) fn finished_lap_submits(&self) -> bool {
+        !self.private_mode.is_on()
+            && !self.scrobble.private
+            && self
+                .scrobble
+                .should_scrobble(self.tracked_song_length(), self.settings.scrobble_threshold)
+    }
+
+    /// End the tracked play and start tracking `next` (a song change, or a
+    /// new play of the same song). `owed` is the ended play's song when it
+    /// is still to be submitted; the submission comes back carrying that
+    /// play's own number, read here before the reset moves on, so its
+    /// answer is never taken for the new play's
+    /// (`handle_scrobble_submission_result`).
+    pub(crate) fn track_new_play(
+        &mut self,
+        owed: Option<String>,
+        next: Option<String>,
+        position: f32,
+        duration: u32,
+    ) -> Option<ScrobbleMessage> {
+        let submit = owed.map(|song_id| ScrobbleMessage::Submit {
+            song_id,
+            play: self.scrobble.play.current(),
+        });
+        self.scrobble.reset_for_new_song(next, position, duration);
+        submit
+    }
+
+    /// The tracked song's length in seconds: the one its play started with
+    /// (or the tick filled in), else the tick's. The tick's alone reads 0
+    /// for a play told ahead of its first tick and names another stream
+    /// while a station plays, and a play judged against 0 is never
+    /// submitted.
+    fn tracked_song_length(&self) -> u32 {
+        if self.scrobble.current_song_duration > 0 {
+            self.scrobble.current_song_duration
+        } else {
+            self.playback.duration
+        }
+    }
+
+    /// The tracked song starts again from its top with no song change in
+    /// between: a new play of it. The tick compares song ids and sees
+    /// nothing then, so the backend says so (the loop receiver
+    /// `PlaybackController::new` returns):
     ///
-    /// Called when the loop receiver from `PlaybackController::new` fires, after
-    /// the engine detects that the same URL was reloaded (i.e., `is_loop = true`). This is
-    /// the authoritative signal for repeat-one loops — it replaces the old
-    /// position-rewind heuristic in `track_listening_time`.
+    /// - a lap: a track completion after which the same song plays again
+    ///   (repeat-one, a one-song queue under Repeat, the same song on the
+    ///   next queue row), however the engine got there: a lap joined
+    ///   gaplessly, one blended and one loaded afresh all send it;
+    /// - a start by hand: the playing row clicked again, the song played
+    ///   again from a library view or after a station, Next around a
+    ///   one-song queue, Play after Stop, the first Play of the song a login
+    ///   restored. Previous-as-rewind and the seek bar are seeks: the same
+    ///   play carries on.
     ///
-    /// Submits a scrobble for the play that just completed (if threshold was met),
-    /// then resets `ScrobbleState` so the next loop can accumulate fresh listening
-    /// time and potentially scrobble again.
-    pub(crate) fn handle_scrobble_track_looped(&mut self, song_id: String) -> Task<Message> {
+    /// Submits a scrobble for the play that just ended (if its threshold was
+    /// met and it is still owed), then resets `ScrobbleState` so the new play
+    /// counts its own seconds, can be scrobbled again and is announced.
+    /// Seconds heard under the threshold before a start by hand are dropped
+    /// with their play, as a skip away from the song drops them.
+    pub(crate) fn handle_scrobble_song_started_again(&mut self, song_id: String) -> Task<Message> {
         debug!(
-            "📊 [SCROBBLE] TrackLooped received for song: {} (listened {:.0}s, submitted: {})",
+            "📊 [SCROBBLE] SongStartedAgain received for song: {} (listened {:.0}s, submitted: {})",
             song_id, self.scrobble.listening_time, self.scrobble.submitted
         );
 
-        let dur = self.playback.duration;
+        // A new play of the tracked song, or nobody's. The seconds on the
+        // clock belong to the tracked song, so a signal that names another
+        // one (a click that overtook a lap, with its tick already in)
+        // submits and resets nothing: that song's own change is the tick's
+        // to handle, and a reset here would hide it from the tick.
+        if self.scrobble.current_song_id.as_deref() != Some(song_id.as_str()) {
+            debug!(
+                "📊 [SCROBBLE] New play of {} ignored: tracking {:?}",
+                song_id, self.scrobble.current_song_id
+            );
+            return Task::none();
+        }
+
+        // The next lap is prepared like any next track. The latch reopens on
+        // a song or queue-row change and a lap is neither, so a lap joined
+        // gaplessly (which moves no next-track epoch) left it shut, and the
+        // lap after it ended in a stop and a fresh load. The first tick of
+        // the new play reopens it (`EngineState::lap_reopens_prep`).
+        self.engine.lap_reopens_prep = true;
+
+        // The same song, so the same length (`track_listening_time` fills
+        // in one still unknown).
+        let dur = self.tracked_song_length();
 
         // Submit if threshold was met and not already submitted
-        let submit_task = if self
-            .scrobble
-            .should_scrobble(dur, self.settings.scrobble_threshold)
-        {
+        let owed = self.finished_lap_submits().then(|| song_id.clone());
+        if owed.is_some() {
             debug!(
-                "📊 [SCROBBLE] Submitting on loop: {} (listened {:.0}s / {}s total)",
+                "📊 [SCROBBLE] Submitting the play before: {} (listened {:.0}s / {}s total)",
                 song_id, self.scrobble.listening_time, dur
             );
-            Task::done(Message::Scrobble(ScrobbleMessage::Submit(song_id.clone())))
-        } else {
-            Task::none()
-        };
+        }
 
-        // Reset for the next loop (position 0, fresh listening time,
-        // submitted=false). The looped track keeps the same duration.
-        self.scrobble
-            .reset_for_new_song(Some(song_id.clone()), 0.0, dur);
+        // Reset for the new play (position 0, fresh listening time,
+        // submitted=false).
+        let submit_task = self
+            .track_new_play(owed, Some(song_id.clone()), 0.0, dur)
+            .map_or_else(Task::none, |submit| Task::done(Message::Scrobble(submit)));
 
         // Debounced "now playing" — shared arming helper bumps the timer
         // generation so any in-flight timer from a previous context is
@@ -341,6 +463,10 @@ impl Nokkvi {
     /// Submit a radio now-playing update directly to the scrobble services
     /// (ListenBrainz, Last.fm). No-ops in the backend for an unconfigured target.
     pub(crate) fn handle_radio_now_playing(&self, track: ScrobbleTrack) -> Task<Message> {
+        // This message may have waited while private mode went on.
+        if self.hides_radio_track(&track.artist, &track.title) {
+            return Task::none();
+        }
         debug!(
             " [SCROBBLE] Radio now-playing: {} - {}",
             track.artist, track.title
@@ -360,6 +486,10 @@ impl Nokkvi {
         started_at: i64,
         targets: ScrobbleTargets,
     ) -> Task<Message> {
+        // This message may have waited while private mode went on.
+        if self.hides_radio_track(&track.artist, &track.title) {
+            return Task::none();
+        }
         debug!(
             " [SCROBBLE] Radio submit: {} - {} @ {} (lb={}, lf={})",
             track.artist, track.title, started_at, targets.listenbrainz, targets.lastfm
@@ -554,9 +684,9 @@ impl Nokkvi {
         paused: bool,
         tasks: &mut Vec<Task<Message>>,
     ) {
-        // Feature gate: when radio scrobbling is off, keep no tracking so a
-        // later enable starts fresh.
-        if !self.settings.radio_scrobbling_enabled {
+        // Feature gate: when radio scrobbling is off, or private mode hides
+        // this title, keep no tracking so a later enable starts fresh.
+        if !self.settings.radio_scrobbling_enabled || self.hides_current_play() {
             self.radio_scrobble.clear();
             return;
         }
@@ -654,14 +784,19 @@ impl Nokkvi {
             ScrobbleMessage::NowPlaying(timer_id, song_id) => {
                 self.handle_scrobble_now_playing(timer_id, song_id)
             }
-            ScrobbleMessage::Submit(song_id) => self.handle_scrobble_submit(song_id),
-            ScrobbleMessage::SubmissionResult(result) => {
-                self.handle_scrobble_submission_result(result)
+            ScrobbleMessage::Submit { song_id, play } => self.handle_scrobble_submit(song_id, play),
+            ScrobbleMessage::SubmissionResult { play, result } => {
+                self.handle_scrobble_submission_result(play, result)
             }
             ScrobbleMessage::NowPlayingResult(result) => {
                 Self::handle_scrobble_now_playing_result(result)
             }
-            ScrobbleMessage::TrackLooped(song_id) => self.handle_scrobble_track_looped(song_id),
+            ScrobbleMessage::NowPlayingWithdrawn(result) => {
+                Self::handle_now_playing_withdrawn(result)
+            }
+            ScrobbleMessage::SongStartedAgain(song_id) => {
+                self.handle_scrobble_song_started_again(song_id)
+            }
             ScrobbleMessage::NowPlayingRefresh(timer_id, song_id) => {
                 self.handle_scrobble_now_playing_refresh(timer_id, song_id)
             }

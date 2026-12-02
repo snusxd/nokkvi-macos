@@ -176,8 +176,12 @@ pub struct Nokkvi {
     // -------------------------------------------------------------------------
     pub app_service: Option<AppService>,
     pub sfx_engine: nokkvi_data::audio::SfxEngine,
-    /// Cached StateStorage handle for reuse after logout (avoids redb exclusive lock conflict)
+    /// The one open handle on app.redb, from launch (redb locks the file, so
+    /// every `AppService` and every saved-account change reuses it). `None`
+    /// only when the launch could not open the file, and in tests.
     pub cached_storage: Option<nokkvi_data::services::state_storage::StateStorage>,
+    /// The saved accounts and the one in use (`update/accounts.rs`).
+    pub accounts: crate::state::AccountsState,
 
     // -------------------------------------------------------------------------
     // Screen/Navigation State
@@ -358,9 +362,14 @@ pub struct Nokkvi {
     pub(crate) mpris_track: services::mpris::PublishedTrack,
     /// Discord Rich Presence worker, driven from the playback tick.
     pub(crate) discord: crate::state::DiscordState,
-    /// Handle to push rate-this-track reminders to the notification service.
-    /// `None` until the subscription connects (or while the feature is off).
+    /// The private mode switch: while it is on, nothing about what plays is
+    /// reported. In memory only, so every launch starts with it off.
+    pub(crate) private_mode: crate::state::PrivateMode,
+    /// Handle to push desktop notifications to the notification service.
+    /// `None` until the subscription starts.
     pub notification_connection: Option<services::notifications::NotificationConnection>,
+    /// What plays, and whether its song change was announced.
+    pub(crate) song_notifier: crate::state::SongNotifier,
     /// The last song a rating reminder fired for — the once-per-track latch
     /// that keeps repeat-one loops (which clear the scrobble latch each lap)
     /// from re-reminding the same track.
@@ -440,6 +449,9 @@ pub struct Nokkvi {
     /// The key press now held down touched the tab highlight (it was up, or
     /// the press raised it), so its repeats are dropped.
     pub(crate) nav_press_held: bool,
+    /// The Escape whose key event comes next dropped a dragged nav tab back
+    /// (`take_tab_drag_escape`).
+    pub(crate) tab_drag_took_escape: bool,
 }
 
 // ============================================================================
@@ -451,31 +463,52 @@ impl Default for Nokkvi {
         // Load server_url + username from config.toml
         let config = nokkvi_data::credentials::load_credentials();
 
-        // Try to load stored session (JWT + subsonic credential) from redb. It
-        // resumes only as the server and user it belongs to: a config.toml
-        // edited to name another one gets the login screen instead, so the
-        // session's tokens never go there (`resume_identity`).
-        let loaded = nokkvi_data::credentials::load_session();
-        let resume_as = loaded.as_ref().and_then(|session| {
-            nokkvi_data::credentials::resume_identity(config.as_ref(), session.owner.as_ref())
-        });
-        if loaded.is_some() && resume_as.is_none() {
+        // Open app.redb once and read what the launch needs from it: the
+        // saved accounts, and the session to resume (JWT + subsonic
+        // credential). A session resumes only as the server and user it
+        // belongs to: a config.toml edited to name another one gets that
+        // account's own saved session, or the login screen, so a session's
+        // tokens never go anywhere else (`accounts::startup`).
+        let storage = match nokkvi_data::credentials::open_session_storage() {
+            Ok(storage) => Some(storage),
+            Err(e) => {
+                tracing::warn!("Could not open app.redb at launch: {e:#}");
+                None
+            }
+        };
+        let startup = storage
+            .as_ref()
+            .map(|storage| nokkvi_data::accounts::startup(storage, config.as_ref()))
+            .unwrap_or_default();
+        let resume_as = startup
+            .resume
+            .as_ref()
+            .map(|(owner, _)| (owner.server_url.clone(), owner.username.clone()));
+        if resume_as.is_none() && config.is_some() {
             tracing::info!(
                 target: "nokkvi::auth",
-                "Stored session not resumed: config.toml names another server or user"
+                "No saved session to resume for the account config.toml names"
             );
         }
-        let stored_session =
-            loaded
-                .zip(resume_as.clone())
-                .map(
-                    |(session, (server_url, username))| crate::state::StoredSession {
-                        server_url,
-                        username,
-                        jwt_token: session.jwt_token,
-                        subsonic_credential: session.subsonic_credential,
-                    },
-                );
+        let stored_session = startup
+            .resume
+            .map(|(owner, session)| crate::state::StoredSession {
+                server_url: owner.server_url,
+                username: owner.username,
+                jwt_token: session.jwt_token,
+                subsonic_credential: session.subsonic_credential,
+            });
+        let mut accounts = crate::state::AccountsState {
+            list: startup.accounts,
+            ..Default::default()
+        };
+        accounts.refresh_clock();
+        // The handle stays open for the whole run: redb locks the file, so
+        // every `AppService` and every account change reuses this one
+        // (`cached_storage`). A test build drops it instead: its tests share
+        // one database path, and whichever test opened it first would hold
+        // it against all the others.
+        let cached_storage = if cfg!(test) { None } else { storage };
         let should_auto_login = stored_session.is_some();
 
         debug!(
@@ -503,7 +536,8 @@ impl Default for Nokkvi {
             similar_page: views::SimilarPage::new(),
             harbour_page: views::HarbourPage::new(),
             app_service: None,
-            cached_storage: None,
+            cached_storage,
+            accounts,
             sfx_engine: nokkvi_data::audio::SfxEngine::default(),
             screen: Screen::Login,
             current_view: View::Queue,
@@ -592,7 +626,9 @@ impl Default for Nokkvi {
             last_mpris_position_us: 0,
             mpris_track: services::mpris::PublishedTrack::default(),
             discord: crate::state::DiscordState::default(),
+            private_mode: crate::state::PrivateMode::default(),
             notification_connection: None,
+            song_notifier: crate::state::SongNotifier::default(),
             last_reminded_song_id: None,
             tray_connection: None,
             tray_window_hidden: false,
@@ -610,6 +646,7 @@ impl Default for Nokkvi {
             roulette: None,
             nav_focus: None,
             nav_press_held: false,
+            tab_drag_took_escape: false,
         }
     }
 }
@@ -835,22 +872,13 @@ impl Nokkvi {
         #[cfg(not(target_os = "linux"))]
         let tray = iced::Subscription::none();
 
-        // Rating desktop notifications (the rate-reminder AND the rate-change
-        // confirmation share one service). Conditionally spawned like the tray:
-        // when BOTH features are off the subscription leaves the batch and iced
-        // cancels it, closing the command channel and tearing down the dbus
-        // connection. So we never hold a session-bus connection unless at least
-        // one feature is on. Each feature still gates its own sends, so the
-        // shared connection only carries the commands the user opted into.
+        // Desktop notifications. Always running, because `nokkvi now-playing`
+        // is answered with every notification setting off; it connects to the
+        // session bus only for the first notification. Each setting gates its
+        // own sends, so the service only gets the commands the user opted into.
         #[cfg(target_os = "linux")]
-        let notifications = if self.settings.rating_reminder_enabled
-            || self.settings.rating_change_notification_enabled
-            || self.settings.love_change_notification_enabled
-        {
-            iced::Subscription::run(services::notifications::run).map(Message::Notification)
-        } else {
-            iced::Subscription::none()
-        };
+        let notifications =
+            iced::Subscription::run(services::notifications::run).map(Message::Notification);
         #[cfg(not(target_os = "linux"))]
         let notifications = iced::Subscription::none();
 
@@ -880,11 +908,13 @@ impl Nokkvi {
             )
         });
 
-        // Subscription for repeat-one loop scrobble events.
-        // `loop_subscription::run()` reads from the global OnceLock receiver
-        // registered at login time; each emitted String is a looping song ID.
-        let loop_sub = iced::Subscription::run(services::loop_subscription::run)
-            .map(|song_id| Message::Scrobble(app_message::ScrobbleMessage::TrackLooped(song_id)));
+        // Subscription for the scrobbler's "the same song starts again"
+        // events (a lap, or a start by hand). `loop_subscription::run()`
+        // reads from the global OnceLock receiver registered at login time;
+        // each emitted String is that song's ID.
+        let loop_sub = iced::Subscription::run(services::loop_subscription::run).map(|song_id| {
+            Message::Scrobble(app_message::ScrobbleMessage::SongStartedAgain(song_id))
+        });
 
         // Queue-changed subscription: fires after each track auto-advance
         // (post-consume, post-refresh_from_queue). Guarantees the UI gets

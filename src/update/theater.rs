@@ -272,6 +272,7 @@ pub(crate) fn theater_key_policy(action: HotkeyAction) -> TheaterKeyPolicy {
         | A::ToggleRepeat
         | A::ToggleConsume
         | A::ToggleAutoplay
+        | A::TogglePrivateMode
         | A::ToggleSoundEffects
         | A::CycleVisualization
         | A::NextVisualizerPreset
@@ -285,6 +286,8 @@ pub(crate) fn theater_key_policy(action: HotkeyAction) -> TheaterKeyPolicy {
         | A::SeekBackward
         | A::SeekForward
         | A::ToggleTheater
+        // The switcher is a modal over the panel, like the EQ.
+        | A::SwitchAccount
         | A::Escape
         | A::MediaPlayPause
         | A::MediaPause
@@ -326,6 +329,7 @@ pub(crate) fn theater_key_policy(action: HotkeyAction) -> TheaterKeyPolicy {
         | A::DecreaseRating
         | A::GetInfo
         | A::SimilarArtists
+        | A::InstantMix
         | A::MoveTrackUp
         | A::MoveTrackDown
         | A::TrawlSaveAsPlaylist

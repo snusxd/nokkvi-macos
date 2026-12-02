@@ -93,7 +93,7 @@ fn side_nav_tab_width() -> f32 {
 /// Data passed to the side nav bar for rendering
 pub(crate) struct SideNavBarData {
     pub current_view: NavView,
-    /// The tabs' order (`general.nav_tab_order`); dragging a tab changes it.
+    /// The tabs' order (`nav_tab_order`); dragging a tab changes it.
     pub tab_order: NavTabOrder,
     /// The keyboard-highlighted item (Focus Navigation), drawn as an inverted
     /// chip (`nav_tab_colors`).
@@ -122,6 +122,10 @@ pub(crate) struct SideNavBarData {
     pub library_rows: Vec<(i32, String, Option<u32>, bool)>,
     pub hamburger_open: bool,
     pub is_light_mode: bool,
+    /// Whether the hamburger lists Close to Tray (the tray icon is on).
+    pub show_close_to_tray: bool,
+    /// Whether private mode is on (the app menu shows it).
+    pub private_mode: bool,
 }
 
 /// Canvas program that draws the side-nav tab's rotated label.
@@ -247,7 +251,7 @@ pub(crate) fn side_nav_bar(data: SideNavBarData) -> Element<'static, NavBarMessa
                    icon_path: &'static str,
                    is_active: bool,
                    is_focused: bool,
-                   on_press: NavBarMessage|
+                   on_press: Option<NavBarMessage>|
      -> Element<'_, NavBarMessage> {
         let display_mode = theme::nav_display_mode();
 
@@ -270,7 +274,7 @@ pub(crate) fn side_nav_bar(data: SideNavBarData) -> Element<'static, NavBarMessa
         // of leaving a trailing dead zone below the last cell. `align_y` keeps
         // the centered glyph (icon / rotated label / stacked pair) anchored in
         // the middle of the now-taller cell.
-        mouse_area(
+        let tab = mouse_area(
             super::hover_overlay::HoverOverlay::new(
                 container(content)
                     .padding(0)
@@ -298,9 +302,12 @@ pub(crate) fn side_nav_bar(data: SideNavBarData) -> Element<'static, NavBarMessa
             .border_radius(card_radius)
             .on_accent_surface(is_active),
         )
-        .on_press(on_press)
-        .interaction(iced::mouse::Interaction::Pointer)
-        .boxed()
+        .interaction(iced::mouse::Interaction::Pointer);
+        // The regular tabs pass `None`: their `DragStrip` owns the click.
+        match on_press {
+            Some(message) => tab.on_press(message).boxed(),
+            None => tab.boxed(),
+        }
     };
 
     // Separator line between tabs (horizontal rule in the vertical layout).
@@ -411,10 +418,19 @@ pub(crate) fn side_nav_bar(data: SideNavBarData) -> Element<'static, NavBarMessa
                 crate::widgets::hamburger_menu::MenuAction::ToggleLightMode => {
                     NavBarMessage::ToggleLightMode
                 }
+                crate::widgets::hamburger_menu::MenuAction::SwitchAccount => {
+                    NavBarMessage::SwitchAccount
+                }
+                crate::widgets::hamburger_menu::MenuAction::TogglePrivateMode => {
+                    NavBarMessage::TogglePrivateMode
+                }
                 crate::widgets::hamburger_menu::MenuAction::OpenSettings => {
                     NavBarMessage::OpenSettings
                 }
                 crate::widgets::hamburger_menu::MenuAction::About => NavBarMessage::About,
+                crate::widgets::hamburger_menu::MenuAction::CloseToTray => {
+                    NavBarMessage::CloseToTray
+                }
                 crate::widgets::hamburger_menu::MenuAction::Quit => NavBarMessage::Quit,
             },
             |open| {
@@ -423,6 +439,8 @@ pub(crate) fn side_nav_bar(data: SideNavBarData) -> Element<'static, NavBarMessa
             data.hamburger_open,
             data.is_light_mode,
         )
+        .close_to_tray(data.show_close_to_tray)
+        .private_mode(data.private_mode)
         .chassis(cluster_cell_width, cluster_cell_height),
     )
     .border_radius(cluster_radius)
@@ -507,7 +525,7 @@ pub(crate) fn side_nav_bar(data: SideNavBarData) -> Element<'static, NavBarMessa
     };
 
     // Build vertical column: hamburger + library cluster on top, then
-    // a divider, then the NAV_TABS. Mirrors the top-nav layout but
+    // a divider, then the tabs. Mirrors the top-nav layout but
     // rotated 90°.
     //
     // `height(Length::Fill)` is required so the column's `FillPortion(1)`
@@ -516,81 +534,81 @@ pub(crate) fn side_nav_bar(data: SideNavBarData) -> Element<'static, NavBarMessa
     // `container(tabs).height(Length::Fill)` already gives `main_compress
     // = false`; the column must declare Fill height itself for that to
     // propagate to its own children.
-    let mut tabs = column![hamburger, library_trigger, library_popover, separator()]
+    //
+    // Every tab sits in a cell holding its own gaps and its trailing rule
+    // (which travel with a dragged tab), so the cells pack with no spacing and
+    // the strip's seven and the Settings / Editing cells split the height
+    // evenly.
+    let cluster = column![hamburger, library_trigger, library_popover, separator()]
         .spacing(stack_spacing)
+        .width(Length::Fixed(nav_width));
+    let tab_cell = |tab: Element<'static, NavBarMessage>| -> Element<'static, NavBarMessage> {
+        column![
+            container(wrap_in_gutter(tab, is_rounded, nav_width))
+                .padding([stack_spacing, 0.0])
+                .height(Length::Fill),
+            separator(),
+        ]
         .width(Length::Fixed(nav_width))
-        .height(Length::Fill);
+        .height(Length::FillPortion(1))
+        .boxed()
+    };
+
     // The tabs ride in a vertical `DragStrip`: press and drag one up or down
-    // to move it (`ReorderTabs`). Each cell carries its trailing rule, and
-    // the cell's inner spacing matches the strip's, so the gaps are the ones
-    // the tabs had as direct children of this column. The strip takes one
-    // `FillPortion(1)` share per tab, as the tabs did beside the Settings /
-    // Editing cells.
-    let mut strip = super::drag_strip::DragStrip::new(super::drag_strip::StripAxis::Vertical)
-        .spacing(stack_spacing)
+    // to move it (`MoveTab`), a click (press and release) switches the view.
+    let mut strip = super::nav_bar::tab_strip(super::drag_strip::StripAxis::Vertical)
         .width(Length::Fixed(nav_width))
-        .height(Length::FillPortion(super::nav_bar::TAB_COUNT_PORTION))
-        .on_reorder(|from, to| NavBarMessage::ReorderTabs { from, to });
+        .height(Length::FillPortion(super::nav_bar::TAB_COUNT_PORTION));
     for &view in data.tab_order.views() {
         let (label, icon_path) = view.tab();
         // No regular tab is active while editing — the editor cell carries the
         // active state (current_view falls back to Queue for the editor view).
         let is_active = !settings_open && !editor_active && !harbour_active && current == view;
-        let cell = column![
-            wrap_in_gutter(
-                nav_tab(
-                    label,
-                    icon_path,
-                    is_active,
-                    nav_focus == Some(NavFocus::Tab(view)),
-                    NavBarMessage::SwitchView(view),
-                ),
-                is_rounded,
-                nav_width,
-            ),
-            separator(),
-        ]
-        .spacing(stack_spacing)
-        .width(Length::Fixed(nav_width))
-        .height(Length::FillPortion(1));
-        strip = strip.push(cell.boxed());
+        let tab = nav_tab(
+            label,
+            icon_path,
+            is_active,
+            nav_focus == Some(NavFocus::Tab(view)),
+            None,
+        );
+        strip = strip.push(view, tab_cell(tab));
     }
-    tabs = tabs.push(strip.boxed());
+    let mut tabs = column![cluster.boxed(), strip.boxed()]
+        .width(Length::Fixed(nav_width))
+        .height(Length::Fill);
 
     if let Some(indicator) = settings_indicator {
-        tabs = tabs
-            .push(wrap_in_gutter(indicator, is_rounded, nav_width))
-            .push(separator());
+        tabs = tabs.push(tab_cell(indicator));
     }
 
     // Contextual editor cell — present only while an edit session is active.
     if data.editor_session_active {
-        tabs = tabs
-            .push(wrap_in_gutter(
-                nav_tab(
-                    "Editing",
-                    "assets/icons/pencil.svg",
-                    editor_active,
-                    false,
-                    NavBarMessage::SwitchToEditor,
-                ),
-                is_rounded,
-                nav_width,
-            ))
-            .push(separator());
+        tabs = tabs.push(tab_cell(nav_tab(
+            "Editing",
+            "assets/icons/pencil.svg",
+            editor_active,
+            false,
+            Some(NavBarMessage::SwitchToEditor),
+        )));
     }
 
     // Pinned Harbour longship — a FIXED-height cell appended after the
     // `FillPortion(1)` tabs, so the tabs expand and push it to the BOTTOM edge
     // (the mirror of the fixed hamburger/library cluster pinned at the top).
-    tabs = tabs.push(separator()).push(
-        container(super::nav_bar::harbour_nav_button(
-            data.harbour_active,
-            nav_focus == Some(NavFocus::Harbour),
-            ICON_TAB_HEIGHT,
-        ))
+    tabs = tabs.push(
+        column![
+            separator(),
+            container(super::nav_bar::harbour_nav_button(
+                data.harbour_active,
+                nav_focus == Some(NavFocus::Harbour),
+                ICON_TAB_HEIGHT,
+            ))
+            .width(Length::Fixed(nav_width))
+            .center_x(Length::Fixed(nav_width)),
+        ]
+        .spacing(stack_spacing)
+        .padding(iced::Padding::ZERO.top(stack_spacing))
         .width(Length::Fixed(nav_width))
-        .center_x(Length::Fixed(nav_width))
         .boxed(),
     );
 

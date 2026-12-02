@@ -7,7 +7,8 @@
 //!
 //! `font_family` is intentionally absent — it routes through `SettingsAction::WriteFontFamily`,
 //! not `handle_settings_general`. The pixel-drag-driven `artwork_column_width_pct`
-//! is also absent: it has a setter but no UI dispatch arm.
+//! and the drag-driven `nav_tab_order` are also absent: each has a setter but no
+//! UI dispatch arm.
 
 use crate::{
     define_settings,
@@ -76,6 +77,24 @@ define_settings! {
                 default: "Text Only",
                 options: NavDisplayMode::LABELS,
                 read_field: |d| d.nav_display_mode.as_ref(),
+            },
+        },
+        NumberKeysFollowTabOrder {
+            key: "general.number_keys_follow_tab_order",
+            value_type: Bool,
+            setter: |mgr, v: bool| mgr.set_number_keys_follow_tab_order(v),
+            toml_apply: |ts, p| p.number_keys_follow_tab_order = ts.number_keys_follow_tab_order,
+            read: |src, out| out.number_keys_follow_tab_order = src.number_keys_follow_tab_order,
+            write: |ps, ts| ts.number_keys_follow_tab_order = ps.number_keys_follow_tab_order,
+            ui_meta: {
+                label: "Number Keys Follow Tab Order",
+                category: "Layout",
+                subtitle: Some(
+                    "On: 1 to 7 open the first to seventh tab, wherever you dragged them. Off: each \
+                     number keeps its view. A number bound to anything but a tab keeps it.",
+                ),
+                default: false,
+                read_field: |d| d.number_keys_follow_tab_order,
             },
         },
         TrackInfoDisplaySetting {
@@ -684,8 +703,8 @@ define_settings! {
             read: |src, out| out.artwork_column_width_pct = src.artwork_column_width_pct,
             write: |ps, ts| ts.artwork_column_width_pct = ps.artwork_column_width_pct,
         },
-        // `nav_tab_order` persists from dragging a nav tab (the root
-        // `ReorderNavTabs` handler) — no UI row, like the width above.
+        // `nav_tab_order` persists from dragging a nav tab (`MoveTab`). Its one
+        // Settings row, Reset Tab Order, is an action and shows no value.
         NavTabOrder {
             key: "interface.nav_tab_order",
             toml_apply: |ts, p| p.nav_tab_order = ts.nav_tab_order.clone(),
@@ -733,6 +752,7 @@ mod tests {
             seekbar_style: "Classic".into(),
             mini_player_seekbar_style: "Capsule".into(),
             slot_text_links: true,
+            number_keys_follow_tab_order: true,
             scrollbar_visibility: "Always".into(),
             icon_set: "Phosphor".into(),
             font_size_px: 14,
@@ -1018,7 +1038,8 @@ mod tests {
         assert!(keys.contains(&"general.seekbar_style"));
         assert!(keys.contains(&"general.mini_player_seekbar_style"));
         assert!(keys.contains(&"general.mini_player_show_artwork"));
-        assert_eq!(keys.len(), 40);
+        assert!(keys.contains(&"general.number_keys_follow_tab_order"));
+        assert_eq!(keys.len(), 41);
     }
 
     /// Read-side: `dump_interface_tab_player_settings` copies the migrated

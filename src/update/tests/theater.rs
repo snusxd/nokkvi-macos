@@ -196,6 +196,7 @@ fn policy_table_is_pinned() {
         A::ToggleRepeat,
         A::ToggleConsume,
         A::ToggleAutoplay,
+        A::TogglePrivateMode,
         A::ToggleSoundEffects,
         A::CycleVisualization,
         A::NextVisualizerPreset,
@@ -215,6 +216,7 @@ fn policy_table_is_pinned() {
         A::MediaStop,
         A::MediaNextTrack,
         A::MediaPreviousTrack,
+        A::SwitchAccount,
     ];
     let exit_then_perform = [
         A::SwitchToQueue,
@@ -254,6 +256,7 @@ fn policy_table_is_pinned() {
         A::DecreaseRating,
         A::GetInfo,
         A::SimilarArtists,
+        A::InstantMix,
         A::MoveTrackUp,
         A::MoveTrackDown,
         A::TrawlSaveAsPlaylist,
@@ -855,7 +858,7 @@ mod r1 {
         let _guard = super::super::sse_slot_guard();
         let mut app = home_app();
         let _ = app.enter_theater();
-        let _ = app.reset_session_state();
+        let _ = app.reset_session_state(crate::update::components::SessionEnd::Ended);
         assert!(!app.theater.active);
     }
 
@@ -1132,6 +1135,19 @@ mod settings_and_window {
             "the tray click closed the window"
         );
         assert!(!app.theater.active, "the tray click");
+        assert!(app.theater.prior_window_mode.is_none());
+    }
+
+    /// Quit (the app menu's and the tray's) winds down the way the X button's
+    /// quit does, instead of exiting on the spot.
+    #[test]
+    fn quitting_from_a_menu_leaves_theater() {
+        let mut app = home_app();
+        app.main_window_id = Some(Id::unique());
+        let _ = app.enter_theater();
+        app.theater.prior_window_mode = Some(Mode::Windowed);
+        let _ = app.update(Message::QuitApp);
+        assert!(!app.theater.active);
         assert!(app.theater.prior_window_mode.is_none());
     }
 

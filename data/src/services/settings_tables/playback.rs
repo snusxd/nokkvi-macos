@@ -28,9 +28,9 @@ use crate::{
             FadeOnSkip, LYRICS_FONT_SIZE_PX_MAX, LYRICS_FONT_SIZE_PX_MIN, LyricsAlignment,
             LyricsBackdropBlur, LyricsMode, LyricsWordHighlight, NormalizationLevel,
             RATING_REMINDER_PERCENT_MAX, RATING_REMINDER_PERCENT_MIN, RatingReminderTrigger,
-            RoundedMode, SCROBBLE_THRESHOLD_PCT_MAX, SCROBBLE_THRESHOLD_PCT_MIN, StreamFormat,
-            StreamMaxBitrate, TRANSPORT_FADE_MS_MAX, TRANSPORT_FADE_MS_MIN,
-            VolumeNormalizationMode,
+            RoundedMode, SCROBBLE_THRESHOLD_PCT_MAX, SCROBBLE_THRESHOLD_PCT_MIN,
+            SongChangeNotification, StreamFormat, StreamMaxBitrate, TRANSPORT_FADE_MS_MAX,
+            TRANSPORT_FADE_MS_MIN, VolumeNormalizationMode,
         },
         settings_data::PlaybackSettingsData,
     },
@@ -815,6 +815,28 @@ define_settings! {
             },
         },
 
+        // -- Notifications ----------------------------------------------------
+        SongChangeNotificationKey {
+            key: "general.song_change_notification",
+            value_type: Enum,
+            setter: |mgr, v: String| {
+                mgr.set_song_change_notification(SongChangeNotification::from_label(&v))
+            },
+            toml_apply: |ts, p| p.song_change_notification = ts.song_change_notification,
+            read: |src, out| out.song_change_notification = src.song_change_notification,
+            write: |ps, ts| ts.song_change_notification = ps.song_change_notification,
+            ui_meta: {
+                label: "Song Change Notification",
+                category: "Notifications",
+                subtitle: Some(
+                    "Desktop notification with the cover when a new song starts · When Unfocused: only while another window has focus, or nokkvi is closed to the tray",
+                ),
+                default: "Off",
+                options: SongChangeNotification::LABELS,
+                read_field: |d| d.song_change_notification.as_ref(),
+            },
+        },
+
         // -- Rating reminder --------------------------------------------------
         RatingReminderEnabled {
             key: "general.rating_reminder_enabled",
@@ -1081,6 +1103,29 @@ define_settings! {
             read: |src, out| out.custom_eq_presets = src.custom_eq_presets.clone(),
             write: |ps, ts| ts.custom_eq_presets = ps.custom_eq_presets.clone(),
         },
+        // The Parametric layout: which layout plays (Copy enum) and its band
+        // list (Vec<EqBand>, .clone() in all three directions; TOML emit
+        // rounds via tidy_eq_bands). Written from the EQ modal's own path.
+        EqModeResidual {
+            key: "playback.eq_mode",
+            toml_apply: |ts, p| p.eq_mode = ts.eq_mode,
+            read: |src, out| out.eq_mode = src.eq_mode,
+            write: |ps, ts| ts.eq_mode = ps.eq_mode,
+        },
+        EqBands {
+            key: "playback.eq_bands",
+            toml_apply: |ts, p| p.eq_bands = ts.eq_bands.clone(),
+            read: |src, out| out.eq_bands = src.eq_bands.clone(),
+            write: |ps, ts| ts.eq_bands = ps.eq_bands.clone(),
+        },
+        // Vec<EqProfile> (the Parametric view's saved profiles) — .clone()
+        // in all three directions; TOML emit rounds via tidy_eq_profiles.
+        EqProfiles {
+            key: "playback.eq_profiles",
+            toml_apply: |ts, p| p.eq_profiles = ts.eq_profiles.clone(),
+            read: |src, out| out.eq_profiles = src.eq_profiles.clone(),
+            write: |ps, ts| ts.eq_profiles = ps.eq_profiles.clone(),
+        },
     ]
 }
 
@@ -1159,6 +1204,7 @@ mod tests {
             rating_reminder_enabled: false,
             rating_change_notification_enabled: false,
             love_change_notification_enabled: false,
+            song_change_notification: "Off".into(),
             rating_reminder_trigger: "On Scrobble".into(),
             rating_reminder_percent: 75,
             server_player_override: None,
@@ -1176,8 +1222,9 @@ mod tests {
     /// only splices each in when its enable/mode is on — plus
     /// fade-radio-transitions and the three M8 rows: skip-silence,
     /// gap/overlap trim, bar-snap), 3 Radio Scrobbling, 2 Scrobbling,
-    /// 5 Rating Reminder (enable, rating-change-notification,
-    /// love-change-notification, trigger, percentage), and 2 Playlists.
+    /// 1 Notifications (song change), 5 Rating Reminder (enable,
+    /// rating-change-notification, love-change-notification, trigger,
+    /// percentage), and 2 Playlists.
     /// The 5 conditional AGC/RG knobs and the `default_playlist_name` dialog
     /// row stay hand-written; the lifecycle-only entries (queue column
     /// visibility, opacity_gradient, dynamic_accent, dynamic_visualizer,
@@ -2181,6 +2228,7 @@ mod tests {
             rating_reminder_enabled: live.rating_reminder_enabled,
             rating_change_notification_enabled: live.rating_change_notification_enabled,
             love_change_notification_enabled: live.love_change_notification_enabled,
+            song_change_notification: live.song_change_notification.as_label().into(),
             rating_reminder_trigger: live.rating_reminder_trigger.as_label().into(),
             rating_reminder_percent: i64::from(live.rating_reminder_percent),
             server_player_override: None,

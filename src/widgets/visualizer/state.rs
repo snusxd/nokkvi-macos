@@ -5,6 +5,7 @@
 //! Configuration is loaded from config.toml and hot-reloadable.
 
 use std::{
+    num::NonZero,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -69,6 +70,14 @@ pub(super) fn interpolate_bars(fft_output: &[f64], visual_count: usize) -> Vec<f
 /// (`streaming_source.rs`), so dividing by `32768.0` normalizes the waveform to
 /// roughly `[-1.0, 1.0]` (a hair under, by design — leaves headroom).
 const WAVEFORM_FULL_SCALE: f32 = 32768.0;
+
+/// Samples in one tick's chunk at `sample_rate`: a 60th of a second of stereo
+/// frames, at least 256. Counted in frames so a chunk never ends between a
+/// frame's two channels (a 60th of a second at 22.05 kHz is an odd number of
+/// samples).
+fn chunk_size_for(sample_rate: u32) -> usize {
+    ((sample_rate / VisualizerTiming::TICK_RATE_HZ) as usize).max(256) * 2
+}
 
 /// Mix a raw interleaved-stereo PCM chunk (L,R,L,R… in S16-range `f64`, the same
 /// buffer the FFT eats) down to a normalized mono `f32` buffer (~`[-1.0, 1.0]`).
@@ -138,7 +147,9 @@ fn build_spectrum_engine(
         cfg.auto_sensitivity,
         cfg.noise_reduction,
         cfg.lower_cutoff_freq,
-        cfg.higher_cutoff_freq,
+        // A low-rate stream holds nothing above half its rate, so the cutoff
+        // stops there: the engine refuses a higher one.
+        cfg.higher_cutoff_freq.min(sample_rate / 2),
     );
     drop(cfg);
 
@@ -518,7 +529,8 @@ pub(crate) struct VisualizerState {
     processing: Arc<Mutex<ProcessingState>>,
 
     // === Separate (different access patterns) ===
-    /// Sample buffer for FFT processing (audio callback writes, tick reads)
+    /// Sample buffer for FFT processing (audio callback writes, tick reads).
+    /// Always whole interleaved-stereo frames, whatever the file's layout.
     sample_buffer: Arc<Mutex<Vec<f64>>>,
     /// Spectrum engine (needs exclusive access, reinitializes on resize).
     /// `None` when initialization failed — tick() produces flat bars.
@@ -543,8 +555,7 @@ pub(crate) struct VisualizerState {
     rebuilding_after_clear: Arc<AtomicBool>,
 
     /// Dynamic sample rate handling ===
-    /// Cached chunk size based on current sample rate (updated atomically when rate changes)
-    /// Formula: (sample_rate * 2 channels) / 60 FPS = samples per ~16.67ms tick
+    /// `chunk_size_for` the current sample rate (updated atomically when it changes)
     cached_chunk_size: Arc<AtomicUsize>,
     /// Flag indicating engine needs reinitialization due to sample rate change
     pending_engine_reinit: Arc<AtomicBool>,
@@ -800,8 +811,7 @@ impl VisualizerState {
             last_resize_request: Arc::new(Mutex::new(None)),
             pending_clear: Arc::new(AtomicBool::new(false)),
             rebuilding_after_clear: Arc::new(AtomicBool::new(false)),
-            // Initialize chunk size for default 44100Hz: (44100 * 2) / 60 = 1470
-            cached_chunk_size: Arc::new(AtomicUsize::new(1470)),
+            cached_chunk_size: Arc::new(AtomicUsize::new(chunk_size_for(44100))),
             pending_engine_reinit: Arc::new(AtomicBool::new(false)),
             visual_bar_count: Arc::new(AtomicUsize::new(bar_count)),
             // Background FFT thread
@@ -949,14 +959,22 @@ impl VisualizerState {
     /// Accepts `&[f32]` directly from the `StreamingSource` (cpal audio thread).
     /// Converts f32→f64 inline during `extend` to avoid any heap allocation on
     /// the real-time audio thread.
-    pub(crate) fn audio_callback(&self) -> impl Fn(&[f32], u32) + Send + Sync + use<> {
+    ///
+    /// The batch is interleaved at the file's own channel count and is folded
+    /// to stereo frames here, the way the stereo output plays it (rodio's
+    /// `ChannelCountConverter`): mono goes to both sides, a surround track
+    /// keeps its front pair. Everything that reads the buffer can then take
+    /// left, right, left, right for granted.
+    pub(crate) fn audio_callback(
+        &self,
+    ) -> impl Fn(&[f32], u32, NonZero<u16>) + Send + Sync + use<> {
         let sample_buffer = self.sample_buffer.clone();
         let sample_rate_arc = self.sample_rate.clone();
         let cached_chunk_size = self.cached_chunk_size.clone();
         let pending_engine_reinit = self.pending_engine_reinit.clone();
         let feed_active = self.feed_active.clone();
 
-        move |samples: &[f32], sample_rate: u32| {
+        move |samples: &[f32], sample_rate: u32, channels: NonZero<u16>| {
             // Visualizer off: drop the incoming batch so the buffer never fills.
             // This closes the window between the synchronous gate flip and the
             // engine-side tap gate landing, and guarantees no buffer growth.
@@ -969,10 +987,7 @@ impl VisualizerState {
                 let sr = sample_rate_arc.load(Ordering::Relaxed);
                 if sr != sample_rate && sample_rate > 0 {
                     sample_rate_arc.store(sample_rate, Ordering::Release);
-                    // Calculate chunk size: samples for ~16.67ms at this rate
-                    // Formula: (sample_rate * 2 channels) / 60 FPS
-                    // Minimum 512 for efficiency
-                    let new_chunk_size = ((sample_rate as usize * 2) / 60).max(512);
+                    let new_chunk_size = chunk_size_for(sample_rate);
                     cached_chunk_size.store(new_chunk_size, Ordering::Release);
                     // Signal engine needs reinitialization with new sample rate
                     pending_engine_reinit.store(true, Ordering::Release);
@@ -987,7 +1002,13 @@ impl VisualizerState {
             // Buffer samples with inline f32→f64 conversion (zero-alloc on audio thread).
             // The parking_lot Mutex lock is ~20ns, well within audio deadline budgets.
             let mut buffer = sample_buffer.lock();
-            buffer.extend(samples.iter().map(|&s| s as f64));
+            // `chunks_exact`: a stream that stops mid-frame flushes a partial
+            // one, which would swap the channels of every frame after it.
+            let frames = samples.chunks_exact(usize::from(channels.get()));
+            buffer.extend(frames.flat_map(|frame| {
+                let left = frame[0];
+                [left, frame.get(1).copied().unwrap_or(left)].map(f64::from)
+            }));
 
             // Simple buffer limit: keep ~10 seconds max to prevent unbounded growth
             // Use a generous limit that works for all sample rates up to 192kHz
@@ -1033,7 +1054,6 @@ impl VisualizerState {
         }
 
         // Process samples in chunks matching ~16.67ms at current sample rate
-        // Chunk size is dynamically calculated: (sample_rate * 2) / 60
         let chunk_size = self.cached_chunk_size.load(Ordering::Acquire);
         let min_buffer_after_reset = chunk_size;
 
@@ -1064,15 +1084,14 @@ impl VisualizerState {
         // Get visual bar count (what the display buffers are sized to)
         let visual_count = self.visual_bar_count.load(Ordering::Relaxed);
 
-        // Buffer cap to prevent falling behind real-time (~50ms of audio)
-        let max_buffer_size = chunk_size * 3;
-        if buffer.len() > max_buffer_size {
-            let samples_to_drop = buffer.len() - max_buffer_size;
-            buffer.drain(..samples_to_drop);
-        }
-
         if buffer.len() >= chunk_size {
-            let process_samples: Vec<f64> = buffer.drain(..chunk_size).collect();
+            // Keep within ~50ms of real time by analysing whatever is past
+            // three chunks along with this tick's chunk. The worker ticks a
+            // touch under 60 Hz, so there is a surplus a couple of times a
+            // second; cutting it out would splice the stream, and every splice
+            // is a click that lights bars nowhere near the music.
+            let surplus = buffer.len().saturating_sub(chunk_size * 3);
+            let process_samples: Vec<f64> = buffer.drain(..chunk_size + surplus).collect();
             self.detect_kicks(
                 process_samples
                     .iter()
@@ -1084,12 +1103,12 @@ impl VisualizerState {
             // FFT below still runs so the glow/beat/band effects stay reactive.
             let scope_waveform = mode
                 .uses_waveform()
-                .then(|| raw_waveform(&process_samples, visual_count));
+                .then(|| raw_waveform(&process_samples[surplus..], visual_count));
 
             // Track processed samples
             {
                 let mut proc = self.processing.lock();
-                proc.processed_samples += chunk_size as u64;
+                proc.processed_samples += process_samples.len() as u64;
             }
 
             // Execute spectrum engine FFT at the FFT-limited bar count
@@ -1372,8 +1391,8 @@ impl VisualizerState {
     }
 
     /// MilkDrop half of `tick()`: push the WHOLE buffered run into the analyzer
-    /// (the spectrum path's three-chunk cap would splice the stream a stateful
-    /// analyzer sees) and publish its latest features. `try_lock` only.
+    /// (a chunk a tick, like the spectrum path, would only hold audio back from
+    /// a stateful analyzer) and publish its latest features. `try_lock` only.
     fn milkdrop_tick(&self) -> bool {
         let Some(mut feed) = self.milkdrop_feed.try_lock() else {
             return false;
@@ -1402,16 +1421,14 @@ impl VisualizerState {
             let Some(mut buffer) = self.sample_buffer.try_lock() else {
                 return false;
             };
-            // Whole stereo frames only; an odd tail waits for the next tick so
-            // the channels never swap.
-            let take = buffer.len() & !1;
-            if take == 0 {
+            // The buffer holds whole stereo frames (see `audio_callback`).
+            if buffer.is_empty() {
                 return false;
             }
             feed.scratch.clear();
             feed.scratch.extend(
                 buffer
-                    .drain(..take)
+                    .drain(..)
                     .map(|s| (s as f32 / WAVEFORM_FULL_SCALE).clamp(-1.0, 1.0)),
             );
         }
@@ -1925,30 +1942,30 @@ impl VisualizerState {
 /// Exponential decay spreading creates sharp triangular peaks. A light
 /// Catmull-Rom pass afterward smooths the kinks where overlapping decays
 /// meet without flattening the distinctive monstercat aesthetic.
-#[expect(
-    clippy::needless_range_loop,
-    reason = "the index loops mirror the monstercat filter in cava.c, which this ports"
-)]
 pub(super) fn monstercat_filter(bars: &mut [f64], monstercat: f64) {
     let number_of_bars = bars.len();
     if number_of_bars == 0 {
         return;
     }
 
+    // Every pair of bars at distance `d` divides by the same power, so the
+    // powers are worked out once per call instead of once per pair (cava
+    // 505cbf6d): the pairs grow with the square of the bar count.
+    let base = monstercat * 1.5_f64;
+    let falloff: Vec<f64> = (0..number_of_bars).map(|d| base.powf(d as f64)).collect();
+
     for z in 0..number_of_bars {
         let bar_value = bars[z];
 
         for m_y in (0..z).rev() {
-            let de = (z - m_y) as f64;
-            let spread_value = bar_value / (monstercat * 1.5_f64).powf(de);
+            let spread_value = bar_value / falloff[z - m_y];
             if spread_value > bars[m_y] {
                 bars[m_y] = spread_value;
             }
         }
 
         for m_y in (z + 1)..number_of_bars {
-            let de = (m_y - z) as f64;
-            let spread_value = bar_value / (monstercat * 1.5_f64).powf(de);
+            let spread_value = bar_value / falloff[m_y - z];
             if spread_value > bars[m_y] {
                 bars[m_y] = spread_value;
             }
@@ -2051,6 +2068,9 @@ mod tests {
 
     const HOLD: Duration = Duration::from_millis(500);
     const TICK: Duration = VisualizerTiming::TICK_INTERVAL;
+    const MONO: NonZero<u16> = NonZero::new(1).unwrap();
+    const STEREO: NonZero<u16> = NonZero::new(2).unwrap();
+    const SURROUND: NonZero<u16> = NonZero::new(6).unwrap();
 
     /// The worker's mode cell starts on Bars and hands back every mode it
     /// stores (its `u8` encoding is hand-kept in two matches).
@@ -2442,6 +2462,60 @@ mod tests {
         VisualizerState::build(8, config, Arc::new(MilkdropShared::new()))
     }
 
+    /// The Monstercat filter divides by a precomputed power per distance.
+    /// The bars must come out bit for bit as they did with one `powf` per
+    /// pair of bars, from the smallest strength the settings keep up to a
+    /// bar count whose last powers overflow to infinity.
+    #[test]
+    fn monstercat_powers_change_no_bit_of_the_output() {
+        #[expect(
+            clippy::needless_range_loop,
+            reason = "the index loops mirror the monstercat filter before its power table"
+        )]
+        fn one_powf_per_pair(bars: &mut [f64], monstercat: f64) {
+            for z in 0..bars.len() {
+                let bar_value = bars[z];
+                for m_y in (0..z).rev() {
+                    let spread = bar_value / (monstercat * 1.5_f64).powf((z - m_y) as f64);
+                    if spread > bars[m_y] {
+                        bars[m_y] = spread;
+                    }
+                }
+                for m_y in (z + 1)..bars.len() {
+                    let spread = bar_value / (monstercat * 1.5_f64).powf((m_y - z) as f64);
+                    if spread > bars[m_y] {
+                        bars[m_y] = spread;
+                    }
+                }
+            }
+            waves_filter(bars, 2);
+        }
+
+        for count in [1_usize, 2, 8, 55, 192, 2048] {
+            for strength in [
+                crate::visualizer_config::MONSTERCAT_MIN_EFFECTIVE,
+                1.0,
+                1.5,
+                10.0,
+            ] {
+                let input: Vec<f64> = (0..count)
+                    .map(|i| (i * 7919 % 101) as f64 / 101.0)
+                    .collect();
+                let mut expected = input.clone();
+                one_powf_per_pair(&mut expected, strength);
+                let mut actual = input;
+                monstercat_filter(&mut actual, strength);
+                assert!(
+                    expected
+                        .iter()
+                        .zip(&actual)
+                        .all(|(e, a)| e.to_bits() == a.to_bits()),
+                    "{count} bars at strength {strength}"
+                );
+            }
+        }
+    }
+
     /// Feed-gate regression (FFT worker): when the feed is off, `tick()` must
     /// early-return without draining or processing the sample buffer — the
     /// 60 Hz worker idles instead of running FFTs nobody renders. Re-enabling
@@ -2450,8 +2524,8 @@ mod tests {
     fn feed_inactive_skips_tick() {
         let state = test_state();
         let chunk = state.cached_chunk_size.load(Ordering::Acquire);
-        // More than one chunk, but under the chunk*3 cap so an active tick()
-        // drains exactly one chunk rather than dropping overflow first.
+        // More than one chunk, but under the three past which an active tick()
+        // takes the surplus along.
         state
             .sample_buffer
             .lock()
@@ -2490,7 +2564,7 @@ mod tests {
         let state = test_state();
         let cb = state.audio_callback();
         let tick_with_audio = |state: &VisualizerState| {
-            cb(&stereo_tone(220.0, 44_100, 0.05), 44_100);
+            cb(&stereo_tone(220.0, 44_100, 0.05), 44_100, STEREO);
             state.tick();
         };
 
@@ -2520,7 +2594,7 @@ mod tests {
 
     /// Build a thread-free state in MilkDrop mode plus the audio callback that
     /// feeds it, S16-scaled exactly like the engine's visualizer tap.
-    fn milkdrop_state() -> (VisualizerState, impl Fn(&[f32], u32)) {
+    fn milkdrop_state() -> (VisualizerState, impl Fn(&[f32], u32, NonZero<u16>)) {
         let state = test_state();
         state.set_mode(VisualizationMode::Milkdrop);
         let cb = state.audio_callback();
@@ -2539,11 +2613,136 @@ mod tests {
         out
     }
 
+    /// The sample buffer holds stereo frames whatever the file's layout, so the
+    /// spectrum, the Scope ring and the MilkDrop analyzer all read it the same
+    /// way. A mono track plays on both sides; a surround track plays its front
+    /// pair, which is what the stereo output keeps of it.
+    #[test]
+    fn every_channel_layout_is_buffered_as_stereo_frames() {
+        let state = test_state();
+        let cb = state.audio_callback();
+        let drain = || std::mem::take(&mut *state.sample_buffer.lock());
+
+        cb(&[1.0, 2.0, 3.0], 44_100, MONO);
+        assert_eq!(drain(), [1.0, 1.0, 2.0, 2.0, 3.0, 3.0]);
+
+        cb(&[1.0, 2.0, 3.0, 4.0], 44_100, STEREO);
+        assert_eq!(drain(), [1.0, 2.0, 3.0, 4.0]);
+
+        let frame = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        cb(&[frame, frame].concat(), 44_100, SURROUND);
+        assert_eq!(drain(), [1.0, 2.0, 1.0, 2.0]);
+
+        // A stream that stops mid-frame flushes a partial one: dropped, or
+        // every later frame would have its channels swapped.
+        cb(&[1.0, 2.0, 3.0], 44_100, STEREO);
+        assert_eq!(drain(), [1.0, 2.0]);
+    }
+
+    /// The same music as a mono file and as a stereo file draws the same bars,
+    /// one tick for every 60th of a second of audio.
+    #[test]
+    fn a_mono_file_draws_the_bars_of_its_stereo_twin() {
+        let mono_frames = |tick: usize| -> Vec<f32> {
+            (tick * 735..(tick + 1) * 735)
+                .map(|i| (std::f32::consts::TAU * 1_000.0 * i as f32 / 44_100.0).sin() * 8_000.0)
+                .collect()
+        };
+        let mono = test_state();
+        let stereo = test_state();
+        let (mono_cb, stereo_cb) = (mono.audio_callback(), stereo.audio_callback());
+        for tick in 0..30 {
+            let frames = mono_frames(tick);
+            mono_cb(&frames, 44_100, MONO);
+            let twin: Vec<f32> = frames.iter().flat_map(|&s| [s, s]).collect();
+            stereo_cb(&twin, 44_100, STEREO);
+            assert!(mono.tick(), "tick {tick}: 735 mono frames are one chunk");
+            assert!(stereo.tick());
+        }
+        assert_eq!(mono.get_bars(), stereo.get_bars());
+        assert!(mono.get_bars().iter().any(|&b| b > 0.01));
+    }
+
+    /// The worker ticks a touch under 60 Hz (sleep overshoots), so audio comes
+    /// in slightly faster than one chunk a tick takes it. The surplus has to
+    /// reach the engine: cutting it out splices the stream, and a splice is a
+    /// click that lights bars nowhere near the music.
+    #[test]
+    fn surplus_audio_is_analysed_instead_of_cut_out() {
+        const FRAMES_PER_TICK: usize = 760;
+        let config: SharedVisualizerConfig = Arc::new(RwLock::new(VisualizerConfig::default()));
+        let state = VisualizerState::build(64, config, Arc::new(MilkdropShared::new()));
+        // Lines: no CPU smoothing filter spreads the tone over the other bars.
+        state.set_mode(VisualizationMode::Lines);
+        let cb = state.audio_callback();
+        let tone = stereo_tone(1_000.0, 44_100, 10.0);
+        let mut loudest_far_bar = 0.0_f64;
+        for (tick, batch) in tone
+            .as_chunks::<{ FRAMES_PER_TICK * 2 }>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            cb(batch, 44_100, STEREO);
+            assert!(state.tick());
+            // Past the buffer filling up to its cap and the gain settling.
+            if tick > 300 {
+                let bars = state.get_bars();
+                let peak = bars.iter().copied().fold(0.0, f64::max);
+                let at = bars.iter().position(|&b| b == peak).unwrap();
+                for (i, &bar) in bars.iter().enumerate() {
+                    if i.abs_diff(at) > 6 {
+                        loudest_far_bar = loudest_far_bar.max(bar / peak);
+                    }
+                }
+            }
+        }
+        assert!(
+            loudest_far_bar < 0.001,
+            "a steady tone lights a far bar to {loudest_far_bar:.4} of its peak"
+        );
+        assert!(
+            state.sample_buffer.lock().len() <= state.cached_chunk_size.load(Ordering::Acquire) * 3,
+            "the worker still keeps up with real time"
+        );
+    }
+
+    /// A 16 kHz radio stream carries nothing above 8 kHz, so the default
+    /// 10 kHz cutoff is past what it can hold. The engine is built at what the
+    /// rate allows; left unbuilt, the last track's engine ran on at its own
+    /// rate and every bar stood at the wrong frequency.
+    #[test]
+    fn a_low_rate_stream_gets_an_engine_at_its_own_rate() {
+        let config: SharedVisualizerConfig = Arc::new(RwLock::new(VisualizerConfig::default()));
+        for rate in [8_000, 11_025, 16_000, 32_000, 768_000] {
+            config.write().higher_cutoff_freq = 22_050;
+            assert!(
+                build_spectrum_engine(16, rate, &config).is_some(),
+                "{rate} Hz"
+            );
+        }
+    }
+
+    /// 22.05 kHz is 735 samples a tick, an odd number: a chunk cut there would
+    /// swap left and right on every other tick.
+    #[test]
+    fn a_chunk_is_whole_stereo_frames_at_every_rate() {
+        let state = test_state();
+        let cb = state.audio_callback();
+        for rate in [
+            8_000, 11_025, 22_050, 32_000, 44_100, 48_000, 88_200, 192_000,
+        ] {
+            cb(&[0.0; 2], rate, STEREO);
+            let chunk = state.cached_chunk_size.load(Ordering::Acquire);
+            assert!(chunk.is_multiple_of(2), "{rate} Hz: {chunk} samples");
+        }
+    }
+
     #[test]
     fn milkdrop_features_follow_pushed_pcm() {
         let (state, cb) = milkdrop_state();
         for batch in stereo_tone(440.0, 44_100, 0.5).chunks(2048) {
-            cb(batch, 44_100);
+            cb(batch, 44_100, STEREO);
         }
         assert!(
             state.tick(),
@@ -2564,11 +2763,11 @@ mod tests {
     #[test]
     fn milkdrop_analyzer_reinits_on_sample_rate_change_and_publishes_the_analysis_rate() {
         let (state, cb) = milkdrop_state();
-        cb(&stereo_tone(440.0, 44_100, 0.1), 44_100);
+        cb(&stereo_tone(440.0, 44_100, 0.1), 44_100, STEREO);
         state.tick();
         assert_eq!(state.milkdrop.analysis_rate(), Some(44_100.0));
 
-        cb(&stereo_tone(440.0, 96_000, 0.1), 96_000);
+        cb(&stereo_tone(440.0, 96_000, 0.1), 96_000, STEREO);
         state.tick();
         let expected = particle_audio::Analyzer::new(96_000, 1.0).analysis_sample_rate();
         assert_eq!(state.milkdrop.analysis_rate(), Some(expected));
@@ -2581,7 +2780,7 @@ mod tests {
     #[test]
     fn milkdrop_tick_skips_spectrum_work() {
         let (state, cb) = milkdrop_state();
-        cb(&stereo_tone(440.0, 44_100, 0.2), 44_100);
+        cb(&stereo_tone(440.0, 44_100, 0.2), 44_100, STEREO);
         state.tick();
         assert_eq!(
             state.processing.lock().processed_samples,
@@ -2599,11 +2798,11 @@ mod tests {
         let (state, cb) = milkdrop_state();
         let chunk = state.cached_chunk_size.load(Ordering::Acquire);
         let tone = stereo_tone(440.0, 44_100, 1.0);
-        cb(&tone[..chunk * 3], 44_100);
+        cb(&tone[..chunk * 3], 44_100, STEREO);
         state.tick();
         assert!(
             state.sample_buffer.lock().is_empty(),
-            "MilkDrop feeds the analyzer every buffered sample (no three-chunk cap)"
+            "MilkDrop feeds the analyzer every buffered sample (no chunk a tick)"
         );
     }
 
@@ -2618,7 +2817,7 @@ mod tests {
 
         // Gate OFF: incoming batch dropped.
         state.set_feed_active(false);
-        cb(&[0.1_f32; 256], 44_100);
+        cb(&[0.1_f32; 256], 44_100, STEREO);
         assert!(
             state.sample_buffer.lock().is_empty(),
             "an off feed must not buffer incoming audio"
@@ -2626,7 +2825,7 @@ mod tests {
 
         // Gate ON: batch buffered.
         state.set_feed_active(true);
-        cb(&[0.1_f32; 256], 44_100);
+        cb(&[0.1_f32; 256], 44_100, STEREO);
         assert_eq!(
             state.sample_buffer.lock().len(),
             256,

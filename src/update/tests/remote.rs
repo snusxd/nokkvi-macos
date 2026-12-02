@@ -363,7 +363,7 @@ mod nav_focus {
         with_layout(NavLayout::Top, || {
             let mut app = home_app(View::Albums);
             menu(&mut app);
-            let _ = app.reset_session_state();
+            let _ = app.reset_session_state(crate::update::components::SessionEnd::Ended);
             assert_eq!(app.nav_focus, None);
             assert!(!app.nav_press_held);
         });
@@ -475,7 +475,7 @@ mod nav_focus {
     #[test]
     fn the_highlight_walks_the_tabs_in_their_dragged_order() {
         // Radio dragged to the front: Radio, Queue, Albums, …, Playlists.
-        let order = NavTabOrder::default().moved(6, 0);
+        let order = NavTabOrder::default().moved(NavView::Radios, 0);
         assert_eq!(
             NavFocus::Tab(NavView::Radios).step(true, &order),
             NavFocus::Tab(NavView::Queue)

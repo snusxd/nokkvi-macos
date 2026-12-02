@@ -107,8 +107,36 @@ pub enum LoginFailure {
     /// The attempt failed; the form shows the text.
     Failed(String),
     /// The server no longer takes the saved session a resume tried, which
-    /// is already cleared from storage.
+    /// is already cleared from storage (that account's only).
     SessionEnded,
+    /// A switch to a saved account found no session saved for it (it ended
+    /// or was removed since the list was read): the form takes its password.
+    PasswordNeeded,
+}
+
+/// Saved accounts and switching between them (`update/accounts.rs`; the
+/// store is `nokkvi_data::accounts`). Not session-scoped: the list outlives
+/// every session, and a switch crosses from one to the next.
+#[derive(Debug, Clone)]
+pub enum AccountsMessage {
+    /// The saved accounts as storage holds them now, read after a login, a
+    /// switch, a logout or a removal changed them.
+    Loaded(Vec<nokkvi_data::accounts::SavedAccount>),
+    /// Use this saved account. From the session of another account this
+    /// parks that session first; an account whose saved session is gone or
+    /// past its lifetime lands on the login form, filled in, for its
+    /// password.
+    Switch(nokkvi_data::credentials::SessionOwner),
+    /// The teardown a switch started has parked the old session: resume the
+    /// saved one. Sent only by that switch.
+    ResumeSaved(nokkvi_data::credentials::SessionOwner),
+    /// Park the session in use and show an empty login form for an account
+    /// that is not saved yet.
+    AddAccount,
+    /// Forget a saved account and its saved session. Never the one in use.
+    Remove(nokkvi_data::credentials::SessionOwner),
+    /// A change to the saved accounts could not be written.
+    Failed(String),
 }
 
 impl From<anyhow::Error> for LoginFailure {
@@ -139,6 +167,20 @@ pub struct PlaybackStateUpdate {
     pub artist: String,
     pub album: String,
     pub art_url: Option<String>,
+    /// The cover file behind `art_url`, for a desktop notification.
+    pub cover: crate::services::mpris_art_writer::CoverFile,
+    /// Whether the engine is on the item this update names. `playing` alone
+    /// says only that something sounds: a skip's decoder may still be building
+    /// under the song before, and a play from a library list leaves a station
+    /// streaming until its songs are resolved.
+    pub engine_on_item: bool,
+    /// The queue row a song change was last announced for, when the queue no
+    /// longer holds it (read under the same queue lock as the current row).
+    pub announced_row_gone: Option<u64>,
+    /// When the tick read the player. The update lands later than that, by as
+    /// long as the cover held it (`mpris_art_writer`'s bounded wait, and the
+    /// ticks queued before it).
+    pub read_at: std::time::Instant,
     pub random: bool,
     pub repeat: bool,
     pub repeat_queue: bool,
@@ -291,6 +333,8 @@ pub enum PlaybackMessage {
     ConsumeToggled(bool),
     /// Turn Autoplay on or off (player bar, kebab, hotkey, CLI).
     ToggleAutoplay,
+    /// Turn private mode on or off (app menu, hotkey, tray, CLI).
+    TogglePrivateMode,
     /// An Autoplay fill (`AppService::autoplay_top_up`) answered.
     AutoplayFilled {
         after_run_out: bool,
@@ -404,16 +448,28 @@ impl ScrobbledSong {
 pub enum ScrobbleMessage {
     /// timer_id, song_id - debounced "now playing" notification
     NowPlaying(u64, String),
-    /// song_id - submit scrobble
-    Submit(String),
-    /// Submission result — `Ok` carries the scrobbled song so the UI can bump
-    /// its local play count and refresh the lists the play changed.
-    SubmissionResult(Result<ScrobbledSong, ScrobbleError>),
+    /// Submit a scrobble for `song_id`. `play` is the tracked play it is
+    /// for (`ScrobbleState::play`), read when the submission was decided:
+    /// the previous song's goes out after the tracker moved on.
+    Submit { song_id: String, play: u64 },
+    /// Submission result for that `play`. `Ok` carries the scrobbled song so
+    /// the UI can bump its local play count and refresh the lists the play
+    /// changed.
+    SubmissionResult {
+        play: u64,
+        result: Result<ScrobbledSong, ScrobbleError>,
+    },
     /// Now-playing heartbeat result — does not affect server play counts.
     NowPlayingResult(Result<(), ScrobbleError>),
-    /// song_id — the same track looped in repeat-one mode.
-    /// Triggers scrobble submission for the completed loop and resets state.
-    TrackLooped(String),
+    /// The server took back its now-playing entry (private mode went on).
+    NowPlayingWithdrawn(Result<(), ScrobbleError>),
+    /// song_id — the song starts again from its top with no song change in
+    /// between, which the tick cannot see: a lap (a track ended and the same
+    /// song plays again: repeat-one, a one-song queue under Repeat, the same
+    /// song on the next queue row) or a start by hand (the playing row
+    /// clicked again, Play after Stop, the first Play of a restored song).
+    /// Submits the play before if it is owed and starts a new one.
+    SongStartedAgain(String),
     /// timer_id, song_id — periodic now-playing heartbeat. Fired ~30s after a
     /// successful now-playing send so the server's ephemeral now-playing entry
     /// does not age out during a long single track. Re-emits a `NowPlaying`
@@ -535,6 +591,8 @@ pub enum HotkeyMessage {
     /// Open Similar Artists for the focused row's artist (Shift+R); again
     /// closes it.
     SimilarArtists,
+    /// Build an Instant Mix like the focused row (or the selection).
+    InstantMix,
     /// Settings edit value up (enable) or down (disable)
     EditValue(bool),
     /// Settings sidebar category motion: true = next, false = previous
@@ -827,6 +885,14 @@ pub enum RouletteMessage {
 pub enum NavigationMessage {
     /// Switch the top pane to a new view.
     SwitchView(crate::View),
+    /// A nav tab was dragged to index `to` of the new order (either bar);
+    /// persists `nav_tab_order`.
+    MoveTab {
+        tab: crate::widgets::NavView,
+        to: usize,
+    },
+    /// The Escape being pressed dropped a dragged tab back.
+    TabDragCancelled,
     /// Navigate to a view and populate its active filter. `for_browsing_pane`
     /// routes the change into the browsing panel's internal tab instead of
     /// the top pane (Queue stays put in split-view).
@@ -874,6 +940,180 @@ pub enum FindMessage {
         Result<Vec<nokkvi_data::types::song::Song>, String>,
         crate::state::SimilarSource,
     ),
+}
+
+/// What an Instant Mix is asked to be like: the rows the user picked, and
+/// the words a toast names them with.
+#[derive(Debug, Clone)]
+pub struct MixRequest {
+    pub seeds: MixSeeds,
+    /// What follows "like" in a toast: one row by its quoted name
+    /// (`'Blue Train'`), several by count (`3 albums`).
+    pub like: String,
+    /// Whether a lone song seed plays first, ahead of its mix. True for a
+    /// song the user pointed at; false for Harbour's pre-drawn picks, which
+    /// only say what the mix is like (a single pick is a song just heard).
+    pub lead_with_seed: bool,
+}
+
+/// The rows an Instant Mix is built from.
+#[derive(Debug, Clone)]
+pub enum MixSeeds {
+    /// Library rows of any kind: songs, albums, artists, genres, playlists.
+    Items(Vec<nokkvi_data::types::batch::BatchItem>),
+    /// Queue songs by id. The UI holds only projected queue rows; the
+    /// backend reads each full `Song` from the queue's pool when the mix is
+    /// resolved (`AppService::queue_song`).
+    QueueSongs(Vec<String>),
+}
+
+impl MixSeeds {
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Items(items) => items.is_empty(),
+            Self::QueueSongs(ids) => ids.is_empty(),
+        }
+    }
+
+    /// Whether the seeds are exactly one song, the one with `song_id`.
+    pub(crate) fn is_only_song(&self, song_id: &str) -> bool {
+        use nokkvi_data::types::batch::BatchItem;
+        match self {
+            Self::Items(items) => {
+                matches!(&items[..], [BatchItem::Song(song)] if song.id == song_id)
+            }
+            Self::QueueSongs(ids) => matches!(&ids[..], [id] if id == song_id),
+        }
+    }
+}
+
+impl MixRequest {
+    /// A request for the rows a library menu resolved, each with the label
+    /// its Trawl chip would carry. No rows, no request.
+    pub(crate) fn from_seeds(seeds: Vec<nokkvi_data::types::trawl::TrawlSeed>) -> Option<Self> {
+        use nokkvi_data::{types::trawl::TrawlSeedKind, utils::noun::Noun};
+        let like = match &seeds[..] {
+            [] => return None,
+            [one] => format!("'{}'", one.label),
+            [first, rest @ ..] => {
+                let kind = first.key().0;
+                let noun = if rest.iter().all(|seed| seed.key().0 == kind) {
+                    match kind {
+                        TrawlSeedKind::Song => Noun::SONG,
+                        TrawlSeedKind::Album => Noun::ALBUM,
+                        TrawlSeedKind::Artist => Noun::ARTIST,
+                        TrawlSeedKind::Genre => Noun::GENRE,
+                        TrawlSeedKind::Playlist => Noun::PLAYLIST,
+                    }
+                } else {
+                    Noun::ITEM
+                };
+                noun.count(seeds.len())
+            }
+        };
+        Some(Self {
+            seeds: MixSeeds::Items(seeds.into_iter().map(|seed| seed.item).collect()),
+            like,
+            lead_with_seed: true,
+        })
+    }
+
+    /// A request for one queue song, named by its title.
+    pub(crate) fn for_queue_song(song_id: String, title: &str) -> Self {
+        Self {
+            seeds: MixSeeds::QueueSongs(vec![song_id]),
+            like: format!("'{title}'"),
+            lead_with_seed: true,
+        }
+    }
+
+    /// A request for the queue rows a menu resolved, as `(song id, title)`.
+    /// No rows, no request.
+    pub(crate) fn for_queue_rows(rows: Vec<(String, String)>) -> Option<Self> {
+        let like = match &rows[..] {
+            [] => return None,
+            [(_, title)] => format!("'{title}'"),
+            _ => nokkvi_data::utils::noun::Noun::SONG.count(rows.len()),
+        };
+        Some(Self {
+            seeds: MixSeeds::QueueSongs(rows.into_iter().map(|(id, _)| id).collect()),
+            like,
+            lead_with_seed: true,
+        })
+    }
+}
+
+/// What a mix's landing needs to know about its ask
+/// (`Nokkvi::mix_ticket`).
+#[derive(Debug, Clone)]
+pub struct MixTicket {
+    /// The seeds' name ([`MixRequest::like`]).
+    pub like: String,
+    /// The one seed is the queue's current song at the ask, playing or
+    /// paused: it keeps its place and the mix replaces the rest of the queue.
+    pub keeps_playing: bool,
+    /// That song was paused at the ask: the landing resumes it, since the
+    /// ask means "play". Playing at the ask and paused since, it stays
+    /// paused: the pause is the newer word.
+    pub resume: bool,
+    /// The view the user asked from. Still there when the mix lands, they
+    /// go to the Queue as after any play; gone elsewhere, they stay.
+    pub asked_from: View,
+    /// `PlaybackState::play_attempt` at the ask: a play started since has
+    /// outrun the mix.
+    pub play_attempt: u64,
+    /// The station tuned in at the ask (stream URL): another one since has
+    /// outrun the mix.
+    pub station: Option<String>,
+}
+
+/// How a mix's resolve ended.
+#[derive(Debug, Clone)]
+pub enum MixOutcome {
+    /// The mix, and the song that leads it: a mix asked for one song plays
+    /// that song first (unless it is the one playing, which stays).
+    Songs {
+        lead: Option<Box<nokkvi_data::types::song::Song>>,
+        songs: Vec<nokkvi_data::types::song::Song>,
+    },
+    /// The server answered and nothing was similar.
+    NothingFound,
+    /// The server rejected the session.
+    SessionExpired,
+    /// Anything else, as text for the toast.
+    Failed(String),
+}
+
+/// The songs a resolved mix plays: its lead, when it has one, then the mix.
+pub(crate) type ResolvedMixSongs = (
+    Option<nokkvi_data::types::song::Song>,
+    Vec<nokkvi_data::types::song::Song>,
+);
+
+impl MixOutcome {
+    pub(crate) fn of(result: anyhow::Result<ResolvedMixSongs>) -> Self {
+        use nokkvi_data::{backend::instant_mix::NOTHING_SIMILAR_ERROR, types::error::NokkviError};
+        match result {
+            Ok((lead, songs)) => Self::Songs {
+                lead: lead.map(Box::new),
+                songs,
+            },
+            Err(e) if NokkviError::is_unauthorized(&e) => Self::SessionExpired,
+            Err(e) if e.root_cause().to_string() == NOTHING_SIMILAR_ERROR => Self::NothingFound,
+            Err(e) => Self::Failed(e.to_string()),
+        }
+    }
+}
+
+/// Instant Mix messages, namespaced under `Message::InstantMix(..)`
+/// (`update/instant_mix.rs`).
+#[derive(Debug, Clone)]
+pub enum InstantMixMessage {
+    /// A mix's resolve landed. Session-scoped through `shell_task`.
+    Resolved {
+        ticket: MixTicket,
+        outcome: MixOutcome,
+    },
 }
 
 /// Cross-cutting split-view shell control messages — playlist edit mode,
@@ -1107,12 +1347,13 @@ pub enum RulesEditorMessage {
     SaveCompleted {
         playlist_id: String,
         name: String,
-        saved_updated_at: String,
+        /// What the server holds after the save (the session's new baseline).
+        saved: Box<nokkvi_data::types::rules_session::RulesBaseline>,
         detached: bool,
         spun_off: bool,
     },
     SaveFailed(String),
-    /// The optimistic-concurrency check found a moved updatedAt.
+    /// The server's playlist is not what the session loaded or last saved.
     SaveConflict,
     /// The save target vanished (404) — single recovery: Save as new.
     SaveTargetGone,
@@ -1714,6 +1955,8 @@ pub enum Message {
     LoginProgress(LoginProgress),
     /// Resume session from stored JWT (no password needed)
     ResumeSession,
+    /// Saved accounts: the list, switching, adding and removing.
+    Accounts(AccountsMessage),
     /// Response from pinging the server to fetch its native application version
     ServerVersionFetched(Option<String>),
     /// What nokkvi's own player row on the server forces on its streams
@@ -1851,9 +2094,11 @@ pub enum Message {
     NoOp,
     /// Quit application (from hamburger menu or tray)
     QuitApp,
+    /// Close the window to the tray (the hamburger's "Close to Tray").
+    CloseToTray,
     /// Async shutdown sequence completed — proceed to iced::exit().
     ///
-    /// Dispatched by the `WindowCloseRequested` handler after the bounded
+    /// Dispatched by every quit (`handle_quit_app`) after the bounded
     /// `request_shutdown` future resolves (or times out). The message exists
     /// so the shutdown async work can be wrapped in `Task::perform` and have
     /// a typed completion callback, keeping `iced::exit()` in the normal
@@ -1911,7 +2156,7 @@ pub enum Message {
     // --- MPRIS D-Bus Integration ---
     Mpris(services::mpris::MprisEvent),
 
-    // --- Rating-reminder desktop notifications ---
+    // --- Desktop notifications ---
     Notification(services::notifications::NotificationEvent),
 
     // --- System Tray (StatusNotifierItem) ---
@@ -1988,6 +2233,9 @@ pub enum Message {
     EqModal(crate::widgets::EqModalMessage),
     /// Default-playlist picker (modal overlay opened from the header chip)
     DefaultPlaylistPicker(crate::widgets::default_playlist_picker::DefaultPlaylistPickerMessage),
+    /// Account switcher (modal overlay opened from the hamburger's "Switch
+    /// Account…")
+    AccountPicker(crate::widgets::account_picker::AccountPickerMessage),
     /// Trawl mix-builder (modal overlay opened from the Harbour row)
     TrawlModal(crate::widgets::trawl_modal::TrawlModalMessage),
     /// Similar Artists (modal overlay opened from a queue row's menu)
@@ -2018,6 +2266,9 @@ pub enum Message {
 
     // --- Similar Songs (cross-cutting find/load — distinct from Message::Similar per-view) ---
     Find(FindMessage),
+
+    // --- Instant Mix (a mix like the picked rows, resolved and then played) ---
+    InstantMix(InstantMixMessage),
 
     // --- IPC (nokkvi-ipc workspace crate; see services::ipc + update::ipc) ---
     /// A request arrived over the Unix-socket IPC channel. The wrapper

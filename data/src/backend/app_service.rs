@@ -110,6 +110,10 @@ pub struct AppService {
     /// session's scans. `Arc` so the per-`shell_task` clones share one
     /// "scanning stopped" flag.
     waveforms: Arc<crate::services::waveform::WaveformService>,
+    /// The EQ modal's AutoEq headphone list (this session's copy once read)
+    /// and its on-disk cache. `Arc` so the per-`shell_task` clones share the
+    /// session's copy.
+    autoeq: Arc<crate::services::autoeq::AutoEqService>,
 }
 
 impl std::fmt::Debug for AppService {
@@ -178,6 +182,11 @@ impl AppService {
     pub async fn new_with_storage(
         storage: crate::services::state_storage::StateStorage,
     ) -> Result<Self> {
+        // This session's own view of the database: when the session ends, the
+        // teardown retires it, and nothing the session left running can save
+        // over the next account's queue or settings (`StateStorage::retire`).
+        let storage = storage.session_view();
+
         // Move any GUI-entered radio creds left in redb into config.toml (the
         // GUI write target) so existing values surface where they're now stored.
         Self::migrate_radio_creds_to_config(&storage);
@@ -250,6 +259,7 @@ impl AppService {
             radio_scrobble_http,
             lyrics_cache: Arc::new(crate::services::lyrics_source::LyricsSessionCache::default()),
             waveforms,
+            autoeq: Arc::new(crate::services::autoeq::AutoEqService::new()),
         })
     }
 
@@ -338,8 +348,10 @@ impl AppService {
                     username: self.auth_gateway.username().await,
                 };
                 let credential = self.auth_gateway.get_subsonic_credential().await;
+                // Owner-checked: this task can outlive a switch to another
+                // account, whose session it must not write into.
                 if let Err(e) =
-                    crate::credentials::save_subsonic_credential(&self.storage, &owner, &credential)
+                    crate::accounts::save_upgraded_credential(&self.storage, &owner, &credential)
                 {
                     warn!(" [API KEY] Couldn't save the session's API key: {e:#}");
                 }
@@ -362,7 +374,10 @@ impl AppService {
     pub fn revoke_api_key(&self) -> impl Future<Output = Result<(), String>> + Send + 'static {
         let held = crate::services::api_key::try_claim_key_writes();
         let auth = self.auth_gateway.clone();
-        let storage = self.storage.clone();
+        // Its own view: the revoke runs beside the logout's teardown, which
+        // retires the session's, and it only touches this owner's player
+        // record.
+        let storage = self.storage.session_view();
         async move {
             let revoke = async {
                 let _writes = match held {
@@ -1353,6 +1368,38 @@ impl AppService {
         qm.get_song(song_id).cloned()
     }
 
+    /// The AutoEq headphone list for the EQ modal's search panel: this
+    /// session's copy once read, else the cached list while it is fresh, else
+    /// a download from GitHub (`services::autoeq::load_index`).
+    /// `force_refresh` downloads it again. `app_version` goes into the
+    /// request's user agent (`nokkvi/<version>`), the one thing it sends.
+    /// Called only when the user opens the panel or asks for a refresh.
+    pub async fn autoeq_index(
+        &self,
+        force_refresh: bool,
+        app_version: &str,
+    ) -> Result<Arc<Vec<crate::services::autoeq::AutoEqEntry>>> {
+        self.autoeq.index(force_refresh, app_version).await
+    }
+
+    /// The AutoEq list this session already read, so the panel's next open
+    /// shows it without waiting for a task.
+    pub fn autoeq_session_index(&self) -> Option<Arc<Vec<crate::services::autoeq::AutoEqEntry>>> {
+        self.autoeq.session_index()
+    }
+
+    /// One headphone's AutoEq bands: the cached profile, else a download
+    /// from GitHub, parsed with `apo::parse` (a profile that doesn't parse is
+    /// an error with its reason and is not cached). Called only when the user
+    /// picks the headphone.
+    pub async fn autoeq_profile(
+        &self,
+        entry: &crate::services::autoeq::AutoEqEntry,
+        app_version: &str,
+    ) -> Result<Vec<crate::audio::eq::EqBand>> {
+        self.autoeq.profile(entry, app_version).await
+    }
+
     /// Shared session cache for `resolve_lyrics`. The UI drops entries from it
     /// when the server announces a library change, so lyrics added by a rescan
     /// show up without a restart.
@@ -2251,11 +2298,15 @@ impl AppService {
     // =========================================================================
     // Instant Mix Methods
     //
-    // An instant mix is songs LIKE a few seed songs, never the seeds
-    // themselves: `backend::instant_mix::resolve_instant_mix` walks each
-    // seed's similar-songs ladder, merges one per seed around and cuts to
-    // `INSTANT_MIX_TRACKS`. The UI picks the seeds
-    // (`types::instant_mix::pick_instant_mix_seeds`).
+    // An instant mix is songs LIKE a few seeds; the mix itself never holds a
+    // seed: `backend::instant_mix` walks each seed's similar-songs ladder,
+    // merges one per seed around and cuts to `INSTANT_MIX_TRACKS`. A mix that
+    // plays is resolved first (`resolve_instant_mix`) and played by the UI
+    // once it is here, which also decides whether a lone song seed leads the
+    // queue (`play_songs`, or `continue_with_mix` behind the current song);
+    // Harbour's Shift+A resolves and appends in one go
+    // (`add_instant_mix_to_queue`, seeds from
+    // `types::instant_mix::pick_instant_mix_seeds`).
     // =========================================================================
 
     /// Resolve an instant mix for `seeds` against the active libraries,
@@ -2284,33 +2335,42 @@ impl AppService {
             .collect()
     }
 
-    /// Replace the queue with an instant mix for `seeds` and play it from
-    /// the first song (the dispatch [`Self::play_trawl`] uses). A
-    /// queue-replacing play: the UI runs its play prologue around it.
-    pub async fn play_instant_mix(&self, seeds: Vec<crate::types::song::Song>) -> Result<()> {
-        let songs = self.resolve_seed_mix(seeds, &HashSet::new()).await?;
-        self.dispatch_shuffled(
-            SongSource::Preloaded(songs),
-            QueueVerb::Play(StartPosition::First),
-            OneShotShuffle::None,
-        )
-        .await
+    /// Resolve an instant mix like the rows the user picked (a row menu's
+    /// Instant Mix: one row or a multi-selection, of any kind) against the
+    /// active libraries, WITHOUT touching the queue or playback
+    /// ([`resolve_picked_mix`]). The UI plays the songs once they are here
+    /// ([`Self::play_songs`], or [`Self::continue_with_mix`] when the seed is
+    /// the song playing), so the seconds a slow similarity agent takes pass
+    /// with the queue, the Playing From header and a playing station as they
+    /// were, and a failed mix changes nothing.
+    ///
+    /// [`resolve_picked_mix`]: crate::backend::instant_mix::resolve_picked_mix
+    pub async fn resolve_instant_mix(
+        &self,
+        picked: Vec<crate::types::batch::BatchItem>,
+    ) -> Result<Vec<crate::types::song::Song>> {
+        use crate::backend::instant_mix::{ServerMixSource, mix_rng, resolve_picked_mix};
+        let library_ids = self.active_library_ids_vec();
+        let orch = self.library_orchestrator();
+        let source = ServerMixSource {
+            orch: &orch,
+            library_ids: &library_ids,
+        };
+        resolve_picked_mix(&source, picked, mix_rng()).await
     }
 
-    /// Keep the playing song playing and make an instant mix for `seed` the
-    /// rest of the queue: once the mix is resolved, the queue's current row
-    /// (whatever plays by then; the track can change while the server
-    /// answers) stays, every other row goes and the mix lands behind it,
-    /// without the current row's song. Decided under one queue lock from the
-    /// live cursor, so the playing row is never removed and the engine is
-    /// left alone (only the gapless prep is reset). With no current row by
-    /// then, the mix replaces the queue and plays from its first song.
-    /// Returns how many songs were added.
-    pub async fn continue_with_instant_mix(&self, seed: crate::types::song::Song) -> Result<usize> {
+    /// Keep the playing song playing and make `songs` (a resolved mix) the
+    /// rest of the queue: the queue's current row (whatever plays by now;
+    /// the track can change while the server answers the mix) stays, every
+    /// other row goes and the songs land behind it, without the current
+    /// row's song. Decided under one queue lock from the live cursor, so the
+    /// playing row is never removed and the engine is left alone (only the
+    /// gapless prep is reset). With no current row, the songs replace the
+    /// queue and play from the first. Returns how many songs were added.
+    pub async fn continue_with_mix(&self, songs: Vec<crate::types::song::Song>) -> Result<usize> {
         use crate::{
             backend::instant_mix::NOTHING_SIMILAR_ERROR, services::queue::KeepCurrentAppend,
         };
-        let songs = self.resolve_seed_mix(vec![seed], &HashSet::new()).await?;
         match self.queue_service.keep_current_and_append(songs).await {
             KeepCurrentAppend::Appended { added, effect } => {
                 effect.apply_to(&self.audio_engine()).await;
@@ -2411,8 +2471,8 @@ impl AppService {
         };
         // Whether a batch is wanted for this queue state. `ran_out_since`
         // is false at step 1 (nothing to compare yet).
-        let wanted = |repeat: RepeatMode, runway: Option<usize>, ran_out_since: bool| {
-            let repeat_off = repeat == RepeatMode::None;
+        let wanted = |repeat_in_effect: RepeatMode, runway: Option<usize>, ran_out_since: bool| {
+            let repeat_off = repeat_in_effect == RepeatMode::None;
             if after_run_out {
                 autoplay_wants_resume(true, repeat_off, runway)
             } else {
@@ -2425,7 +2485,7 @@ impl AppService {
         let (seeds, exclude, epoch) = {
             let qm = queue_manager.lock().await;
             let epoch = self.playback.queue_ran_out_epoch();
-            if !wanted(qm.get_queue().repeat, qm.runway(), false) {
+            if !wanted(qm.get_queue().repeat_in_effect(), qm.runway(), false) {
                 return Ok(AutoplayOutcome::NotNeeded);
             }
             let seeds = pick_autoplay_seeds(&qm.autoplay_trail(), AUTOPLAY_SEEDS);
@@ -2454,7 +2514,11 @@ impl AppService {
         let (first_entry_id, count, effect) = {
             let mut qm = queue_manager.lock().await;
             let ran_out_since = self.playback.queue_ran_out_epoch() != epoch;
-            if !wanted(qm.get_queue().repeat, qm.runway(), ran_out_since) {
+            if !wanted(
+                qm.get_queue().repeat_in_effect(),
+                qm.runway(),
+                ran_out_since,
+            ) {
                 return Ok(AutoplayOutcome::NotNeeded);
             }
             let present = qm.queued_or_heard_song_ids();
@@ -3095,9 +3159,19 @@ mod tests {
             )
             .await
             .expect("resume");
-        app.storage()
-            .save(storage_keys::JWT_TOKEN, &"jwt-on-disk".to_string())
-            .expect("seed the stored JWT");
+        // The resume made this the live session before the upgrade started
+        // (`accounts::activate_session`), with whatever JWT the refresh
+        // policy last persisted.
+        crate::accounts::activate_session(
+            app.storage(),
+            &crate::credentials::SessionOwner {
+                server_url: server.base_url.clone(),
+                username: "alice".to_owned(),
+            },
+            "jwt-on-disk",
+            "u=alice&t=x&s=y",
+        )
+        .expect("seed the live session");
 
         app.upgrade_resumed_session_to_api_key().await;
 
@@ -3936,35 +4010,27 @@ mod tests {
     async fn instant_mix_verbs_spawn_and_refuse_an_empty_seed_list() {
         use crate::backend::instant_mix::NO_SEEDS_ERROR;
         let (app, db_path) = test_app().await;
-        let play = tokio::spawn({
+        let resolve = tokio::spawn({
             let app = app.clone();
-            async move { app.play_instant_mix(Vec::new()).await }
+            async move { app.resolve_instant_mix(Vec::new()).await }
         });
         let add = tokio::spawn({
             let app = app.clone();
             async move { app.add_instant_mix_to_queue(Vec::new()).await }
         });
-        let cont = tokio::spawn({
-            let app = app.clone();
-            async move {
-                app.continue_with_instant_mix(Song::test_default("s", "S"))
-                    .await
-            }
-        });
-        let play = play.await.expect("join").expect_err("no seeds");
-        assert_eq!(play.to_string(), NO_SEEDS_ERROR);
+        let resolve = resolve.await.expect("join").expect_err("no seeds");
+        assert_eq!(resolve.to_string(), NO_SEEDS_ERROR);
         let add = add.await.expect("join").expect_err("no seeds");
         assert_eq!(add.to_string(), NO_SEEDS_ERROR);
-        // One seed but no session: every rung fails, so nothing is found.
-        assert!(cont.await.expect("join").is_err());
         drop(app);
         let _ = std::fs::remove_file(&db_path);
     }
 
-    /// Continue with an instant mix keeps the playing row (the very entry)
-    /// and makes the mix the rest of the queue, without the seed.
+    /// A mix resolved for the playing song lands behind it: the very row
+    /// stays, and the mix never holds the seed.
     #[tokio::test]
-    async fn continue_with_instant_mix_keeps_the_playing_row() {
+    async fn a_mix_for_the_playing_song_keeps_its_row() {
+        use crate::types::batch::BatchItem;
         let (_server, app, db_path) = instant_mix_app("b").await;
         let queue: Vec<Song> = ["a", "b", "c"]
             .iter()
@@ -3974,10 +4040,12 @@ mod tests {
         effect.apply_to(&app.audio_engine()).await;
         let playing_entry = app.queue().queue_manager().lock().await.entry_id_at(1);
 
-        let added = app
-            .continue_with_instant_mix(Song::test_default("b", "b"))
+        let seed = app.queue_song("b").await.expect("queued");
+        let mix = app
+            .resolve_instant_mix(vec![BatchItem::Song(Box::new(seed))])
             .await
             .expect("mix");
+        let added = app.continue_with_mix(mix).await.expect("lands");
 
         assert_eq!(added, INSTANT_MIX_TRACKS);
         let ids = queue_song_ids(&app).await;
@@ -3985,6 +4053,78 @@ mod tests {
         assert_eq!(ids[0], "b", "the playing song stays, first");
         assert_eq!(ids[1], "m0");
         assert!(!ids[1..].contains(&"b".to_owned()), "never the seed");
+        let qm = app.queue().queue_manager();
+        let qm = qm.lock().await;
+        assert_eq!(qm.entry_id_at(0), playing_entry, "the same row");
+        assert_eq!(qm.current_index(), Some(0));
+        drop(qm);
+        drop(app);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// A row menu's mix resolves without touching the queue: the UI plays
+    /// it only once it is here.
+    #[tokio::test]
+    async fn resolve_instant_mix_leaves_the_queue_alone() {
+        use crate::{backend::instant_mix::NO_SEEDS_ERROR, types::batch::BatchItem};
+        let (_server, app, db_path) = instant_mix_app("al1").await;
+        let queue: Vec<Song> = ["a", "b", "c"]
+            .iter()
+            .map(|id| Song::test_default(id, id))
+            .collect();
+        let effect = app.queue().set_queue(queue, Some(1)).await;
+        effect.apply_to(&app.audio_engine()).await;
+
+        // Spawned: the UI runs it through `shell_task` (`Send + 'static`).
+        let songs = tokio::spawn({
+            let app = app.clone();
+            async move {
+                app.resolve_instant_mix(vec![BatchItem::Album("al1".into())])
+                    .await
+            }
+        })
+        .await
+        .expect("join")
+        .expect("mix");
+
+        assert_eq!(songs.len(), INSTANT_MIX_TRACKS);
+        assert_eq!(songs[0].id, "m0");
+        assert_eq!(queue_song_ids(&app).await, ["a", "b", "c"], "untouched");
+        assert_eq!(
+            app.queue().queue_manager().lock().await.current_index(),
+            Some(1)
+        );
+
+        let err = app
+            .resolve_instant_mix(Vec::new())
+            .await
+            .expect_err("no rows");
+        assert_eq!(err.to_string(), NO_SEEDS_ERROR);
+        drop(app);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// A resolved mix lands behind whatever plays when it arrives, minus
+    /// that song.
+    #[tokio::test]
+    async fn continue_with_mix_keeps_the_row_playing_when_the_mix_lands() {
+        let (app, db_path) = test_app().await;
+        let queue: Vec<Song> = ["a", "b", "c"]
+            .iter()
+            .map(|id| Song::test_default(id, id))
+            .collect();
+        let effect = app.queue().set_queue(queue, Some(2)).await;
+        effect.apply_to(&app.audio_engine()).await;
+        let playing_entry = app.queue().queue_manager().lock().await.entry_id_at(2);
+
+        let mix: Vec<Song> = ["x", "c", "y"]
+            .iter()
+            .map(|id| Song::test_default(id, id))
+            .collect();
+        let added = app.continue_with_mix(mix).await.expect("lands");
+
+        assert_eq!(added, 2, "the playing song is not added again");
+        assert_eq!(queue_song_ids(&app).await, ["c", "x", "y"]);
         let qm = app.queue().queue_manager();
         let qm = qm.lock().await;
         assert_eq!(qm.entry_id_at(0), playing_entry, "the same row");
@@ -4166,6 +4306,39 @@ mod tests {
         assert_eq!(outcome, AutoplayOutcome::NotNeeded, "a row is current");
         drop(app);
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// Consume wins over Repeat, so the queue drains: a batch is wanted at
+    /// its last song, and again once it ran out, whichever Repeat is on.
+    #[tokio::test]
+    async fn autoplay_top_up_under_consume_is_wanted_whatever_repeat_says() {
+        for repeat in [RepeatMode::Track, RepeatMode::Playlist] {
+            let (_server, app, db_path) = instant_mix_app("seed").await;
+            set_autoplay(&app, true).await;
+            queue_of(&app, &["a", "seed"], Some(1)).await;
+            let effect = app.queue().queue_manager().lock().await.set_repeat(repeat);
+            effect.apply_to(&app.audio_engine()).await;
+            let outcome = app.autoplay_top_up(false).await.expect("top up");
+            assert_eq!(outcome, AutoplayOutcome::NotNeeded, "{repeat:?}: it loops");
+
+            let _ = app.playback().toggle_consume().await;
+            let outcome = app.autoplay_top_up(false).await.expect("top up");
+            assert!(
+                matches!(outcome, AutoplayOutcome::Added { .. }),
+                "{repeat:?} on the last song: {outcome:?}"
+            );
+
+            queue_of(&app, &["seed"], Some(0)).await;
+            app.playback().complete_track_for_test().await;
+            assert_eq!(app.queue_ran_out_epoch(), 1, "{repeat:?}: it drained");
+            let outcome = app.autoplay_top_up(true).await.expect("top up");
+            assert!(
+                matches!(outcome, AutoplayOutcome::Added { .. }),
+                "{repeat:?} after the queue ran out: {outcome:?}"
+            );
+            drop(app);
+            let _ = std::fs::remove_file(&db_path);
+        }
     }
 
     /// Nothing anywhere (every request fails, the random rung too): nothing

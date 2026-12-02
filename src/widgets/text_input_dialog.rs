@@ -14,7 +14,7 @@ use iced::{
 };
 use nokkvi_data::utils::{dedupe::without_present, noun::Noun};
 
-use crate::theme;
+use crate::{theme, widgets::text_field::text_field};
 
 /// What action should happen when the dialog is submitted.
 #[derive(Debug, Clone)]
@@ -84,6 +84,9 @@ pub enum TextInputDialogAction {
         public: bool,
         rules: serde_json::Value,
     },
+    /// Forget a saved account (the account switcher's X). Never the one in
+    /// use: the switcher draws no X there.
+    RemoveAccount(nokkvi_data::credentials::SessionOwner),
 }
 
 /// An option in the playlist selection combo_box.
@@ -317,6 +320,20 @@ impl TextInputDialogState {
         self.confirmation_only = true;
     }
 
+    /// Open the confirm for forgetting the saved account `owner`, whose
+    /// `user@host` name is `label`.
+    pub fn open_remove_account_confirmation(
+        &mut self,
+        owner: nokkvi_data::credentials::SessionOwner,
+        label: &str,
+    ) {
+        self.reset_fields();
+        self.title = format!("Remove {label}");
+        crate::state::REMOVE_ACCOUNT_NOTE.clone_into(&mut self.confirmation_message);
+        self.action = Some(TextInputDialogAction::RemoveAccount(owner));
+        self.confirmation_only = true;
+    }
+
     /// Open a confirmation dialog for resetting visualizer settings.
     /// Open the "authorize then confirm" dialog for Last.fm desktop auth,
     /// carrying the request `token` to exchange on confirm.
@@ -408,14 +425,17 @@ impl TextInputDialogState {
     }
 
     /// Whether the primary button is drawn in the destructive red: only a
-    /// delete confirmation. Exhaustive on purpose, like the confirmation
-    /// labels in [`Self::submit_label`]: a new action has to pick a side,
-    /// so a new confirm can't inherit the red by default.
+    /// delete confirmation (removing a saved account deletes its saved
+    /// login). Exhaustive on purpose, like the confirmation labels in
+    /// [`Self::submit_label`]: a new action has to pick a side, so a new
+    /// confirm can't inherit the red by default.
     pub(crate) fn is_destructive(&self) -> bool {
         use TextInputDialogAction as A;
         self.confirmation_only
             && match &self.action {
-                Some(A::DeletePlaylist(..) | A::DeleteRadioStation(..)) => true,
+                Some(A::DeletePlaylist(..) | A::DeleteRadioStation(..) | A::RemoveAccount(_)) => {
+                    true
+                }
                 Some(
                     A::RenamePlaylist(_)
                     | A::CreatePlaylistFromQueue
@@ -453,6 +473,7 @@ impl TextInputDialogState {
             use TextInputDialogAction as A;
             match &self.action {
                 Some(A::DeletePlaylist(..) | A::DeleteRadioStation(..)) => "Delete",
+                Some(A::RemoveAccount(_)) => "Remove",
                 Some(A::ResetVisualizerSettings | A::ResetAllHotkeys) => "Reset",
                 Some(A::AppendToPlaylistConfirmed { .. }) => {
                     if self.skip_duplicates_offer().is_some() {
@@ -680,16 +701,22 @@ pub(crate) fn text_input_dialog_overlay<'a>(
         }
     } else if !is_overwrite {
         // Text input — shown when creating a new playlist (not overwriting) or for non-playlist flows
-        let input = text_input(&state.placeholder, &state.value)
-            .id(DIALOG_INPUT_ID)
-            .on_input(TextInputDialogMessage::ValueChanged)
-            .on_submit(TextInputDialogMessage::Submit)
-            .secure(state.secure)
-            .padding(8)
-            .size(crate::theme::fs(14))
-            .font(theme::ui_font())
-            .width(Length::Fill)
-            .style(dialog_input_style);
+        let input = text_field(
+            &state.placeholder,
+            &state.value,
+            theme::ui_font(),
+            |input| {
+                input
+                    .id(DIALOG_INPUT_ID)
+                    .on_input(TextInputDialogMessage::ValueChanged)
+                    .on_submit(TextInputDialogMessage::Submit)
+                    .secure(state.secure)
+                    .padding(8)
+                    .size(crate::theme::fs(14))
+                    .width(Length::Fill)
+                    .style(dialog_input_style)
+            },
+        );
         // In any playlist-creation flow, prefix the input with a pencil glyph.
         // For save-as-playlist this aligns with the combo_box's leading icon;
         // for the standalone Create-New-Playlist flow it just signals intent.
@@ -721,15 +748,21 @@ pub(crate) fn text_input_dialog_overlay<'a>(
         }
 
         if let Some(sec_val) = &state.secondary_value {
-            let input2 = text_input(&state.secondary_placeholder, sec_val)
-                .on_input(TextInputDialogMessage::SecondaryValueChanged)
-                .on_submit(TextInputDialogMessage::Submit)
-                .secure(state.secure)
-                .padding(8)
-                .size(crate::theme::fs(14))
-                .font(theme::ui_font())
-                .width(Length::Fill)
-                .style(dialog_input_style);
+            let input2 = text_field(
+                &state.secondary_placeholder,
+                sec_val,
+                theme::ui_font(),
+                |input| {
+                    input
+                        .on_input(TextInputDialogMessage::SecondaryValueChanged)
+                        .on_submit(TextInputDialogMessage::Submit)
+                        .secure(state.secure)
+                        .padding(8)
+                        .size(crate::theme::fs(14))
+                        .width(Length::Fill)
+                        .style(dialog_input_style)
+                },
+            );
             content = content.push(input2.boxed());
         }
     }
@@ -944,7 +977,20 @@ mod tests {
     /// drawn in the destructive red.
     #[test]
     fn confirmation_labels_and_destructive_flags() {
-        let cases: [(TextInputDialogState, &str, bool); 5] = [
+        let cases: [(TextInputDialogState, &str, bool); 6] = [
+            (
+                opened(|s| {
+                    s.open_remove_account_confirmation(
+                        nokkvi_data::credentials::SessionOwner {
+                            server_url: "http://localhost:4533".into(),
+                            username: "foogs".into(),
+                        },
+                        "foogs@localhost:4533",
+                    );
+                }),
+                "Remove",
+                true,
+            ),
             (
                 opened(|s| s.open_delete_confirmation("pl1".into(), "Road Trip".into(), false)),
                 "Delete",

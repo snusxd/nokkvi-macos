@@ -13,7 +13,8 @@ use crate::{
             ArtworkColumnMode, ArtworkCover, ArtworkResolution, ArtworkStretchFit, BitPerfectMode,
             CoverBeatStrength, EnterBehavior, LyricsAlignment, LyricsBackdropBlur, LyricsMode,
             LyricsWordHighlight, NavDisplayMode, NavLayout, NormalizationLevel,
-            RatingReminderTrigger, RoundedMode, SlotRowHeight, StreamFormat, StreamMaxBitrate,
+            RatingReminderTrigger, RoundedMode, SlotRowHeight, SongChangeNotification,
+            StreamFormat, StreamMaxBitrate,
             StripClickAction, TheaterControls, TrackArtwork, TrackInfoDisplay,
             VolumeNormalizationMode,
         },
@@ -61,30 +62,18 @@ impl std::fmt::Debug for SettingsManager {
     }
 }
 
+/// Whether startup exports the redb settings to config.toml: the file parsed
+/// and simply has no `[settings]`. One that couldn't be read is the user's to
+/// fix, never ours to write over.
+fn needs_migration(sections: &Result<crate::services::toml_settings_io::TomlSections>) -> bool {
+    sections
+        .as_ref()
+        .is_ok_and(|s| s.settings.is_none() && s.malformed.is_empty() && s.rejected.is_empty())
+}
+
 impl SettingsManager {
     pub fn new(storage: StateStorage) -> Result<Self> {
-        // Phase 1: Try to read from config.toml (new source of truth) —
-        // one file read + one parse for all four sections (review #10).
-        let sections =
-            crate::services::toml_settings_io::read_all_toml_sections().unwrap_or_else(|e| {
-                tracing::warn!("Error reading config.toml: {e}");
-                Default::default()
-            });
-        let toml_settings = sections.settings;
-        let toml_hotkeys = sections.hotkeys;
-        let hotkeys_normalized = sections.hotkeys_normalized;
-        let toml_views = sections.views;
-        let toml_visualizer = sections.visualizer;
-
-        let has_toml = toml_settings.is_some();
-        tracing::debug!(
-            "⚙️ [SETTINGS] TOML sections: [settings]={}, [hotkeys]={}, [views]={}",
-            toml_settings.is_some(),
-            toml_hotkeys.is_some(),
-            toml_views.is_some()
-        );
-
-        // Phase 2: Load from redb (always needed for volume, playlist IDs, etc.)
+        // Phase 1: redb (always needed for volume, playlist IDs, etc.)
         let redb_settings =
             match storage.load::<UserSettings>(crate::services::storage_keys::USER_SETTINGS) {
                 Ok(Some(s)) => s,
@@ -100,49 +89,61 @@ impl SettingsManager {
                     defaults
                 }
             };
+        let mut manager = Self {
+            settings: redb_settings,
+            visualizer: crate::types::visualizer_config::VisualizerConfig::default(),
+            storage,
+            skip_toml_writes: false,
+        };
 
-        // Phase 3: Merge — TOML overrides redb for user-facing settings,
-        // redb retains volume, playlist IDs, and other runtime state.
-        let mut settings = redb_settings;
-
-        if let Some(ts) = toml_settings {
-            apply_toml_settings_to_internal(&ts, &mut settings.player);
+        // Phase 2: config.toml, the source of truth for user-facing settings
+        // (redb retains volume, playlist IDs and other runtime state). One file
+        // read + one parse for all four sections (review #10).
+        let sections = manager.read_sections();
+        if let Err(e) = &sections {
+            tracing::warn!("Error reading config.toml: {e}");
         }
-        if let Some(hk) = toml_hotkeys {
-            settings.hotkeys = hk;
+        let migrate = needs_migration(&sections);
+        let sections = sections.unwrap_or_default();
+        tracing::debug!(
+            "⚙️ [SETTINGS] TOML sections: [settings]={}, [hotkeys]={}, [views]={}",
+            sections.settings.is_some(),
+            sections.hotkeys.is_some(),
+            sections.views.is_some()
+        );
+        if let Some(ts) = sections.settings {
+            apply_toml_settings_to_internal(&ts, &mut manager.settings.player);
+        }
+        if let Some(hk) = sections.hotkeys {
+            manager.settings.hotkeys = hk;
         } else {
             // No `[hotkeys]` table: the redb copy is authoritative, and a
             // pre-upgrade blob has no key at all for an action added since it
             // was written. Bring it up to date in memory — the next settings
             // write persists it. Deliberately NOT written here: creating the
             // table would undo a user who deleted it on purpose.
-            settings.hotkeys.normalize();
+            manager.settings.hotkeys.normalize();
         }
-        if let Some(tv) = toml_views {
-            settings.views = tv.to_all_view_prefs().into();
+        if let Some(tv) = sections.views {
+            manager.settings.views = tv.to_all_view_prefs().into();
         }
+        manager.visualizer = sections.visualizer.unwrap_or_default();
 
-        let manager = Self {
-            settings,
-            visualizer: toml_visualizer.unwrap_or_default(),
-            storage,
-            skip_toml_writes: false,
-        };
-
-        // Phase 4a: the `[hotkeys]` table still names a default that has moved
+        // Phase 3a: the `[hotkeys]` table still names a default that has moved
         // (every `verbose_config = "on"` file written before the move does).
         // `normalize` already fixed it in memory; rewrite the section ONCE so
         // the file stops claiming something untrue. `write_atomic` registers
-        // the write, so the config watcher recognises it as ours.
-        if hotkeys_normalized {
+        // the write, so the config watcher recognises it as ours. A table with
+        // a value that can't be read is the user's to fix first.
+        if sections.hotkeys_normalized && sections.rejected.is_empty() {
             tracing::info!("[hotkeys] in config.toml named a moved default — rewriting it once");
             if let Err(e) = manager.write_hotkeys_toml() {
                 tracing::warn!("Failed to rewrite [hotkeys] after normalizing: {e}");
             }
         }
 
-        // Phase 4: Migration — if config.toml had no [settings], export redb values
-        if !has_toml {
+        // Phase 3b: Migration — if config.toml had no [settings], export redb values
+        if migrate {
             tracing::info!("No [settings] section in config.toml — migrating from redb");
             if let Err(e) = manager.write_all_toml() {
                 tracing::error!("Failed to migrate settings to config.toml: {e}");
@@ -150,6 +151,20 @@ impl SettingsManager {
         }
 
         Ok(manager)
+    }
+
+    /// Read config.toml over the settings now in effect.
+    fn read_sections(&self) -> Result<crate::services::toml_settings_io::TomlSections> {
+        crate::services::toml_settings_io::read_all_toml_sections(
+            &crate::services::toml_settings_io::CurrentSections {
+                settings: TomlSettings::from_player_settings_with_existing(
+                    &self.get_player_settings(),
+                    None,
+                ),
+                hotkeys: self.settings.hotkeys.to_toml_map(true),
+                views: TomlViewPreferences::from_all_view_prefs(&self.get_view_preferences()),
+            },
+        )
     }
 
     /// Test-only constructor — uses defaults for `UserSettings`, an
@@ -273,14 +288,16 @@ impl SettingsManager {
     /// A file that can't be read or parsed (e.g. saved mid-edit with a typo)
     /// returns `Err` and changes nothing: the current in-memory settings stay
     /// until the next save of a valid file triggers another reload. `Ok`
-    /// carries the sections that were present but malformed, which also kept
-    /// their current values. The caller reports both to the user.
-    pub fn reload_from_toml(
-        &mut self,
-    ) -> Result<Vec<crate::services::toml_settings_io::TomlSection>> {
+    /// carries the sections and single values that couldn't be read
+    /// ([`TomlSections::problems`]), which also kept their current values.
+    ///
+    /// [`TomlSections::problems`]: crate::services::toml_settings_io::TomlSections::problems
+    /// The caller reports both to the user.
+    pub fn reload_from_toml(&mut self) -> Result<Vec<String>> {
         // One file read + one parse for all four sections (the per-section
         // readers each re-parse the whole file).
-        self.apply_reloaded_sections(crate::services::toml_settings_io::read_all_toml_sections())
+        let sections = self.read_sections();
+        self.apply_reloaded_sections(sections)
     }
 
     /// The in-memory half of [`Self::reload_from_toml`], split out so tests
@@ -288,8 +305,9 @@ impl SettingsManager {
     fn apply_reloaded_sections(
         &mut self,
         sections: Result<crate::services::toml_settings_io::TomlSections>,
-    ) -> Result<Vec<crate::services::toml_settings_io::TomlSection>> {
+    ) -> Result<Vec<String>> {
         let sections = sections?;
+        let problems = sections.problems();
         if let Some(ts) = sections.settings {
             apply_toml_settings_to_internal(&ts, &mut self.settings.player);
         }
@@ -311,7 +329,7 @@ impl SettingsManager {
             self.visualizer = sections.visualizer.unwrap_or_default();
         }
         tracing::debug!(" [SETTINGS] Manager state hot-reloaded from config.toml");
-        Ok(sections.malformed)
+        Ok(problems)
     }
 
     // -------------------------------------------------------------------------
@@ -642,6 +660,11 @@ impl SettingsManager {
         self.save()
     }
 
+    pub fn set_song_change_notification(&mut self, when: SongChangeNotification) -> Result<()> {
+        self.settings.player.song_change_notification = when;
+        self.save()
+    }
+
     pub fn set_rating_reminder_trigger(&mut self, trigger: RatingReminderTrigger) -> Result<()> {
         self.settings.player.rating_reminder_trigger = trigger;
         self.save()
@@ -761,6 +784,11 @@ impl SettingsManager {
         self.save()
     }
 
+    pub fn set_number_keys_follow_tab_order(&mut self, enabled: bool) -> Result<()> {
+        self.settings.player.number_keys_follow_tab_order = enabled;
+        self.save()
+    }
+
     pub fn set_nav_tab_order(&mut self, order: Vec<String>) -> Result<()> {
         self.settings.player.nav_tab_order = order;
         self.save()
@@ -773,7 +801,6 @@ impl SettingsManager {
         self.settings.player.font_weight = weight;
         self.save()
     }
-
     pub fn set_mini_player_show_volume(&mut self, enabled: bool) -> Result<()> {
         self.settings.player.mini_player_show_volume = enabled;
         self.save()
@@ -1288,12 +1315,64 @@ impl SettingsManager {
         self.save()
     }
 
+    /// Which equalizer layout plays.
+    pub fn set_eq_mode(&mut self, mode: crate::audio::eq::EqMode) -> Result<()> {
+        self.settings.player.eq_mode = mode;
+        self.save()
+    }
+
+    /// Replace the Parametric layout's band list: every band clamped, the
+    /// list cut at `EQ_MAX_BANDS` (the same hold `validate` puts on a load).
+    pub fn set_eq_bands(&mut self, mut bands: Vec<crate::audio::eq::EqBand>) -> Result<()> {
+        crate::audio::eq::clamp_bands(&mut bands);
+        self.settings.player.eq_bands = bands;
+        self.save()
+    }
+
     pub fn save_custom_eq_preset(&mut self, name: String, gains: [f32; 10]) -> Result<()> {
         self.settings
             .player
             .custom_eq_presets
             .push(crate::audio::eq::CustomEqPreset { name, gains });
         self.save()
+    }
+
+    /// Save a Parametric band list as a named profile, appended to the
+    /// saved ones: every band clamped, the list cut at `EQ_MAX_BANDS` (the
+    /// hold `validate` puts on a load).
+    pub fn save_eq_profile(
+        &mut self,
+        name: String,
+        mut bands: Vec<crate::audio::eq::EqBand>,
+    ) -> Result<()> {
+        crate::audio::eq::clamp_bands(&mut bands);
+        self.settings
+            .player
+            .eq_profiles
+            .push(crate::audio::eq::EqProfile { name, bands });
+        self.save()
+    }
+
+    /// Keep a loaded profile (an imported file, an AutoEq download) under
+    /// `name`: in place of the saved profile of that name, else appended
+    /// (`EqProfile::put`).
+    pub fn put_eq_profile(
+        &mut self,
+        name: String,
+        bands: Vec<crate::audio::eq::EqBand>,
+    ) -> Result<()> {
+        crate::audio::eq::EqProfile::put(&mut self.settings.player.eq_profiles, name, bands);
+        self.save()
+    }
+
+    /// Delete the saved profile at `index` (nothing, past the list).
+    pub fn delete_eq_profile(&mut self, index: usize) -> Result<()> {
+        if index < self.settings.player.eq_profiles.len() {
+            self.settings.player.eq_profiles.remove(index);
+            self.save()
+        } else {
+            Ok(())
+        }
     }
 
     pub fn delete_custom_eq_preset(&mut self, index: usize) -> Result<()> {
@@ -1589,7 +1668,7 @@ mod sentinel_roundtrip_tests {
 
     use super::*;
     use crate::{
-        audio::eq::CustomEqPreset,
+        audio::eq::{CustomEqPreset, EqBand, EqBandKind, EqMode, EqProfile},
         types::{
             player_settings::{
                 ArtworkColumnMode, ArtworkResolution, ArtworkStretchFit, CrossfadeCurve,
@@ -1609,6 +1688,18 @@ mod sentinel_roundtrip_tests {
         let path = tmp.path().join("test_settings.redb");
         let storage = StateStorage::new(path).expect("StateStorage::new");
         (SettingsManager::for_test_with_player(storage, player), tmp)
+    }
+
+    /// The sentinel's Parametric band list.
+    fn sentinel_eq_bands() -> Vec<EqBand> {
+        vec![
+            EqBand::new(EqBandKind::LowShelf, 105.0, 5.5, 0.7),
+            EqBand {
+                enabled: false,
+                ..EqBand::new(EqBandKind::Peak, 3158.25, -1.75, 3.675)
+            },
+            EqBand::new(EqBandKind::HighPass, 25.0, 0.0, 0.5),
+        ]
     }
 
     /// Exhaustive `PersistedPlayerSettings` with every persisted field set to
@@ -1670,6 +1761,7 @@ mod sentinel_roundtrip_tests {
             font_weight: crate::types::player_settings::FontWeight::Bold, // default Regular
             now_playing_sidebar: true,                                // default false
             nav_tab_order: vec!["radio".to_string(), "queue".to_string()], // default empty
+            number_keys_follow_tab_order: true,                       // default false
 
             // Playback / crossfade
             crossfade_enabled: true,                          // default false
@@ -1741,6 +1833,20 @@ mod sentinel_roundtrip_tests {
             custom_eq_presets: vec![CustomEqPreset {
                 name: "Sentinel Preset".to_string(),
                 gains: [0.0, -3.5, 8.5, -8.25, 5.875, 0.0, 1.5, 3.0, 4.0, 5.0],
+            }],
+            eq_mode: EqMode::Parametric, // default Graphic
+            // default empty. Three kinds, one band switched off; every value
+            // sits on config.toml's written precision (`tidied`), so the TOML
+            // round trips compare exactly.
+            eq_bands: sentinel_eq_bands(),
+            // default empty. One profile, two bands of different kinds, on
+            // the written precision like `eq_bands`.
+            eq_profiles: vec![EqProfile {
+                name: "Sentinel Profile".to_string(),
+                bands: vec![
+                    EqBand::new(EqBandKind::HighShelf, 9500.5, -2.25, 0.85),
+                    EqBand::new(EqBandKind::LowPass, 18_000.0, 0.0, 0.707),
+                ],
             }],
 
             // Verbose / library
@@ -1854,6 +1960,7 @@ mod sentinel_roundtrip_tests {
             rating_reminder_enabled: true,            // default false
             rating_change_notification_enabled: true, // default false
             love_change_notification_enabled: true,   // default false
+            song_change_notification: SongChangeNotification::WhenUnfocused, // default Off
             rating_reminder_trigger: RatingReminderTrigger::PercentagePlayed, // default OnScrobble
             rating_reminder_percent: 85,              // default 75
             discord_presence: true,                   // default false
@@ -1928,6 +2035,10 @@ mod sentinel_roundtrip_tests {
         assert_eq!(ui_ps1.dynamic_accent, ui_ps2.dynamic_accent);
         assert_eq!(ui_ps1.dynamic_visualizer, ui_ps2.dynamic_visualizer);
         assert_eq!(ui_ps1.slot_text_links, ui_ps2.slot_text_links);
+        assert_eq!(
+            ui_ps1.number_keys_follow_tab_order,
+            ui_ps2.number_keys_follow_tab_order
+        );
         assert_eq!(ui_ps1.scrollbar_visibility, ui_ps2.scrollbar_visibility);
         assert_eq!(ui_ps1.icon_set, ui_ps2.icon_set);
 
@@ -1983,6 +2094,10 @@ mod sentinel_roundtrip_tests {
         assert_eq!(
             ui_ps1.love_change_notification_enabled,
             ui_ps2.love_change_notification_enabled
+        );
+        assert_eq!(
+            ui_ps1.song_change_notification,
+            ui_ps2.song_change_notification
         );
         assert_eq!(
             ui_ps1.rating_reminder_trigger,
@@ -2091,6 +2206,9 @@ mod sentinel_roundtrip_tests {
                 );
             }
         }
+        assert_eq!(ui_ps1.eq_mode, ui_ps2.eq_mode, "eq_mode");
+        assert_eq!(ui_ps1.eq_bands, ui_ps2.eq_bands, "eq_bands");
+        assert_eq!(ui_ps1.eq_profiles, ui_ps2.eq_profiles, "eq_profiles");
 
         // Library / verbose
         assert_eq!(ui_ps1.verbose_config, ui_ps2.verbose_config);
@@ -2669,12 +2787,19 @@ name = "sentinel preset"
             lhs.custom_eq_presets[0].name, rhs.custom_eq_presets[0].name,
             "custom_eq_presets[0].name"
         );
+        assert_eq!(lhs.eq_mode, rhs.eq_mode, "eq_mode");
+        assert_eq!(lhs.eq_bands, rhs.eq_bands, "eq_bands Vec<EqBand>");
+        assert_eq!(
+            lhs.eq_profiles, rhs.eq_profiles,
+            "eq_profiles Vec<EqProfile>"
+        );
         assert_eq!(
             lhs.view_columns.queue_show_genre, rhs.view_columns.queue_show_genre,
             "queue_show_genre (the silent-drop sentinel)"
         );
         assert_eq!(lhs.artwork_column_mode, rhs.artwork_column_mode);
         assert_eq!(lhs.show_tray_icon, rhs.show_tray_icon);
+        assert_eq!(lhs.song_change_notification, rhs.song_change_notification);
         assert_eq!(lhs.rating_reminder_trigger, rhs.rating_reminder_trigger);
         assert_eq!(lhs.rating_reminder_percent, rhs.rating_reminder_percent);
         assert_eq!(lhs.discord_presence, rhs.discord_presence);
@@ -2950,6 +3075,102 @@ name = "sentinel preset"
         assert_eq!(parsed.font_family, d.font_family);
         assert_eq!(parsed.eq_gains, d.eq_gains);
         assert!(!parsed.light_mode);
+        // A store from before the Parametric layout plays the sliders.
+        assert_eq!(parsed.eq_mode, EqMode::Graphic);
+        assert!(parsed.eq_bands.is_empty());
+    }
+
+    /// A `[settings]` table written before the Parametric layout (only the
+    /// graphic EQ keys) loads as the Graphic layout with no bands, its sliders
+    /// and presets intact.
+    #[test]
+    fn a_settings_table_with_only_the_old_eq_keys_loads_the_graphic_layout() {
+        let ts: TomlSettings = toml::from_str(
+            r#"
+eq_enabled = true
+eq_gains = [4.0, 3.5, 1.5, 0.0, -1.5, -0.5, 0.5, 2.0, 3.5, 4.0]
+
+[[custom_eq_presets]]
+name = "Mine"
+gains = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0]
+"#,
+        )
+        .expect("an old [settings] table parses");
+        let mut internal = PersistedPlayerSettings::default();
+        apply_toml_settings_to_internal(&ts, &mut internal);
+        assert_eq!(internal.eq_mode, EqMode::Graphic);
+        assert!(internal.eq_bands.is_empty());
+        assert!(internal.eq_profiles.is_empty(), "no saved profiles");
+        assert!(internal.eq_enabled);
+        assert_eq!(
+            internal.eq_gains,
+            [4.0, 3.5, 1.5, 0.0, -1.5, -0.5, 0.5, 2.0, 3.5, 4.0]
+        );
+        assert_eq!(internal.custom_eq_presets.len(), 1);
+    }
+
+    /// The graphic EQ keys keep their names and shapes and are still written
+    /// next to the Parametric ones, so a released nokkvi (which knows only
+    /// those three) reads a `[settings]` this build wrote.
+    #[test]
+    fn the_graphic_eq_keys_are_still_written_beside_the_parametric_ones() {
+        let (sm, _tmp) =
+            make_test_manager_with_player(build_exhaustive_persisted_player_settings());
+        let ts = TomlSettings::from_player_settings_with_existing(&sm.get_player_settings(), None);
+        let table = toml::Value::try_from(&ts).expect("serialize [settings]");
+        let table = table.as_table().expect("table");
+        assert!(table.get("eq_enabled").is_some_and(toml::Value::is_bool));
+        assert_eq!(
+            table
+                .get("eq_gains")
+                .and_then(toml::Value::as_array)
+                .map(Vec::len),
+            Some(crate::audio::eq::EQ_BAND_COUNT)
+        );
+        assert!(
+            table
+                .get("custom_eq_presets")
+                .is_some_and(toml::Value::is_array)
+        );
+        assert_eq!(
+            table.get("eq_mode").and_then(toml::Value::as_str),
+            Some("parametric")
+        );
+        assert!(table.get("eq_bands").is_some_and(toml::Value::is_array));
+        // The profiles ride on a key of their own: every preset entry keeps
+        // the `gains` a released nokkvi requires of it.
+        assert!(table.get("eq_profiles").is_some_and(toml::Value::is_array));
+        let presets = table
+            .get("custom_eq_presets")
+            .and_then(toml::Value::as_array)
+            .expect("presets");
+        assert!(
+            presets
+                .iter()
+                .all(|preset| preset.get("gains").is_some() && preset.get("bands").is_none())
+        );
+    }
+
+    /// A `[settings]` table from the Parametric layout's first release (a
+    /// band list, no saved profiles) loads with no profiles.
+    #[test]
+    fn a_settings_table_without_eq_profiles_loads_none() {
+        let ts: TomlSettings = toml::from_str(
+            r#"
+eq_mode = "parametric"
+
+[[eq_bands]]
+kind = "peak"
+freq = 1000
+gain = -3
+q = 2
+"#,
+        )
+        .expect("a [settings] table without eq_profiles parses");
+        let mut internal = build_exhaustive_persisted_player_settings();
+        apply_toml_settings_to_internal(&ts, &mut internal);
+        assert!(internal.eq_profiles.is_empty());
+        assert_eq!(internal.eq_bands.len(), 1);
     }
 
     /// A config.toml written while Lyrics was a bool loads as the mode it
@@ -3024,6 +3245,9 @@ name = "sentinel preset"
             "playback.eq_enabled",
             "playback.eq_gains",
             "playback.custom_eq_presets",
+            "playback.eq_mode",
+            "playback.eq_bands",
+            "playback.eq_profiles",
         ];
 
         let registry: Vec<&str> = TAB_INTERFACE_COPY_ONLY_KEYS
@@ -3055,11 +3279,11 @@ name = "sentinel preset"
         assert_eq!(
             registry.len(),
             RESIDUAL_KEYS.len(),
-            "copy-only registries must contain exactly the 9 residual keys"
+            "copy-only registries must contain exactly the residual keys listed here"
         );
     }
 
-    /// M2 behavioral sentinel (Part B): the 9 residual fields survive the
+    /// M2 behavioral sentinel (Part B): the residual fields survive the
     /// FULL orchestrator round-trip, asserted against the SOURCE sentinel
     /// values — NOT pipeline-vs-pipeline (a copy-step deleted from both dump
     /// passes would make ui_ps1 == ui_ps2 vacuously equal; anchoring on the
@@ -3135,6 +3359,14 @@ name = "sentinel preset"
                 );
             }
         }
+        // 9. eq_mode (Copy enum, Playback).
+        assert_eq!(out.eq_mode, src.eq_mode, "eq_mode residual");
+        // 10. eq_bands (Vec<EqBand>, Playback). The sentinel's values sit on
+        // the written precision, so they come back exactly.
+        assert_eq!(out.eq_bands, src.eq_bands, "eq_bands residual");
+        // 11. eq_profiles (Vec<EqProfile>, Playback), on the written
+        // precision too.
+        assert_eq!(out.eq_profiles, src.eq_profiles, "eq_profiles residual");
 
         // Bool residuals in BOTH polarities: the exhaustive builder flips
         // each bool from its Persisted default, but a flipped value can
@@ -3555,6 +3787,221 @@ mod load_clamp_tests {
         assert!(p.eq_gains[2].is_finite(), "NaN must not survive the load");
         assert_eq!(p.eq_gains[3], 3.5, "in-range gains are left alone");
     }
+
+    /// The Parametric band list is an array of tables, so the scalar sweep
+    /// skips it too: every hand-written band is clamped and the list is cut at
+    /// `EQ_MAX_BANDS`.
+    #[test]
+    fn eq_bands_are_clamped_on_load() {
+        use crate::audio::eq::{
+            EQ_BAND_GAIN_DB_MAX, EQ_DEFAULT_Q, EQ_FREQ_MAX, EQ_MAX_BANDS, EQ_Q_MIN, EqBand,
+            EqBandKind,
+        };
+
+        let fine = EqBand::new(EqBandKind::LowShelf, 105.0, 5.5, 0.7);
+        let wild = [
+            EqBand::new(EqBandKind::Peak, 1.0e9, f64::NAN, -5.0),
+            EqBand::new(EqBandKind::HighShelf, f64::NAN, 99.0, f64::NAN),
+        ];
+        let probe: Vec<toml::Value> = [fine]
+            .into_iter()
+            .chain(wild)
+            .chain(std::iter::repeat(fine))
+            .take(40)
+            .map(|band| toml::Value::try_from(band).expect("band serializes"))
+            .collect();
+        let mut table = default_settings_table();
+        table
+            .as_table_mut()
+            .expect("table")
+            .insert("eq_bands".to_string(), toml::Value::Array(probe));
+        let ts: TomlSettings = table.try_into().expect("eq_bands probe deserializes");
+        let mut p = PersistedPlayerSettings::default();
+        apply_toml_settings_to_internal(&ts, &mut p);
+
+        assert_eq!(p.eq_bands.len(), EQ_MAX_BANDS, "40 bands cut at the limit");
+        assert_eq!(p.eq_bands[0], fine, "in-range bands are left alone");
+        assert_eq!(p.eq_bands[1].freq, EQ_FREQ_MAX);
+        assert_eq!(p.eq_bands[1].gain, 0.0, "NaN must not survive the load");
+        assert_eq!(p.eq_bands[1].q, EQ_Q_MIN);
+        assert!(p.eq_bands[2].freq.is_finite());
+        assert_eq!(p.eq_bands[2].gain, EQ_BAND_GAIN_DB_MAX);
+        assert_eq!(p.eq_bands[2].q, EQ_DEFAULT_Q);
+    }
+
+    /// Saved profiles are arrays of tables too: every hand-written band in
+    /// every profile is clamped and each list is cut at `EQ_MAX_BANDS`.
+    #[test]
+    fn eq_profiles_are_clamped_on_load() {
+        use crate::audio::eq::{
+            EQ_BAND_GAIN_DB_MAX, EQ_FREQ_MAX, EQ_MAX_BANDS, EQ_Q_MIN, EqBand, EqBandKind, EqProfile,
+        };
+
+        let fine = EqBand::new(EqBandKind::Peak, 250.0, -2.5, 1.2);
+        let wild = EqBand::new(EqBandKind::Peak, 1.0e9, f64::NAN, -5.0);
+        let loud = EqBand::new(EqBandKind::LowShelf, 80.0, 99.0, 0.7);
+        let profiles = [
+            EqProfile {
+                name: "wild".to_string(),
+                bands: vec![fine, wild, loud],
+            },
+            EqProfile {
+                name: "long".to_string(),
+                bands: vec![fine; 40],
+            },
+        ];
+        let probe: Vec<toml::Value> = profiles
+            .iter()
+            .map(|profile| toml::Value::try_from(profile).expect("profile serializes"))
+            .collect();
+        let mut table = default_settings_table();
+        table
+            .as_table_mut()
+            .expect("table")
+            .insert("eq_profiles".to_string(), toml::Value::Array(probe));
+        let ts: TomlSettings = table.try_into().expect("eq_profiles probe deserializes");
+        let mut p = PersistedPlayerSettings::default();
+        apply_toml_settings_to_internal(&ts, &mut p);
+
+        assert_eq!(p.eq_profiles.len(), 2, "every profile kept");
+        let wild = &p.eq_profiles[0];
+        assert_eq!(wild.name, "wild");
+        assert_eq!(wild.bands[0], fine, "in-range bands are left alone");
+        assert_eq!(wild.bands[1].freq, EQ_FREQ_MAX);
+        assert_eq!(wild.bands[1].gain, 0.0, "NaN must not survive the load");
+        assert_eq!(wild.bands[1].q, EQ_Q_MIN);
+        assert_eq!(wild.bands[2].gain, EQ_BAND_GAIN_DB_MAX);
+        assert_eq!(
+            p.eq_profiles[1].bands.len(),
+            EQ_MAX_BANDS,
+            "40 bands cut at the limit"
+        );
+    }
+}
+
+/// The Parametric layout's setters: what the EQ modal writes is clamped and
+/// capped like a load, and lands in redb and the live settings.
+#[cfg(test)]
+mod eq_setter_tests {
+    use super::SettingsManager;
+    use crate::{
+        audio::eq::{EQ_MAX_BANDS, EqBand, EqBandKind, EqMode},
+        services::state_storage::StateStorage,
+        types::settings::UserSettings,
+    };
+
+    fn manager() -> (SettingsManager, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let storage = StateStorage::new(tmp.path().join("eq.redb")).expect("StateStorage::new");
+        (SettingsManager::for_test(storage), tmp)
+    }
+
+    fn stored(sm: &SettingsManager) -> UserSettings {
+        sm.storage
+            .load(crate::services::storage_keys::USER_SETTINGS)
+            .expect("load")
+            .expect("settings saved")
+    }
+
+    #[test]
+    fn set_eq_bands_clamps_caps_and_persists() {
+        let (mut sm, _tmp) = manager();
+        let wild = EqBand::new(EqBandKind::Peak, 1.0e9, f64::NAN, 0.0);
+        sm.set_eq_bands(vec![wild; EQ_MAX_BANDS + 8])
+            .expect("set_eq_bands");
+
+        let live = sm.get_player_settings();
+        assert_eq!(live.eq_bands.len(), EQ_MAX_BANDS);
+        assert!(live.eq_bands.iter().all(|band| *band == wild.clamped()));
+        assert_eq!(stored(&sm).player.eq_bands, live.eq_bands);
+    }
+
+    #[test]
+    fn save_eq_profile_clamps_caps_and_persists() {
+        let (mut sm, _tmp) = manager();
+        let fine = EqBand::new(EqBandKind::HighShelf, 8_000.0, 3.0, 0.7);
+        let wild = EqBand::new(EqBandKind::Peak, 1.0e9, f64::NAN, 0.0);
+        sm.save_eq_profile("Speakers".to_string(), vec![fine])
+            .expect("save_eq_profile");
+        sm.save_eq_profile("HD 650".to_string(), vec![wild; EQ_MAX_BANDS + 8])
+            .expect("save_eq_profile");
+
+        let live = sm.get_player_settings();
+        assert_eq!(live.eq_profiles.len(), 2, "appended in order");
+        assert_eq!(live.eq_profiles[0].name, "Speakers");
+        assert_eq!(live.eq_profiles[0].bands, [fine]);
+        assert_eq!(live.eq_profiles[1].name, "HD 650");
+        assert_eq!(live.eq_profiles[1].bands.len(), EQ_MAX_BANDS);
+        assert!(
+            live.eq_profiles[1]
+                .bands
+                .iter()
+                .all(|band| *band == wild.clamped())
+        );
+        assert_eq!(stored(&sm).player.eq_profiles, live.eq_profiles);
+    }
+
+    /// A loaded profile takes the place of the one saved under its name
+    /// (any case), where that one sits: the UI deletes by index, so the
+    /// order here and in its own list must stay the same.
+    #[test]
+    fn put_eq_profile_replaces_its_namesake_in_place_or_appends() {
+        let (mut sm, _tmp) = manager();
+        let old = EqBand::new(EqBandKind::Peak, 1_000.0, -3.0, 1.0);
+        let new = EqBand::new(EqBandKind::LowShelf, 105.0, 6.5, 0.7);
+        let wild = EqBand::new(EqBandKind::Peak, 1.0e9, f64::NAN, 0.0);
+        for name in ["Speakers", "hd 650", "Desk"] {
+            sm.save_eq_profile(name.to_string(), vec![old])
+                .expect("save_eq_profile");
+        }
+
+        sm.put_eq_profile("HD 650".to_string(), vec![new])
+            .expect("put_eq_profile");
+        sm.put_eq_profile("Momentum 5".to_string(), vec![wild; EQ_MAX_BANDS + 8])
+            .expect("put_eq_profile");
+
+        let live = sm.get_player_settings();
+        let names: Vec<&str> = live.eq_profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Speakers", "HD 650", "Desk", "Momentum 5"]);
+        assert_eq!(live.eq_profiles[1].bands, [new]);
+        assert_eq!(live.eq_profiles[3].bands.len(), EQ_MAX_BANDS);
+        assert!(
+            live.eq_profiles[3]
+                .bands
+                .iter()
+                .all(|band| *band == wild.clamped())
+        );
+        assert_eq!(stored(&sm).player.eq_profiles, live.eq_profiles);
+    }
+
+    #[test]
+    fn delete_eq_profile_removes_one_and_ignores_a_stale_index() {
+        let (mut sm, _tmp) = manager();
+        let band = EqBand::new(EqBandKind::Peak, 1_000.0, -3.0, 1.0);
+        for name in ["A", "B", "C"] {
+            sm.save_eq_profile(name.to_string(), vec![band])
+                .expect("save_eq_profile");
+        }
+        sm.delete_eq_profile(1).expect("delete_eq_profile");
+        let names: Vec<String> = sm
+            .get_player_settings()
+            .eq_profiles
+            .into_iter()
+            .map(|profile| profile.name)
+            .collect();
+        assert_eq!(names, ["A", "C"]);
+        sm.delete_eq_profile(7).expect("a stale index is a no-op");
+        assert_eq!(sm.get_player_settings().eq_profiles.len(), 2);
+        assert_eq!(stored(&sm).player.eq_profiles.len(), 2);
+    }
+
+    #[test]
+    fn set_eq_mode_persists() {
+        let (mut sm, _tmp) = manager();
+        sm.set_eq_mode(EqMode::Parametric).expect("set_eq_mode");
+        assert_eq!(sm.get_player_settings().eq_mode, EqMode::Parametric);
+        assert_eq!(stored(&sm).player.eq_mode, EqMode::Parametric);
+    }
 }
 
 #[cfg(test)]
@@ -3613,9 +4060,29 @@ mod reload_tests {
         assert_eq!(*mgr.visualizer(), visualizer_before);
         assert_eq!(
             skipped,
-            vec![crate::services::toml_settings_io::TomlSection::Visualizer],
+            vec!["[visualizer]"],
             "the caller is told which section kept its values"
         );
+    }
+
+    #[test]
+    fn only_a_readable_file_without_settings_is_migrated() {
+        use crate::services::toml_settings_io::TomlSection;
+
+        assert!(super::needs_migration(&Ok(TomlSections::default())));
+        assert!(!super::needs_migration(&Ok(TomlSections {
+            settings: Some(crate::types::toml_settings::TomlSettings::default()),
+            ..TomlSections::default()
+        })));
+        assert!(!super::needs_migration(&Ok(TomlSections {
+            malformed: vec![TomlSection::Settings],
+            ..TomlSections::default()
+        })));
+        assert!(!super::needs_migration(&Ok(TomlSections {
+            rejected: vec!["[views] albums_ascending".into()],
+            ..TomlSections::default()
+        })));
+        assert!(!super::needs_migration(&Err(anyhow::anyhow!("syntax"))));
     }
 
     /// The counterpart that stays: a file that parses but has no

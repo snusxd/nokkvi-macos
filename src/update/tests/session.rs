@@ -27,7 +27,7 @@ fn reset_session_state_clears_stranded_within_list_drag() {
     app.queue_page.drag_edge = EdgeZone::Bottom;
     app.queue_page.drag_cursor = Some(iced::Point::new(1.0, 2.0));
 
-    let _ = app.reset_session_state();
+    let _ = app.reset_session_state(crate::update::components::SessionEnd::Ended);
 
     assert!(app.queue_page.drag_source.is_none());
     assert_eq!(app.queue_page.drag_edge, EdgeZone::None);
@@ -52,7 +52,7 @@ fn reset_session_state_clears_artwork_cache() {
         Some("seed-album-id"),
     );
 
-    let _ = app.reset_session_state();
+    let _ = app.reset_session_state(crate::update::components::SessionEnd::Ended);
 
     assert!(
         app.artwork.loading_large_artwork.is_none(),
@@ -208,7 +208,7 @@ fn reset_session_state_releases_the_scrobble_latches() {
         "latched while the submit is in flight"
     );
 
-    let _ = app.reset_session_state();
+    let _ = app.reset_session_state(crate::update::components::SessionEnd::Ended);
 
     assert_eq!(app.scrobble.current_song_id.as_deref(), Some("s1"));
     assert!(
@@ -288,4 +288,37 @@ fn a_late_lockout_report_leaves_an_idle_form_alone() {
     ));
 
     assert!(!app.login_page.waiting_out_lockout);
+}
+
+/// A stream belongs to the session it was opened for: registering the next
+/// session, or clearing the slot at logout, retires it. The read loop used to
+/// notice neither, so after an account switch the previous account's stream
+/// stayed connected (and the new one's was never opened) until the old
+/// server dropped it.
+#[test]
+fn a_new_session_or_a_logout_retires_the_open_event_stream() {
+    use crate::services::navidrome_sse;
+
+    let _guard = sse_slot_guard();
+    navidrome_sse::clear();
+
+    navidrome_sse::register(test_sse_info());
+    let opened_under = navidrome_sse::slot_generation();
+    assert!(navidrome_sse::stream_is_current(opened_under));
+
+    // An account switch: the slot is cleared, then names the next session.
+    navidrome_sse::clear();
+    assert!(
+        !navidrome_sse::stream_is_current(opened_under),
+        "a logout ends the stream"
+    );
+    navidrome_sse::register(test_sse_info());
+    assert!(
+        !navidrome_sse::stream_is_current(opened_under),
+        "the next session does not inherit it"
+    );
+    let next = navidrome_sse::slot_generation();
+    assert!(navidrome_sse::stream_is_current(next));
+
+    navidrome_sse::clear();
 }

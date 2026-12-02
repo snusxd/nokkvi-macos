@@ -4,7 +4,7 @@
 //! observable state only.
 
 use nokkvi_data::types::{
-    rules_session::RulesTarget,
+    rules_session::{RulesBaseline, RulesTarget},
     smart_criteria::{CriteriaNode, ServerCaps},
     toast::ToastLevel,
 };
@@ -75,6 +75,23 @@ fn open_edit(app: &mut crate::Nokkvi) {
             playlist_id: "sp1".into(),
         },
     }));
+}
+
+/// What the server holds after a save under `name`.
+fn saved_as(name: &str) -> Box<RulesBaseline> {
+    Box::new(RulesBaseline {
+        name: name.into(),
+        comment: String::new(),
+        public: true,
+        rules: Some(serde_json::json!({ "all": [ { "is": { "rating": 5 } } ] })),
+    })
+}
+
+fn baseline(app: &crate::Nokkvi) -> Option<RulesBaseline> {
+    match &session(app).target {
+        RulesTarget::Edit { baseline, .. } => baseline.clone(),
+        RulesTarget::Create => None,
+    }
 }
 
 fn session(app: &crate::Nokkvi) -> &crate::state::RulesSessionUi {
@@ -739,7 +756,7 @@ fn save_completed_with_draft_skips_observe() {
     let _ = app.update(Message::RulesEditor(R::SaveCompleted {
         playlist_id: "sp1".into(),
         name: "Loved".into(),
-        saved_updated_at: "T2".into(),
+        saved: saved_as("Loved"),
         detached: false,
         spun_off: false,
     }));
@@ -965,7 +982,7 @@ fn save_completed_morphs_create_into_edit() {
     let _ = app.update(Message::RulesEditor(R::SaveCompleted {
         playlist_id: "new-1".into(),
         name: "Fresh Rules".into(),
-        saved_updated_at: "T1".into(),
+        saved: saved_as("Fresh Rules"),
         detached: false,
         spun_off: false,
     }));
@@ -1542,7 +1559,7 @@ fn save_completed_spun_off_preserves_original_session() {
     let _ = app.update(Message::RulesEditor(R::SaveCompleted {
         playlist_id: "copy-99".into(),
         name: "Loved (copy)".into(),
-        saved_updated_at: "COPY_STAMP".into(),
+        saved: saved_as("Loved (copy)"),
         detached: false,
         spun_off: true,
     }));
@@ -2398,4 +2415,167 @@ fn add_group_is_refused_while_the_form_is_locked() {
         "no group appended while locked"
     );
     assert_eq!(s.rules.max_depth(), 2, "depth unchanged");
+}
+
+/// A number the tab order opens is a view key to the rules editor, bound or
+/// free: it does what the same number does with the setting off.
+#[test]
+fn a_number_by_tab_order_is_a_view_key_here_too() {
+    use nokkvi_data::types::hotkey_config::{HotkeyAction, KeyCode, KeyCombo};
+
+    let press_two = |follow: bool| {
+        let mut app = capable_app();
+        open_edit(&mut app);
+        if follow {
+            app.settings.number_keys_follow_tab_order = true;
+            app.hotkey_config.set_binding(
+                HotkeyAction::SwitchToAlbums,
+                KeyCombo {
+                    shift: true,
+                    ..KeyCombo::key(KeyCode::Char('y'))
+                },
+            );
+        }
+        let before = app.current_view;
+        let _ = app.handle_raw_key_event(
+            iced::keyboard::Key::Character("2".into()),
+            None,
+            iced::keyboard::Modifiers::default(),
+            iced::event::Status::Ignored,
+        );
+        (before, app.current_view, app.playlist_editor.is_some())
+    };
+
+    let off = press_two(false);
+    assert_ne!(off.0, off.1, "a view key acts in a rules session");
+    assert_eq!(press_two(true), off);
+}
+
+// --- Ctrl+Enter from a focused field -----------------------------------------
+
+/// Press Enter (optionally with Ctrl) the way a focused field's widget reports
+/// it: `Captured` when its `on_submit` took the key, `Ignored` otherwise.
+fn press_enter(
+    app: &mut crate::Nokkvi,
+    modifiers: iced::keyboard::Modifiers,
+    status: iced::event::Status,
+) {
+    let _ = app.handle_raw_key_event(
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
+        None,
+        modifiers,
+        status,
+    );
+}
+
+fn preview_was_asked(app: &crate::Nokkvi) -> bool {
+    // A blank create refuses a preview with this toast, which is the
+    // observable trace of `Preview` without a server.
+    app.toast
+        .toasts
+        .back()
+        .is_some_and(|t| t.message == "Fix the marked rule to preview")
+}
+
+/// iced delivers a value cell's `on_submit` (CommitEditing) before the raw key
+/// event of the same press, so Ctrl+Enter reaches the handler in Cursor mode,
+/// still `Captured`. It must preview, and must not read as typing.
+#[test]
+fn ctrl_enter_previews_after_the_field_committed() {
+    let mut app = capable_app();
+    open_create(&mut app);
+    let _ = app.update(Message::RulesEditor(R::CommitEditing));
+    app.toast.toasts.clear();
+
+    press_enter(
+        &mut app,
+        iced::keyboard::Modifiers::CTRL,
+        iced::event::Status::Captured,
+    );
+
+    assert!(preview_was_asked(&app), "Ctrl+Enter previews");
+    assert_eq!(session(&app).mode, FormMode::Cursor);
+}
+
+/// The other order, and the edit bar's fields (no `on_submit`, so the key
+/// arrives uncaptured): commit, then preview.
+#[test]
+fn ctrl_enter_while_editing_commits_and_previews() {
+    for status in [iced::event::Status::Captured, iced::event::Status::Ignored] {
+        let mut app = capable_app();
+        open_create(&mut app);
+        assert_eq!(session(&app).mode, FormMode::Editing);
+        app.toast.toasts.clear();
+
+        press_enter(&mut app, iced::keyboard::Modifiers::CTRL, status);
+
+        assert!(preview_was_asked(&app), "{status:?}: Ctrl+Enter previews");
+        assert_eq!(session(&app).mode, FormMode::Cursor, "{status:?}");
+    }
+}
+
+/// A plain Enter that committed a value cell leaves Cursor mode alone: read as
+/// typing, it put the session back in Editing on the edit bar.
+#[test]
+fn enter_that_committed_a_field_stays_in_cursor_mode() {
+    let mut app = capable_app();
+    open_create(&mut app);
+    let _ = app.update(Message::RulesEditor(R::CommitEditing));
+    app.toast.toasts.clear();
+
+    press_enter(
+        &mut app,
+        iced::keyboard::Modifiers::default(),
+        iced::event::Status::Captured,
+    );
+
+    let s = session(&app);
+    assert_eq!(s.mode, FormMode::Cursor);
+    assert!(s.editing.is_none());
+    assert!(!preview_was_asked(&app), "plain Enter never previews");
+}
+
+// --- What Save compares against ----------------------------------------------
+
+/// The session compares against what the list row held, and a save moves that
+/// on to what the save wrote, so a second Save never conflicts with the first.
+#[test]
+fn the_baseline_follows_open_and_save() {
+    let mut app = capable_app();
+    open_edit(&mut app);
+    assert_eq!(
+        baseline(&app),
+        Some(RulesBaseline::from(&smart_row("sp1", "Loved", "user-9")))
+    );
+
+    let _ = app.update(Message::RulesEditor(R::SaveCompleted {
+        playlist_id: "sp1".into(),
+        name: "Loved".into(),
+        saved: saved_as("Loved"),
+        detached: false,
+        spun_off: false,
+    }));
+
+    assert_eq!(baseline(&app), Some(*saved_as("Loved")));
+}
+
+/// "Save as new" leaves the original's baseline alone; "Overwrite anyway"
+/// drops it, so that save compares nothing.
+#[test]
+fn spin_off_keeps_the_baseline_and_overwrite_drops_it() {
+    let mut app = capable_app();
+    open_edit(&mut app);
+    let before = baseline(&app);
+
+    let _ = app.update(Message::RulesEditor(R::SaveCompleted {
+        playlist_id: "copy-99".into(),
+        name: "Loved (copy)".into(),
+        saved: saved_as("Loved (copy)"),
+        detached: false,
+        spun_off: true,
+    }));
+    assert_eq!(baseline(&app), before);
+
+    let _ = app.update(Message::RulesEditor(R::ConfirmOverwrite));
+    assert_eq!(baseline(&app), None);
 }

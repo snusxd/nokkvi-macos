@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    audio::eq::EQ_BAND_COUNT,
+    audio::eq::{EQ_BAND_COUNT, EqBand, EqMode},
     types::{
         hotkey_config::HotkeyConfig,
         player_settings::{
@@ -10,10 +10,11 @@ use crate::{
             FontWeight, IconSet, LibraryPageSize, LyricsAlignment, LyricsBackdropBlur, LyricsMode,
             LyricsWordHighlight, NavDisplayMode, NavLayout, NormalizationLevel,
             RatingReminderTrigger, RoundedMode, ScrollbarVisibility, SeekbarStyle, SlotRowHeight,
-            StreamFormat, StreamMaxBitrate, StripClickAction, StripSeparator, TheaterControls,
-            TrackArtwork, TrackInfoDisplay, VerboseConfig, VisualizationMode,
-            VolumeNormalizationMode, deserialize_bit_perfect_with_bool_compat,
-            deserialize_rounded_mode_with_bool_compat, deserialize_verbose_config_with_bool_compat,
+            SongChangeNotification, StreamFormat, StreamMaxBitrate, StripClickAction,
+            StripSeparator, TheaterControls, TrackArtwork, TrackInfoDisplay, VerboseConfig,
+            VisualizationMode, VolumeNormalizationMode, deserialize_bit_perfect_with_bool_compat,
+            deserialize_rounded_mode_with_bool_compat, deserialize_string_list_lenient,
+            deserialize_verbose_config_with_bool_compat,
         },
         queue::{QueueSortPreferences, SortPreferences},
         queue_sort_mode::QueueSortMode,
@@ -148,8 +149,12 @@ crate::player_settings_schema! {
     /// The nav tabs' order, as the tabs' keys (`queue`, `albums`, …), set by
     /// dragging a tab along the bar. Empty = the built-in order; the UI drops
     /// unknown keys and appends any tab the list misses.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_list_lenient")]
     same nav_tab_order: Vec<String> = Vec::new(),
+    /// Whether the plain number keys open the tab in that place of the order
+    /// shown, like workspace keys, instead of a fixed view (default: false).
+    #[serde(default)]
+    same number_keys_follow_tab_order: bool = false,
     /// Whether crossfade between tracks is enabled (default: true)
     #[serde(default = "default_true")]
     same crossfade_enabled: bool = true,
@@ -400,6 +405,17 @@ crate::player_settings_schema! {
     /// User-created custom EQ presets.
     #[serde(default)]
     same custom_eq_presets: Vec<crate::audio::eq::CustomEqPreset> = Vec::new(),
+    /// Which equalizer layout plays: the ten sliders (`graphic`) or the band
+    /// list (`parametric`). Both keep their values while the other plays.
+    #[serde(default)]
+    same eq_mode: EqMode = EqMode::Graphic,
+    /// The Parametric layout's band list, at most `EQ_MAX_BANDS` bands.
+    #[serde(default)]
+    same eq_bands: Vec<EqBand> = Vec::new(),
+    /// Saved, named Parametric band lists (the Parametric view's profile
+    /// picker), each held to the band limits like `eq_bands`.
+    #[serde(default)]
+    same eq_profiles: Vec<crate::audio::eq::EqProfile> = Vec::new(),
     /// How config.toml is written (full / sparse-with-comments / sparse-clean).
     /// Legacy bool records load via the compat shim (`true` → On, `false` → Off).
     #[serde( default, deserialize_with = "deserialize_verbose_config_with_bool_compat" )]
@@ -520,6 +536,9 @@ crate::player_settings_schema! {
     /// nokkvi's own application, `discord_rpc::NOKKVI_APP_ID`).
     #[serde(default)]
     same discord_app_id: String = String::new(),
+    /// When a song change shows a desktop notification (default off).
+    #[serde(default)]
+    same song_change_notification: SongChangeNotification = SongChangeNotification::default(),
     /// Visualizer behavior config — sourced from the in-memory
     /// `SettingsManager.visualizer` field (config.toml `[visualizer]`-only;
     /// NEVER redb). `PersistedPlayerSettings` deliberately has no twin field.
@@ -621,6 +640,10 @@ impl PersistedPlayerSettings {
 
         for gain in &mut self.eq_gains {
             *gain = crate::audio::eq::clamp_gain(*gain);
+        }
+        crate::audio::eq::clamp_bands(&mut self.eq_bands);
+        for profile in &mut self.eq_profiles {
+            crate::audio::eq::clamp_bands(&mut profile.bands);
         }
         // `stream_max_bitrate` needs nothing here: a hand-written number
         // snaps to a listed rate as it deserializes (`StreamMaxBitrate::at_most`).

@@ -37,6 +37,8 @@ macro_rules! dispatch_view_with_seek {
 }
 
 mod about_modal;
+mod account_picker;
+mod accounts;
 mod albums;
 mod artists;
 mod artwork;
@@ -52,6 +54,7 @@ mod default_playlist_picker;
 mod discord;
 mod dynamic_accent;
 mod editor;
+mod eq_autoeq;
 mod eq_modal;
 mod frame;
 pub(crate) use frame::{AMBIENT_FRAME, FrameDemand};
@@ -59,6 +62,7 @@ mod genres;
 mod harbour;
 mod hotkeys;
 mod info_modal;
+pub(crate) mod instant_mix;
 mod ipc;
 mod library_filter;
 mod library_refresh;
@@ -77,6 +81,7 @@ mod playback;
 mod player_bar;
 mod playlist_artwork;
 mod playlists;
+mod private_mode;
 mod progressive_queue;
 mod queue;
 mod radio_artwork;
@@ -199,6 +204,7 @@ impl Nokkvi {
                     StripContextEntry::ShowInFolder => {
                         self.handle_show_in_folder_for_playing_track()
                     }
+                    StripContextEntry::InstantMix => self.instant_mix_for_playing_track(),
                     StripContextEntry::FindSimilar => self.handle_find_similar_for_playing_track(),
                     StripContextEntry::TopSongs => self.handle_find_top_songs_for_playing_track(),
                     StripContextEntry::Separator => Task::none(),
@@ -221,6 +227,7 @@ impl Nokkvi {
                 Task::none()
             }
             Message::ResumeSession => self.handle_resume_session(),
+            Message::Accounts(msg) => self.handle_accounts(msg),
             Message::SessionExpired => self.handle_session_expired(),
             Message::SessionScoped {
                 generation,
@@ -553,6 +560,7 @@ impl Nokkvi {
                 // real activity after refocus, not on focus alone; an
                 // unfocused surface gets no `on_exit` to clear the hover.
                 self.theater.window_focused = false;
+                self.window.focused = false;
                 self.theater.bar_hovered = false;
                 self.theater.corner_hovered = false;
                 self.theater.last_activity = None;
@@ -580,15 +588,15 @@ impl Nokkvi {
                 // a genuine cursor move re-fires the header hover.
                 self.set_all_window_focused(true);
                 self.theater.window_focused = true;
+                self.window.focused = true;
                 Task::none()
             }
             Message::HotkeyConfigUpdated(config) => self.handle_hotkey_config_updated(config),
             Message::NoOp => Task::none(),
+            Message::QuitApp => self.handle_quit_app(),
             // Async shutdown sequence completed (or timed out) — now exit.
-            // This is the normal completion of WindowCloseRequested → begin_shutdown.
-            // QuitApp (tray Quit / hamburger Quit) also lands at iced::exit()
-            // directly since those paths don't go through the async sequence.
-            Message::QuitApp | Message::ShutdownComplete => iced::exit(),
+            // Every quit (the app menu, the tray, the X button) ends here.
+            Message::ShutdownComplete => iced::exit(),
             Message::PlaySfx(sfx_type) => self.handle_play_sfx(sfx_type),
 
             // -----------------------------------------------------------------
@@ -715,7 +723,7 @@ impl Nokkvi {
             Message::Mpris(event) => self.handle_mpris(event),
 
             // -----------------------------------------------------------------
-            // Rating-reminder desktop notifications
+            // Desktop notifications
             // -----------------------------------------------------------------
             Message::Notification(event) => self.handle_notification(event),
 
@@ -723,6 +731,7 @@ impl Nokkvi {
             // System Tray (StatusNotifierItem)
             // -----------------------------------------------------------------
             Message::Tray(event) => self.handle_tray(event),
+            Message::CloseToTray => self.handle_close_to_tray(),
             Message::WindowOpened(id) => self.handle_window_opened(id),
             Message::WindowCloseRequested(id) => self.handle_window_close_requested(id),
 
@@ -739,7 +748,10 @@ impl Nokkvi {
             // Raw Keyboard Events → HotkeyConfig dispatch (see hotkeys/mod.rs)
             // -----------------------------------------------------------------
             Message::RawKeyEvent(key, unnamed, modifiers, status, repeat) => {
-                if self.is_repeated_theater_toggle(&key, unnamed, modifiers, repeat) {
+                if self.take_tab_drag_escape(&key)
+                    || self.is_repeated_theater_toggle(&key, unnamed, modifiers, repeat)
+                    || self.is_repeated_private_toggle(&key, unnamed, modifiers, repeat)
+                {
                     return Task::none();
                 }
                 // A remote's press that releases late (a slow frame on a TV box)
@@ -813,6 +825,11 @@ impl Nokkvi {
             Message::DefaultPlaylistPicker(msg) => self.handle_default_playlist_picker(msg),
 
             // -----------------------------------------------------------------
+            // Account switcher (hamburger → modal overlay)
+            // -----------------------------------------------------------------
+            Message::AccountPicker(msg) => self.handle_account_picker(msg),
+
+            // -----------------------------------------------------------------
             // Trawl Mix Builder (Harbour row → modal overlay)
             // -----------------------------------------------------------------
             Message::TrawlModal(msg) => self.handle_trawl_modal(msg),
@@ -836,6 +853,7 @@ impl Nokkvi {
             // -----------------------------------------------------------------
             Message::Similar(msg) => self.handle_similar_message(msg),
             Message::Find(msg) => self.handle_find_message(msg),
+            Message::InstantMix(msg) => self.handle_instant_mix_message(msg),
 
             // -----------------------------------------------------------------
             // Per-Frame Tick

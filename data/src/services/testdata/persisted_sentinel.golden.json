@@ -35,6 +35,7 @@
     "radio",
     "queue"
   ],
+  "number_keys_follow_tab_order": true,
   "crossfade_enabled": true,
   "lyrics_enabled": true,
   "lyrics_fetch_online": false,
@@ -129,6 +130,51 @@
       ]
     }
   ],
+  "eq_mode": "parametric",
+  "eq_bands": [
+    {
+      "kind": "low_shelf",
+      "freq": 105.0,
+      "gain": 5.5,
+      "q": 0.7,
+      "enabled": true
+    },
+    {
+      "kind": "peak",
+      "freq": 3158.25,
+      "gain": -1.75,
+      "q": 3.675,
+      "enabled": false
+    },
+    {
+      "kind": "high_pass",
+      "freq": 25.0,
+      "gain": 0.0,
+      "q": 0.5,
+      "enabled": true
+    }
+  ],
+  "eq_profiles": [
+    {
+      "name": "Sentinel Profile",
+      "bands": [
+        {
+          "kind": "high_shelf",
+          "freq": 9500.5,
+          "gain": -2.25,
+          "q": 0.85,
+          "enabled": true
+        },
+        {
+          "kind": "low_pass",
+          "freq": 18000.0,
+          "gain": 0.0,
+          "q": 0.707,
+          "enabled": true
+        }
+      ]
+    }
+  ],
   "verbose_config": "on",
   "library_page_size": "massive",
   "artwork_resolution": "original",
@@ -216,5 +262,6 @@
   "rating_reminder_trigger": "percentage_played",
   "rating_reminder_percent": 85,
   "discord_presence": true,
-  "discord_app_id": "1234567890"
+  "discord_app_id": "1234567890",
+  "song_change_notification": "when_unfocused"
 }

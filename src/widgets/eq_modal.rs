@@ -1,16 +1,30 @@
 //! Equalizer Modal Widget
 //!
-//! A modal overlay displaying the 10-band graphic equalizer.
+//! A modal overlay with the equalizer's two layouts: the 10-band Graphic
+//! sliders and the Parametric band editor (`eq_parametric.rs`), switched by
+//! the segmented control under the title. The switch picks the layout that
+//! plays (`EqState::set_mode`).
 //! Triggered via hotkey [Q] or from the player bar EQ button.
+
+use std::sync::Arc;
 
 use iced::{
     Alignment, Element, Length, Widget as _,
     widget::{button, column, container, mouse_area, pick_list, row, space, svg, text, tooltip},
 };
+use nokkvi_data::audio::eq::{EQ_BAND_COUNT, EqBand, EqBandKind, EqMode, EqProfile, bands_match};
 
+pub(crate) use crate::widgets::eq_parametric::{BandField, FieldEdit, FieldKey};
 use crate::{
     theme,
-    widgets::{eq_slider::eq_slider, hover_overlay::HoverOverlay},
+    widgets::{
+        eq_autoeq::{self, AutoEqMessage, AutoEqPanel},
+        eq_parametric::{self, PreampMemo},
+        eq_slider::eq_slider,
+        hover_overlay::HoverOverlay,
+        pill_segmented_button::{PillOption, PillRowParams, PillVariant, pill_segmented_button},
+        text_field::text_field,
+    },
 };
 
 // =============================================================================
@@ -27,12 +41,62 @@ use crate::{
 pub struct EqModalState {
     /// Whether the EQ modal overlay is currently visible.
     pub open: bool,
-    /// Whether the modal is in "save preset" mode (showing name input).
+    /// Whether the modal is in "save" mode (showing the name input): a
+    /// preset in the Graphic view, a profile in the Parametric view.
     pub save_mode: bool,
-    /// Text input content for the preset name being saved.
+    /// Text input content for the preset or profile name being saved.
     pub save_name: String,
     /// Cached custom EQ presets (loaded from redb, kept in sync on save/delete).
     pub custom_presets: Vec<nokkvi_data::audio::eq::CustomEqPreset>,
+    /// Saved Parametric profiles (restored from the settings on load, kept in
+    /// sync on save/delete).
+    pub profiles: Vec<EqProfile>,
+    /// Parametric view: the band whose point and table row are highlighted.
+    /// An index into `EqState::parametric_bands`; one past the end (the list
+    /// shrank under it, a config.toml reload) highlights nothing.
+    pub selected: Option<usize>,
+    /// Parametric view: the field being typed into, with its text as typed.
+    pub edit: Option<FieldEdit>,
+    /// The band list changed live (a drag, typing, a nudge) since it was last
+    /// persisted; the next commit, drag release or Close writes it.
+    pub bands_unsaved: bool,
+    /// A Graphic slider moved since the gains were last persisted; the drag's
+    /// release, the wheel step's commit or Close writes them.
+    pub gains_unsaved: bool,
+    /// The preamp the status line shows, memoized per band list.
+    pub(crate) preamp: PreampMemo,
+    /// Parametric view: the AutoEq search panel, shown in place of the
+    /// editor while open (`widgets/eq_autoeq.rs`).
+    pub(crate) autoeq: Option<AutoEqPanel>,
+    /// Stamps every AutoEq request, so a result for a panel since closed,
+    /// reopened or asked again is dropped. Beside the panel, not in it: it
+    /// must outlive a close and reopen (gotchas/async-state.md).
+    pub(crate) autoeq_generation: crate::state::StaleDropGen,
+}
+
+impl EqModalState {
+    /// Logout: everything goes back to its default except the AutoEq
+    /// stale-drop counter, which is carried forward (a request from the old
+    /// session must not match the next one's).
+    pub(crate) fn reset_for_session(&mut self) {
+        *self = Self {
+            autoeq_generation: self.autoeq_generation.carried_forward(),
+            ..Self::default()
+        };
+    }
+
+    /// The automatic preamp `bands` take (dB, never above 0).
+    pub(crate) fn preamp_for(&self, bands: &[EqBand]) -> f64 {
+        self.preamp.get(bands)
+    }
+
+    /// The saved profile the band list is, compared at the stored precision
+    /// (a reload reads back rounded values).
+    pub(crate) fn matching_profile(&self, bands: &[EqBand]) -> Option<usize> {
+        self.profiles
+            .iter()
+            .position(|profile| bands_match(&profile.bands, bands))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -41,10 +105,17 @@ pub enum EqModalMessage {
     Close,
     Toggle,
     ToggleEnabled,
+    /// Graphic: slider `band` moved to this gain (dB). Plays at once; the
+    /// write waits for `GainCommitted`.
     GainChanged(usize, f32),
+    /// Graphic: a slider drag ended, or a wheel step landed: write the gains.
+    GainCommitted,
     PresetSelected(PresetChoice),
+    /// Graphic: every slider to 0 dB. Parametric: every band's gain to 0 dB,
+    /// the bands kept.
     ResetAll,
-    /// Enter save mode — show inline name input
+    /// Enter save mode — show inline name input (a preset in the Graphic
+    /// view, a profile in the Parametric view)
     SavePreset,
     /// Text input changed while saving
     SavePresetNameChanged(String),
@@ -54,6 +125,53 @@ pub enum EqModalMessage {
     CancelSave,
     /// Delete a custom preset by its index in the custom list
     DeletePreset(usize),
+    /// Parametric: a saved profile picked (its index in the list).
+    ProfileSelected(usize),
+    /// Parametric: delete the saved profile at this index (the bands stay).
+    DeleteProfile(usize),
+    /// The view switch: the layout that plays (and that the modal shows).
+    ModeSelected(EqMode),
+    /// A band's table row was pressed.
+    SelectBand(usize),
+    /// A band's curve point was pressed: selected, its row scrolled into
+    /// view.
+    PointPressed(usize),
+    /// A curve drag moved band `.0` to `(freq Hz, gain dB)`: plays at once,
+    /// persisted at the drag's end.
+    BandDragged(usize, f64, f64),
+    /// A curve drag that moved a band ended.
+    BandDragEnded,
+    /// The wheel over a curve point: band `.0`'s new Q.
+    BandQStepped(usize, f64),
+    /// Add band: a peak at 1 kHz, 0 dB, Q 1.0.
+    AddBand,
+    /// A double-click on empty curve space: a peak at `(freq Hz, gain dB)`.
+    AddBandAt(f64, f64),
+    RemoveBand(usize),
+    /// A band's on/off box.
+    ToggleBand(usize),
+    BandKindSelected(usize, EqBandKind),
+    /// Text typed into band `.0`'s `.1` field.
+    FieldInput(usize, BandField, String),
+    /// Enter in band `.0`'s `.1` field.
+    FieldSubmit(usize, BandField),
+    /// Tab / Shift+Tab / Up / Down while the band table shows, with the
+    /// widget that had focus (`None`: nothing did).
+    FieldKey(Option<iced::widget::Id>, FieldKey),
+    /// Fill the empty band list with the ten Graphic sliders.
+    CopyFromGraphic,
+    /// Import…: pick an Equalizer APO / AutoEq text.
+    Import,
+    /// The picked file, read and parsed off the UI thread: `(file name,
+    /// bands)`, or the toast that says why not. A cancelled dialog sends
+    /// nothing.
+    ImportLoaded(Result<(String, Vec<EqBand>), String>),
+    /// Export…: write the bands as an Equalizer APO text.
+    Export,
+    /// The export finished: `(file name, filters written)`, or why not.
+    ExportWritten(Result<(String, usize), String>),
+    /// The AutoEq search panel (`widgets/eq_autoeq.rs`).
+    AutoEq(AutoEqMessage),
 }
 
 /// Unified preset choice for the pick_list — can be builtin or custom.
@@ -83,6 +201,14 @@ impl std::fmt::Display for PresetChoice {
 // =============================================================================
 
 const MODAL_WIDTH: f32 = 640.0;
+
+/// Id of the save prompt's name field, so opening the prompt can focus it
+/// (Save, type or accept the prefilled name, Enter).
+pub(crate) const SAVE_NAME_INPUT_ID: &str = "eq_modal_save_name";
+/// Widest the Parametric header's profile picker grows: with the delete
+/// button showing, the title, Enabled and four icon buttons leave about
+/// 210 px of the modal's 592 px content row.
+const PROFILE_PICKER_MAX_WIDTH: f32 = 200.0;
 const BAND_FREQS: [&str; 10] = [
     "32", "64", "125", "250", "500", "1K", "2K", "4K", "8K", "16K",
 ];
@@ -95,17 +221,41 @@ const _: () = assert!(
     "EQ label array length must match DSP band-frequency array length",
 );
 
+/// What the modal draws, read from the app state each render.
+pub(crate) struct EqModalViewData<'a> {
+    pub state: &'a EqModalState,
+    /// The master switch.
+    pub enabled: bool,
+    /// The layout that plays, which is the view the modal shows.
+    pub mode: EqMode,
+    /// The Graphic sliders as shown: 0 dB while the equalizer is off.
+    pub gains: [f32; EQ_BAND_COUNT],
+    /// The Parametric layout's band list, shown as it is (dimmed while off).
+    pub bands: Arc<Vec<EqBand>>,
+}
+
 pub(crate) fn eq_modal_overlay<'a>(
-    visible: bool,
-    eq_enabled: bool,
-    eq_gains: [f32; 10],
-    custom_presets: &[nokkvi_data::audio::eq::CustomEqPreset],
-    save_mode: bool,
-    save_name: &'a str,
+    data: EqModalViewData<'a>,
 ) -> Option<Element<'a, EqModalMessage>> {
-    if !visible {
+    let state = data.state;
+    if !state.open {
         return None;
     }
+    let eq_enabled = data.enabled;
+    let eq_gains = data.gains;
+    let custom_presets = state.custom_presets.as_slice();
+    let parametric = data.mode == EqMode::Parametric;
+    // A preset in the Graphic view, a profile in the Parametric view (the
+    // view switch ends the prompt).
+    let save_mode = state.save_mode;
+    let save_name = state.save_name.as_str();
+    // What the Graphic view calls a preset, the Parametric view calls a
+    // profile.
+    let save_title = if parametric {
+        "Save Profile"
+    } else {
+        "Save Preset"
+    };
 
     // ── Header ──────────────────────────────────────────────────
     let title_text = text("Equalizer")
@@ -199,7 +349,7 @@ pub(crate) fn eq_modal_overlay<'a>(
             EqModalMessage::SavePreset,
         ),
         container(
-            text("Save Preset")
+            text(save_title)
                 .size(crate::theme::fs(11.0))
                 .font(theme::ui_font()),
         )
@@ -210,6 +360,11 @@ pub(crate) fn eq_modal_overlay<'a>(
     .style(theme::container_tooltip)
     .boxed();
 
+    let reset_tip = if parametric {
+        "Reset gains: every band to 0 dB, the bands kept"
+    } else {
+        "Reset"
+    };
     let reset_button: Element<'_, EqModalMessage> = tooltip(
         svg_btn(
             "assets/icons/rotate-ccw.svg",
@@ -218,7 +373,7 @@ pub(crate) fn eq_modal_overlay<'a>(
             EqModalMessage::ResetAll,
         ),
         container(
-            text("Reset")
+            text(reset_tip)
                 .size(crate::theme::fs(11.0))
                 .font(theme::ui_font()),
         )
@@ -284,34 +439,8 @@ pub(crate) fn eq_modal_overlay<'a>(
     .text_size(crate::theme::fs(14.0))
     .placeholder(if eq_enabled { "Custom" } else { "EQ Off" })
     .padding([4, 8])
-    .style(move |_theme, status| pick_list::Style {
-        text_color: theme::fg1(),
-        background: theme::bg0_hard().into(),
-        border: iced::Border {
-            color: match status {
-                pick_list::Status::Active | pick_list::Status::Disabled => theme::bg0_hard(),
-                pick_list::Status::Hovered | pick_list::Status::Opened { .. } => {
-                    theme::accent_bright()
-                }
-            },
-            width: 1.0,
-            radius: theme::ui_border_radius(),
-        },
-        placeholder_color: theme::fg3(),
-        handle_color: theme::fg3(),
-    })
-    .menu_style(move |_theme| iced::widget::overlay::menu::Style {
-        text_color: theme::fg0(),
-        background: theme::bg1().into(),
-        border: iced::Border {
-            color: theme::accent_bright(),
-            width: 1.0,
-            radius: theme::ui_border_radius(),
-        },
-        selected_text_color: theme::on_accent_fill(),
-        selected_background: theme::accent_fill().into(),
-        shadow: iced::Shadow::default(),
-    });
+    .style(header_pick_style)
+    .menu_style(header_menu_style);
 
     // Delete button — only visible when a custom preset is currently active
     let delete_button: Option<Element<'_, EqModalMessage>> = current_choice
@@ -332,34 +461,91 @@ pub(crate) fn eq_modal_overlay<'a>(
             )
         });
 
+    // ── Profile Picker (Parametric) ─────────────────────────────
+    // The Graphic picker's twin over the saved band lists: a profile shows
+    // as selected while the equalizer is on and the band list is that
+    // profile's (at the stored precision).
+    let current_profile = if eq_enabled {
+        state.matching_profile(&data.bands)
+    } else {
+        None
+    };
+    let profile_names: Vec<String> = state
+        .profiles
+        .iter()
+        .map(|profile| profile_label(&profile.name))
+        .collect();
+    let profile_placeholder = if !eq_enabled {
+        "EQ Off"
+    } else if profile_names.is_empty() {
+        "No saved profiles"
+    } else {
+        "Custom"
+    };
+    let profile_picker = container(
+        pick_list(
+            current_profile,
+            (0..profile_names.len()).collect::<Vec<usize>>(),
+            move |index: &usize| profile_names.get(*index).cloned().unwrap_or_default(),
+        )
+        .on_select(EqModalMessage::ProfileSelected)
+        .font(theme::ui_font())
+        .text_size(14.0)
+        .placeholder(profile_placeholder)
+        .padding([4, 8])
+        .style(header_pick_style)
+        .menu_style(header_menu_style),
+    )
+    // A profile is often named after a long file name ("Sennheiser HD 650
+    // ParametricEQ"): the labels are cut short (`profile_label`) and the
+    // picker capped, so the header's buttons keep their place in the 640 px
+    // modal. A bounded width on the pick_list itself would lose its
+    // measured width (it measures its labels only under `Shrink`).
+    .width(Length::Shrink.max(PROFILE_PICKER_MAX_WIDTH));
+    let delete_profile_button: Option<Element<'_, EqModalMessage>> = current_profile.map(|idx| {
+        svg_btn(
+            "assets/icons/trash-2.svg",
+            theme::fg3(),
+            28.0,
+            EqModalMessage::DeleteProfile(idx),
+        )
+    });
+
     // Build header row — two modes: normal vs save
     let header: Element<'_, EqModalMessage> = if save_mode {
         // Save mode: name input + OK + Cancel
-        let name_input = iced::widget::text_input("Preset name...", save_name)
-            .on_input(EqModalMessage::SavePresetNameChanged)
-            .on_submit(EqModalMessage::SavePresetConfirm)
-            .size(crate::theme::fs(14.0))
-            .padding([4, 8])
-            .width(Length::Fixed(200.0))
-            .font(theme::ui_font())
-            .style(move |_theme, _status| iced::widget::text_input::Style {
-                background: theme::bg0_hard().into(),
-                border: iced::Border {
-                    color: theme::accent_bright(),
-                    width: 1.0,
-                    radius: theme::ui_border_radius(),
-                },
-                placeholder: theme::fg4(),
-                value: theme::fg0(),
-                selection: theme::selection_color(),
-            });
+        let name_placeholder = if parametric {
+            "Profile name..."
+        } else {
+            "Preset name..."
+        };
+        let name_input = text_field(name_placeholder, save_name, theme::ui_font(), |input| {
+            input
+                .id(SAVE_NAME_INPUT_ID)
+                .on_input(EqModalMessage::SavePresetNameChanged)
+                .on_submit(EqModalMessage::SavePresetConfirm)
+                .size(crate::theme::fs(14.0))
+                .padding([4, 8])
+                .width(Length::Fixed(200.0))
+                .style(move |_theme, _status| iced::widget::text_input::Style {
+                    background: theme::bg0_hard().into(),
+                    border: iced::Border {
+                        color: theme::accent_bright(),
+                        width: 1.0,
+                        radius: theme::ui_border_radius(),
+                    },
+                    placeholder: theme::fg4(),
+                    value: theme::fg0(),
+                    selection: theme::selection_color(),
+                })
+        });
 
         let ok_button = text_btn("OK", theme::success(), EqModalMessage::SavePresetConfirm);
 
         let cancel_button = text_btn("Cancel", theme::fg4(), EqModalMessage::CancelSave);
 
         row![
-            text("Save Preset")
+            text(save_title)
                 .size(crate::theme::fs(16.0))
                 .color(theme::accent_bright())
                 .font(theme::weighted_ui_font(iced::font::Weight::Bold)),
@@ -371,14 +557,20 @@ pub(crate) fn eq_modal_overlay<'a>(
         .align_y(Alignment::Center)
         .boxed()
     } else {
-        // Normal mode: title + preset picker + buttons
-        let mut header_items: Vec<Element<'_, EqModalMessage>> = vec![
-            title_text.boxed(),
-            space::horizontal().boxed(),
-            preset_picker.boxed(),
-        ];
-        if let Some(del_btn) = delete_button {
-            header_items.push(del_btn);
+        // Normal mode: title + picker + buttons, the same row in both views:
+        // the Graphic view picks presets, the Parametric view profiles.
+        let mut header_items: Vec<Element<'_, EqModalMessage>> =
+            vec![title_text.boxed(), space::horizontal().boxed()];
+        if parametric {
+            header_items.push(profile_picker.boxed());
+            if let Some(del_btn) = delete_profile_button {
+                header_items.push(del_btn);
+            }
+        } else {
+            header_items.push(preset_picker.boxed());
+            if let Some(del_btn) = delete_button {
+                header_items.push(del_btn);
+            }
         }
         header_items.push(enable_button);
         header_items.push(save_button);
@@ -391,13 +583,21 @@ pub(crate) fn eq_modal_overlay<'a>(
             .boxed()
     };
 
+    // The view switch sits under the title, on a line of its own: beside the
+    // Graphic header's picker and buttons it would not fit the 640 px modal.
+    let header = column![header, mode_switch(data.mode)].spacing(12);
+
     let header_sep = theme::modal_header_separator();
 
     // ── Equalizer Bands ──────────────────────────────────────────
     let mut sliders = Vec::new();
     for (i, &gain) in eq_gains.iter().enumerate() {
         // Slider
-        let slider = eq_slider(gain, move |val| EqModalMessage::GainChanged(i, val));
+        let slider = eq_slider(
+            gain,
+            move |val| EqModalMessage::GainChanged(i, val),
+            EqModalMessage::GainCommitted,
+        );
 
         // Value label (+X.X dB)
         let val_text = if gain > 0.0 {
@@ -436,16 +636,23 @@ pub(crate) fn eq_modal_overlay<'a>(
         .spacing(8)
         .align_y(Alignment::Center);
 
-    let content = column![
-        header,
-        header_sep,
+    let body: Element<'_, EqModalMessage> = if parametric {
+        // The AutoEq panel takes the editor's place while it is open.
+        match state.autoeq.as_ref() {
+            Some(panel) => eq_autoeq::autoeq_panel(panel),
+            None => eq_parametric::parametric_body(&data),
+        }
+    } else {
         container(eq_row)
             .width(Length::Fill)
-            .align_x(Alignment::Center),
-    ]
-    .spacing(24)
-    .padding(24)
-    .width(Length::Fixed(MODAL_WIDTH));
+            .align_x(Alignment::Center)
+            .boxed()
+    };
+
+    let content = column![header, header_sep, body]
+        .spacing(24)
+        .padding(24)
+        .width(Length::Fixed(MODAL_WIDTH));
 
     // Shared modal frame: bg0_hard fill + 1 px accent_bright outline +
     // ui_radius_lg corners. Five overlay modals route through this helper.
@@ -459,6 +666,98 @@ pub(crate) fn eq_modal_overlay<'a>(
         EqModalMessage::Close,
         theme::MODAL_BACKDROP_ALPHA,
     ))
+}
+
+/// Most characters a profile name shows in the picker before it is cut
+/// with an ellipsis: about 180 px at 14 px in a wide monospace (9 px a
+/// character, measured with Maple Mono), clear of the picker's arrow. At 24
+/// the picker cut the label a second time at its own edge.
+const PROFILE_LABEL_MAX_CHARS: usize = 20;
+
+/// A saved profile's name as the picker lists it. A long one keeps its
+/// start and, at more length, its end around an ellipsis: profiles loaded
+/// from files or from AutoEq share their beginnings and differ at the end
+/// (`Momentum 5 ANC on - neutral` / `- fuller bass`, `Sennheiser Momentum 3
+/// Wireless` / `4 Wireless`).
+fn profile_label(name: &str) -> String {
+    let count = name.chars().count();
+    if count <= PROFILE_LABEL_MAX_CHARS {
+        return name.to_owned();
+    }
+    let tail = PROFILE_LABEL_MAX_CHARS * 3 / 5;
+    let head = PROFILE_LABEL_MAX_CHARS - tail - 1;
+    name.chars()
+        .take(head)
+        .chain(std::iter::once('…'))
+        .chain(name.chars().skip(count - tail))
+        .collect()
+}
+
+/// The header pickers' look (presets and profiles alike): flat `bg0_hard`,
+/// an `accent_bright` border under the cursor or while open.
+fn header_pick_style(_theme: &iced::Theme, status: pick_list::Status) -> pick_list::Style {
+    pick_list::Style {
+        text_color: theme::fg1(),
+        background: theme::bg0_hard().into(),
+        border: iced::Border {
+            color: match status {
+                pick_list::Status::Active | pick_list::Status::Disabled => theme::bg0_hard(),
+                pick_list::Status::Hovered | pick_list::Status::Opened { .. } => {
+                    theme::accent_bright()
+                }
+            },
+            width: 1.0,
+            radius: theme::ui_border_radius(),
+        },
+        placeholder_color: theme::fg3(),
+        handle_color: theme::fg3(),
+    }
+}
+
+/// The header pickers' open menu.
+fn header_menu_style(_theme: &iced::Theme) -> iced::widget::overlay::menu::Style {
+    iced::widget::overlay::menu::Style {
+        text_color: theme::fg0(),
+        background: theme::bg1().into(),
+        border: iced::Border {
+            color: theme::accent_bright(),
+            width: 1.0,
+            radius: theme::ui_border_radius(),
+        },
+        selected_text_color: theme::on_accent_fill(),
+        selected_background: theme::accent_fill().into(),
+        shadow: iced::Shadow::default(),
+    }
+}
+
+/// The `GRAPHIC | PARAMETRIC` switch: the Settings pill chips (accent fill on
+/// the layout that plays).
+fn mode_switch<'a>(mode: EqMode) -> Element<'a, EqModalMessage> {
+    let options: Vec<PillOption> = EqMode::ALL
+        .into_iter()
+        .map(|option| PillOption {
+            display: option.label().to_owned(),
+            key: option.label().to_owned(),
+            on: option == mode,
+        })
+        .collect();
+    pill_segmented_button(
+        &options,
+        PillVariant::Single,
+        PillRowParams {
+            font_size: 11.0,
+            is_center: true,
+            opacity: 1.0,
+        },
+        |key: String| {
+            EqModalMessage::ModeSelected(
+                EqMode::ALL
+                    .into_iter()
+                    .find(|mode| mode.label() == key)
+                    .unwrap_or_default(),
+            )
+        },
+    )
 }
 
 /// Compare two 10-band EQ gain arrays with a 1e-3 dB epsilon.
@@ -476,7 +775,30 @@ fn gains_match(a: &[f32; 10], b: &[f32; 10]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{BAND_FREQS, gains_match};
+    use super::{BAND_FREQS, PROFILE_LABEL_MAX_CHARS, gains_match, profile_label};
+
+    /// Profiles of one family differ at the end of their names: cut at the
+    /// end, two of them read the same in the picker (seen live: `Momentum 5
+    /// ANC on - …` twice).
+    #[test]
+    fn long_profile_names_keep_both_ends() {
+        assert_eq!(profile_label("HD 650"), "HD 650");
+        let exact = "x".repeat(PROFILE_LABEL_MAX_CHARS);
+        assert_eq!(profile_label(&exact), exact);
+        let neutral = profile_label("Momentum 5 ANC on - neutral");
+        let fuller = profile_label("Momentum 5 ANC on - fuller bass");
+        assert_eq!(neutral, "Momentu…on - neutral");
+        assert_eq!(fuller, "Momentu… fuller bass");
+        assert_eq!(
+            profile_label("Sennheiser Momentum 4 Wireless"),
+            "Sennhei…m 4 Wireless"
+        );
+        // Cut on characters, never inside one.
+        let wide = profile_label(&"ø".repeat(30));
+        for label in [&neutral, &fuller, &wide] {
+            assert_eq!(label.chars().count(), PROFILE_LABEL_MAX_CHARS);
+        }
+    }
 
     /// Pins each visible band label to its DSP center frequency, encoding the
     /// intentional ISO-rounding divergences (label `32` for the 31 Hz band,

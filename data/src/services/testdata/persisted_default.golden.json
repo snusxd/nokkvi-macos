@@ -32,6 +32,7 @@
   "font_weight": "regular",
   "now_playing_sidebar": false,
   "nav_tab_order": [],
+  "number_keys_follow_tab_order": false,
   "crossfade_enabled": true,
   "lyrics_enabled": false,
   "lyrics_fetch_online": true,
@@ -110,6 +111,9 @@
     0.0
   ],
   "custom_eq_presets": [],
+  "eq_mode": "graphic",
+  "eq_bands": [],
+  "eq_profiles": [],
   "verbose_config": "clean",
   "library_page_size": "default",
   "artwork_resolution": "default",
@@ -197,5 +201,6 @@
   "rating_reminder_trigger": "on_scrobble",
   "rating_reminder_percent": 75,
   "discord_presence": false,
-  "discord_app_id": ""
+  "discord_app_id": "",
+  "song_change_notification": "off"
 }

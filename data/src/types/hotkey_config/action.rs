@@ -205,6 +205,14 @@ define_hotkey_actions! {
             settings_key: "hotkey.toggle_theater",
             default: KeyCombo::key(KeyCode::F11),
         },
+        SwitchAccount {
+            display: "Switch Account",
+            description: "Open the account switcher: your saved servers and users",
+            category: "Views",
+            toml_key: "switch_account",
+            settings_key: "hotkey.switch_account",
+            default: KeyCombo::shift(KeyCode::Char('u')),
+        },
 
         // --- Playback ---
         TogglePlay {
@@ -246,6 +254,14 @@ define_hotkey_actions! {
             toml_key: "toggle_autoplay",
             settings_key: "hotkey.toggle_autoplay",
             default: KeyCombo::key(KeyCode::Char('a')),
+        },
+        TogglePrivateMode {
+            display: "Private Mode",
+            description: "Stop reporting what you play (scrobbles, play counts, now playing, Discord) until you turn it off or quit",
+            category: "Playback",
+            toml_key: "toggle_private_mode",
+            settings_key: "hotkey.toggle_private_mode",
+            default: KeyCombo::ctrl(KeyCode::Char('p')),
         },
         ToggleSoundEffects {
             display: "Toggle SFX",
@@ -516,6 +532,14 @@ define_hotkey_actions! {
             toml_key: "similar_artists",
             settings_key: "hotkey.similar_artists",
             default: KeyCombo::shift(KeyCode::Char('r')),
+        },
+        InstantMix {
+            display: "Instant Mix",
+            description: "Play a mix of songs like the focused item, or like the selection",
+            category: "Item Actions",
+            toml_key: "instant_mix",
+            settings_key: "hotkey.instant_mix",
+            default: KeyCombo::ctrl(KeyCode::Char('m')),
         },
         MoveTrackUp {
             display: "Move Track Up",

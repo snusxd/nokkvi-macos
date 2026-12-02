@@ -23,7 +23,8 @@ use crate::{
     theme,
     widgets::{
         menu_constants::{
-            MENU_HAMBURGER_WIDTH as MENU_WIDTH, MENU_ITEM_HEIGHT, MENU_PADDING, MENU_SHADOW,
+            MENU_HAMBURGER_WIDTH as MENU_WIDTH, MENU_ITEM_HEIGHT, MENU_PADDING,
+            MENU_SEPARATOR_HEIGHT, MENU_SEPARATOR_ROW_HEIGHT, MENU_SEPARATOR_VPAD, MENU_SHADOW,
             MENU_TEXT_SIZE, menu_layer_bounds,
         },
         menu_dismiss,
@@ -35,12 +36,46 @@ use crate::{
 // ============================================================================
 
 /// Actions that the menu can emit
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MenuAction {
     ToggleLightMode,
+    /// Open the account switcher.
+    SwitchAccount,
+    /// Turn private mode on or off.
+    TogglePrivateMode,
     OpenSettings,
     About,
+    /// Close the window to the tray (listed only while the tray icon is on).
+    CloseToTray,
     Quit,
+}
+
+impl MenuAction {
+    /// The row's label. The light-mode and private-mode rows name what a press
+    /// does.
+    fn label(self, is_light_mode: bool, private_mode: bool) -> &'static str {
+        match self {
+            Self::ToggleLightMode => {
+                if is_light_mode {
+                    "Dark Mode"
+                } else {
+                    "Light Mode"
+                }
+            }
+            Self::SwitchAccount => "Switch Account…",
+            Self::TogglePrivateMode => {
+                if private_mode {
+                    "Leave Private Mode"
+                } else {
+                    "Private Mode"
+                }
+            }
+            Self::OpenSettings => "Settings",
+            Self::About => "About",
+            Self::CloseToTray => "Close to Tray",
+            Self::Quit => "Quit",
+        }
+    }
 }
 
 // ============================================================================
@@ -63,6 +98,11 @@ pub(crate) struct HamburgerMenu<Message> {
     is_open: bool,
     /// Current light mode state (for label text)
     is_light_mode: bool,
+    /// Whether private mode is on: the trigger wears its icon, and the row
+    /// offers the way out.
+    private_mode: bool,
+    /// Whether the menu lists Close to Tray (the tray icon is on).
+    close_to_tray: bool,
     /// Icon button chassis width
     button_width: f32,
     /// Icon button chassis height
@@ -89,6 +129,8 @@ impl<Message: Clone> HamburgerMenu<Message> {
             on_open_change: Box::new(on_open_change),
             is_open,
             is_light_mode,
+            private_mode: false,
+            close_to_tray: false,
             button_width: 28.0,
             button_height: 28.0,
             icon_size: 18.0,
@@ -102,6 +144,25 @@ impl<Message: Clone> HamburgerMenu<Message> {
     pub(crate) fn chassis(mut self, width: f32, height: f32) -> Self {
         self.button_width = width;
         self.button_height = height;
+        self
+    }
+
+    /// List Close to Tray above Quit. Pass whether the tray icon is on: the
+    /// icon is the only way back to a closed window.
+    pub(crate) fn close_to_tray(mut self, show: bool) -> Self {
+        self.close_to_tray = show;
+        self
+    }
+
+    /// Pass whether private mode is on. The trigger then shows its icon in
+    /// the accent, so a switch left on shows in every nav layout (the mini
+    /// player keeps the menu for it, `mini_modes_row`).
+    pub(crate) fn private_mode(mut self, on: bool) -> Self {
+        self.private_mode = on;
+        if on {
+            let svg = crate::embedded_svg::get_svg("assets/icons/hat-glasses.svg");
+            self.icon_handle = Handle::from_memory(svg.as_bytes());
+        }
         self
     }
 
@@ -186,6 +247,8 @@ impl<Message: Clone + 'static> Widget<Message, Theme, iced::Renderer> for Hambur
         };
         let icon_color = if self.is_open {
             theme::on_accent_fill()
+        } else if self.private_mode {
+            theme::accent_bright()
         } else {
             theme::fg0()
         };
@@ -264,17 +327,16 @@ impl<Message: Clone + 'static> Widget<Message, Theme, iced::Renderer> for Hambur
         }
 
         let bounds = layout.bounds();
-        // Position the menu below the icon, right-aligned
-        let position = Point::new(
-            bounds.x + bounds.width + translation.x,
-            bounds.y + bounds.height + translation.y,
-        );
+        let trigger = bounds + translation;
 
+        let groups = menu_groups(self.close_to_tray);
         vec![overlay::Element::new(Box::new(MenuOverlay {
-            bounds: menu_bounds(position, window),
+            bounds: menu_bounds(trigger, window, groups),
+            groups,
             on_action: &self.on_action,
             on_open_change: &self.on_open_change,
             is_light_mode: self.is_light_mode,
+            private_mode: self.private_mode,
         }))]
     }
 }
@@ -287,9 +349,12 @@ impl<Message: Clone + 'static> Widget<Message, Theme, iced::Renderer> for Hambur
 struct MenuOverlay<'a, Message> {
     /// The visible menu, in window coordinates.
     bounds: Rectangle,
+    /// The rows it lists (see [`menu_groups`]).
+    groups: Groups,
     on_action: &'a dyn Fn(MenuAction) -> Message,
     on_open_change: &'a dyn Fn(bool) -> Message,
     is_light_mode: bool,
+    private_mode: bool,
 }
 
 // Hamburger menu rendering constants — geometry comes from the shared
@@ -297,48 +362,118 @@ struct MenuOverlay<'a, Message> {
 // is hamburger-specific.
 const MENU_TEXT_PADDING_LEFT: f32 = 10.0;
 
-/// Click-dispatch order for hamburger menu items. Index is the visual
-/// position; `SEPARATOR_INDEX` is the position before which the divider
-/// is drawn. Reordering this slice is the only way to reorder the menu.
-const MENU_ITEMS: &[MenuAction] = &[
-    MenuAction::ToggleLightMode,
-    MenuAction::OpenSettings,
-    MenuAction::About,
-    MenuAction::Quit,
+/// The menu's rows, top to bottom, in groups with a divider between them. The
+/// drawing, the height and the hit test all walk the groups [`menu_groups`]
+/// picks, so these lists are the only place the order is written.
+type Groups = &'static [&'static [MenuAction]];
+
+/// The groups with the tray icon off.
+const GROUPS: Groups = &[
+    &[
+        MenuAction::ToggleLightMode,
+        MenuAction::SwitchAccount,
+        MenuAction::TogglePrivateMode,
+    ],
+    &[MenuAction::OpenSettings, MenuAction::About],
+    &[MenuAction::Quit],
 ];
 
-/// Number of menu items
-const MENU_ITEM_COUNT: usize = MENU_ITEMS.len();
-const SEPARATOR_INDEX: usize = 3; // Separator drawn before this item
+/// The groups with the tray icon on: Close to Tray joins Quit.
+const GROUPS_WITH_TRAY: Groups = &[
+    &[
+        MenuAction::ToggleLightMode,
+        MenuAction::SwitchAccount,
+        MenuAction::TogglePrivateMode,
+    ],
+    &[MenuAction::OpenSettings, MenuAction::About],
+    &[MenuAction::CloseToTray, MenuAction::Quit],
+];
 
-const _: () = assert!(SEPARATOR_INDEX < MENU_ITEM_COUNT);
-const _: () = assert!(matches!(MENU_ITEMS[MENU_ITEM_COUNT - 1], MenuAction::Quit));
-
-/// The visible menu rectangle: right-aligned under the trigger whose
-/// bottom-right corner is `position`, clamped into the `window`.
-fn menu_bounds(position: Point, window: Size) -> Rectangle {
-    // Extra 1px for separator line before Quit
-    let menu_height = MENU_ITEM_HEIGHT * MENU_ITEM_COUNT as f32 + MENU_PADDING * 2.0 + 1.0;
-
-    // Right-align: position.x is the right edge of the icon button
-    let mut x = position.x - MENU_WIDTH;
-    let y = position.y;
-
-    // Clamp to viewport
-    if x < 0.0 {
-        x = 0.0;
-    }
-    if x + MENU_WIDTH > window.width {
-        x = window.width - MENU_WIDTH;
-    }
-
-    let clamped_y = if y + menu_height > window.height {
-        (window.height - menu_height).max(0.0)
+/// The groups the menu lists: Close to Tray only while the tray icon is on.
+fn menu_groups(close_to_tray: bool) -> Groups {
+    if close_to_tray {
+        GROUPS_WITH_TRAY
     } else {
-        y
-    };
+        GROUPS
+    }
+}
 
-    Rectangle::new(Point::new(x, clamped_y), Size::new(MENU_WIDTH, menu_height))
+/// Every row with its top edge, measured from the menu's.
+fn rows(groups: Groups) -> impl Iterator<Item = (MenuAction, f32)> {
+    groups
+        .iter()
+        .enumerate()
+        .flat_map(|(group, actions)| actions.iter().map(move |&action| (group, action)))
+        .enumerate()
+        .map(|(row, (group, action))| {
+            let top = MENU_PADDING
+                + MENU_ITEM_HEIGHT * row as f32
+                + MENU_SEPARATOR_ROW_HEIGHT * group as f32;
+            (action, top)
+        })
+}
+
+/// The top edge of every divider line, measured from the menu's: one between
+/// each two groups, centred in the space the rows leave for it.
+fn dividers(groups: Groups) -> impl Iterator<Item = f32> {
+    let mut rows_above = 0;
+    let last = groups.len().saturating_sub(1);
+    groups[..last]
+        .iter()
+        .enumerate()
+        .map(move |(divider, actions)| {
+            rows_above += actions.len();
+            MENU_PADDING
+                + MENU_ITEM_HEIGHT * rows_above as f32
+                + MENU_SEPARATOR_ROW_HEIGHT * divider as f32
+                + MENU_SEPARATOR_VPAD
+        })
+}
+
+/// The menu's full height: every row, the dividers, and the padding above and
+/// below.
+fn menu_height(groups: Groups) -> f32 {
+    let row_count: usize = groups.iter().map(|actions| actions.len()).sum();
+    MENU_ITEM_HEIGHT * row_count as f32
+        + MENU_SEPARATOR_ROW_HEIGHT * groups.len().saturating_sub(1) as f32
+        + MENU_PADDING * 2.0
+}
+
+/// The row under `point` in the menu of `groups` drawn at `bounds`. The
+/// dividers and the padding are no row.
+fn item_at(bounds: Rectangle, groups: Groups, point: Point) -> Option<MenuAction> {
+    if !bounds.contains(point) {
+        return None;
+    }
+    let y = point.y - bounds.y;
+    rows(groups)
+        .find_map(|(action, top)| (y >= top && y < top + MENU_ITEM_HEIGHT).then_some(action))
+}
+
+/// The gap (px) kept to the trigger when the menu opens above it, the same as
+/// the player bar's kebab menu keeps.
+const ABOVE_GAP: f32 = 4.0;
+
+/// The visible rectangle of the menu of `groups`: right-aligned under the
+/// `trigger`, held inside the `window`. Without room below (the player bar's
+/// button) it opens above the trigger instead: pushed up over the trigger, it
+/// would take the click meant to close it. Only a window too short for either
+/// side makes the two overlap.
+fn menu_bounds(trigger: Rectangle, window: Size, groups: Groups) -> Rectangle {
+    let height = menu_height(groups);
+    let x = (trigger.x + trigger.width - MENU_WIDTH)
+        .min(window.width - MENU_WIDTH)
+        .max(0.0);
+    let below = trigger.y + trigger.height;
+    let above = trigger.y - ABOVE_GAP - height;
+    let y = if below + height <= window.height {
+        below
+    } else if above >= 0.0 {
+        above
+    } else {
+        (window.height - height).max(0.0)
+    };
+    Rectangle::new(Point::new(x, y), Size::new(MENU_WIDTH, height))
 }
 
 impl<Message: Clone> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOverlay<'_, Message> {
@@ -375,30 +510,16 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOv
                 let Some(cursor_pos) = cursor.position() else {
                     return;
                 };
-                // Defensive: outside presses already returned above.
-                if !bounds.contains(cursor_pos) {
-                    return;
-                }
-                // Account for 1px separator before SEPARATOR_INDEX
-                let mut relative_y = cursor_pos.y - bounds.y - MENU_PADDING;
-                if relative_y < 0.0 {
-                    return;
-                }
-                // Items after separator are shifted down by 1px
-                let sep_y = MENU_ITEM_HEIGHT * SEPARATOR_INDEX as f32;
-                if relative_y >= sep_y {
-                    relative_y -= 1.0; // subtract separator height
-                }
-                let item_index = (relative_y / MENU_ITEM_HEIGHT) as usize;
-
-                let action = MENU_ITEMS.get(item_index).copied();
-
-                if let Some(action) = action {
+                // Outside presses already returned above.
+                if let Some(action) = item_at(bounds, self.groups, cursor_pos) {
                     shell.publish((self.on_action)(action));
                     shell.publish((self.on_open_change)(false));
-                    shell.capture_event();
                     shell.request_redraw();
                 }
+                // A press on a divider or the padding does nothing, but it
+                // still lands on the menu: capture it so it isn't delivered
+                // to the widget tree underneath.
+                shell.capture_event();
             }
             _ => {}
         }
@@ -441,55 +562,27 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOv
                 super::menu_chrome::fill(),
             );
 
-            // Menu items
-            let items: [(&str, bool); MENU_ITEM_COUNT] = [
-                (
-                    if self.is_light_mode {
-                        "Dark Mode"
-                    } else {
-                        "Light Mode"
-                    },
-                    true,
-                ),
-                ("Settings", true),
-                ("About", true),
-                ("Quit", true),
-            ];
-            debug_assert_eq!(
-                items.len(),
-                MENU_ITEM_COUNT,
-                "labels array out of sync with MENU_ITEMS"
-            );
-
             let cursor_pos = cursor.position();
 
-            // Track extra offset for separator line
-            let mut separator_offset = 0.0;
-
-            for (i, (label, enabled)) in items.iter().enumerate() {
-                // Draw separator line before Quit item — 1 px `theme::border()`
-                // rule matching the panel outline color so the row band reads
-                // as a continuation of the chrome.
-                if i == SEPARATOR_INDEX {
-                    let sep_y =
-                        bounds.y + MENU_PADDING + MENU_ITEM_HEIGHT * i as f32 + separator_offset;
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds: Rectangle {
-                                x: bounds.x + 4.0,
-                                y: sep_y,
-                                width: bounds.width - 8.0,
-                                height: 1.0,
-                            },
-                            ..Default::default()
+            // 1 px `theme::border()` rules matching the panel outline color, so
+            // the groups read as a continuation of the chrome.
+            for top in dividers(self.groups) {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: bounds.x + 4.0,
+                            y: bounds.y + top,
+                            width: bounds.width - 8.0,
+                            height: MENU_SEPARATOR_HEIGHT,
                         },
-                        theme::border(),
-                    );
-                    separator_offset += 1.0;
-                }
+                        ..Default::default()
+                    },
+                    theme::border(),
+                );
+            }
 
-                let item_y =
-                    bounds.y + MENU_PADDING + MENU_ITEM_HEIGHT * i as f32 + separator_offset;
+            for (action, top) in rows(self.groups) {
+                let item_y = bounds.y + top;
                 let inset = 1.0 + MENU_PADDING; // border + padding
                 let item_bounds = Rectangle {
                     x: bounds.x + inset,
@@ -504,7 +597,7 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOv
                 // Hover highlight — `bg2()` fill with `ui_radius_xs()` corners
                 // so the highlight nests neatly inside a `ui_radius_md()`
                 // panel without sharing the larger outer curve.
-                if is_hovered && *enabled {
+                if is_hovered {
                     renderer.fill_quad(
                         renderer::Quad {
                             bounds: item_bounds,
@@ -518,10 +611,7 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOv
                     );
                 }
 
-                // Text color
-                let text_color = if !enabled {
-                    theme::fg4() // grayed out for placeholder
-                } else if is_hovered {
+                let text_color = if is_hovered {
                     theme::fg0()
                 } else {
                     theme::fg1()
@@ -529,7 +619,9 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOv
 
                 renderer.fill_text(
                     Text {
-                        content: label.to_string(),
+                        content: action
+                            .label(self.is_light_mode, self.private_mode)
+                            .to_string(),
                         bounds: Size::new(item_bounds.width, item_bounds.height),
                         size: MENU_TEXT_SIZE.into(),
                         line_height: crate::theme::UI_LINE_HEIGHT,
@@ -561,6 +653,179 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOv
             mouse::Interaction::Pointer
         } else {
             mouse::Interaction::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WINDOW: Size = Size::new(1280.0, 720.0);
+
+    /// The button at the head of the top nav bar.
+    const TOP_TRIGGER: Rectangle = Rectangle {
+        x: 4.0,
+        y: 4.0,
+        width: 32.0,
+        height: 28.0,
+    };
+
+    /// The button in the player bar, along the window's bottom edge.
+    const PLAYER_BAR_TRIGGER: Rectangle = Rectangle {
+        x: 1220.0,
+        y: 662.0,
+        width: 44.0,
+        height: 44.0,
+    };
+
+    /// In the player bar there is no room below the button. The menu used to
+    /// be pushed up over it, so the click meant to close the menu picked the
+    /// row under the pointer (Close to Tray, or Quit on the lower half).
+    #[test]
+    fn a_trigger_at_the_bottom_opens_the_menu_above_itself() {
+        for groups in [menu_groups(false), menu_groups(true)] {
+            let menu = menu_bounds(PLAYER_BAR_TRIGGER, WINDOW, groups);
+            assert_eq!(menu.y + menu.height, PLAYER_BAR_TRIGGER.y - 4.0);
+            assert_eq!(
+                menu.x + menu.width,
+                PLAYER_BAR_TRIGGER.x + PLAYER_BAR_TRIGGER.width
+            );
+            assert!(menu.intersection(&PLAYER_BAR_TRIGGER).is_none());
+        }
+    }
+
+    #[test]
+    fn a_trigger_at_the_top_drops_the_menu_below_itself() {
+        for groups in [menu_groups(false), menu_groups(true)] {
+            let menu = menu_bounds(TOP_TRIGGER, WINDOW, groups);
+            assert_eq!(menu.y, TOP_TRIGGER.y + TOP_TRIGGER.height);
+            assert_eq!(menu.x, 0.0, "held inside the window's left edge");
+        }
+    }
+
+    /// Too short to hold the menu on either side of the button: it stays
+    /// inside the window rather than running off an edge.
+    #[test]
+    fn a_window_too_short_for_either_side_still_holds_the_menu() {
+        let groups = menu_groups(true);
+        let window = Size::new(1280.0, menu_height(groups) + 20.0);
+        let trigger = Rectangle {
+            y: window.height - 58.0,
+            ..PLAYER_BAR_TRIGGER
+        };
+        let menu = menu_bounds(trigger, window, groups);
+        assert!(menu.y >= 0.0 && menu.y + menu.height <= window.height);
+    }
+
+    /// The menu of `groups` drawn at a fixed place.
+    fn menu(groups: Groups) -> Rectangle {
+        Rectangle {
+            x: 100.0,
+            y: 40.0,
+            width: MENU_WIDTH,
+            height: menu_height(groups),
+        }
+    }
+
+    /// What the app does, then its settings and about, then the ways out of
+    /// the window. Close to Tray is listed only with the tray icon on, since
+    /// the icon is the only way back.
+    #[test]
+    fn the_rows_come_in_three_groups() {
+        use MenuAction::{
+            About, CloseToTray, OpenSettings, Quit, SwitchAccount, ToggleLightMode,
+            TogglePrivateMode,
+        };
+        let expected: [&[MenuAction]; 3] = [
+            &[ToggleLightMode, SwitchAccount, TogglePrivateMode],
+            &[OpenSettings, About],
+            &[Quit],
+        ];
+        assert_eq!(menu_groups(false), expected);
+        let expected: [&[MenuAction]; 3] = [
+            &[ToggleLightMode, SwitchAccount, TogglePrivateMode],
+            &[OpenSettings, About],
+            &[CloseToTray, Quit],
+        ];
+        assert_eq!(menu_groups(true), expected);
+        assert_eq!(SwitchAccount.label(false, false), "Switch Account…");
+        assert_eq!(CloseToTray.label(false, false), "Close to Tray");
+        assert_eq!(TogglePrivateMode.label(false, false), "Private Mode");
+        assert_eq!(TogglePrivateMode.label(false, true), "Leave Private Mode");
+    }
+
+    /// Every row the menu draws is the row a click there picks, across its
+    /// whole height, in every group.
+    #[test]
+    fn a_click_on_a_drawn_row_picks_that_row() {
+        for groups in [menu_groups(false), menu_groups(true)] {
+            let menu = menu(groups);
+            for (action, top) in rows(groups) {
+                for dy in [0.5, MENU_ITEM_HEIGHT / 2.0, MENU_ITEM_HEIGHT - 0.5] {
+                    let point = Point::new(menu.center_x(), menu.y + top + dy);
+                    assert_eq!(item_at(menu, groups, point), Some(action));
+                }
+            }
+        }
+    }
+
+    /// Each divider sits between two groups with the same space above and
+    /// below, and a press in that space picks nothing, so a slip off a row
+    /// doesn't reach Close to Tray or Quit.
+    #[test]
+    fn a_press_around_a_divider_picks_nothing() {
+        for groups in [menu_groups(false), menu_groups(true)] {
+            let menu = menu(groups);
+            let tops: Vec<_> = rows(groups).collect();
+            let lines: Vec<_> = dividers(groups).collect();
+            assert_eq!(lines.len(), groups.len() - 1);
+            let mut first_of_group = 0;
+            for (actions, line) in groups.iter().zip(lines) {
+                first_of_group += actions.len();
+                let above = tops[first_of_group - 1].1 + MENU_ITEM_HEIGHT;
+                assert_eq!(line - above, MENU_SEPARATOR_VPAD);
+                assert_eq!(
+                    tops[first_of_group].1 - (line + MENU_SEPARATOR_HEIGHT),
+                    MENU_SEPARATOR_VPAD
+                );
+                for dy in [0.5, MENU_SEPARATOR_ROW_HEIGHT - 0.5] {
+                    let point = Point::new(menu.center_x(), menu.y + above + dy);
+                    assert_eq!(item_at(menu, groups, point), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_padding_and_the_outside_pick_nothing() {
+        for groups in [menu_groups(false), menu_groups(true)] {
+            let menu = menu(groups);
+            let x = menu.x + 10.0;
+            for (point, place) in [
+                (Point::new(x, menu.y + 1.0), "top padding"),
+                (Point::new(x, menu.y + menu.height - 1.0), "bottom padding"),
+                (Point::new(menu.x - 1.0, menu.y + 20.0), "left of the menu"),
+            ] {
+                assert_eq!(item_at(menu, groups, point), None, "{place}");
+            }
+        }
+    }
+
+    /// The last row ends where the bottom padding starts: the height holds
+    /// every row and divider.
+    #[test]
+    fn the_height_fits_every_row_and_divider() {
+        for groups in [menu_groups(false), menu_groups(true)] {
+            let (_, last_top) = rows(groups).last().expect("the menu has rows");
+            assert_eq!(
+                last_top + MENU_ITEM_HEIGHT + MENU_PADDING,
+                menu_height(groups)
+            );
+            assert_eq!(
+                menu_bounds(TOP_TRIGGER, WINDOW, groups).height,
+                menu_height(groups)
+            );
         }
     }
 }

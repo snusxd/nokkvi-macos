@@ -99,6 +99,7 @@ pub struct InterfaceSettingsData {
     /// Seek bar style label for the mini player.
     pub mini_player_seekbar_style: Cow<'static, str>,
     pub slot_text_links: bool,
+    pub number_keys_follow_tab_order: bool,
     /// Scrollbar visibility label (On hover / Always / Hidden).
     pub scrollbar_visibility: Cow<'static, str>,
     /// Icon set label (Lucide / Phosphor).
@@ -162,6 +163,7 @@ impl InterfaceSettingsData {
             seekbar_style: live.seekbar_style.as_label().into(),
             mini_player_seekbar_style: live.mini_player_seekbar_style.as_label().into(),
             slot_text_links: live.slot_text_links,
+            number_keys_follow_tab_order: live.number_keys_follow_tab_order,
             scrollbar_visibility: live.scrollbar_visibility.as_label().into(),
             icon_set: live.icon_set.as_label().into(),
             font_size_px: i64::from(live.font_size_px),
@@ -210,6 +212,7 @@ impl Default for InterfaceSettingsData {
             seekbar_style: Cow::Borrowed("test-default"),
             mini_player_seekbar_style: Cow::Borrowed("test-default"),
             slot_text_links: false,
+            number_keys_follow_tab_order: false,
             scrollbar_visibility: Cow::Borrowed("test-default"),
             icon_set: Cow::Borrowed("test-default"),
             font_size_px: 14,
@@ -337,6 +340,8 @@ pub struct PlaybackSettingsData {
     /// Whether a desktop notification fires when a track is loved/unloved via
     /// the love hotkey or the `nokkvi love` IPC verb.
     pub love_change_notification_enabled: bool,
+    /// Song change notification label ("Off" / "When Unfocused" / "Always").
+    pub song_change_notification: Cow<'static, str>,
     /// Reminder trigger label ("On Scrobble" / "Percentage Played").
     pub rating_reminder_trigger: Cow<'static, str>,
     /// Percent of the track played that fires the reminder (percentage mode).
@@ -399,6 +404,7 @@ impl Default for PlaybackSettingsData {
             rating_reminder_enabled: false,
             rating_change_notification_enabled: false,
             love_change_notification_enabled: false,
+            song_change_notification: Cow::Borrowed("test-default"),
             rating_reminder_trigger: Cow::Borrowed("test-default"),
             rating_reminder_percent: 0,
             server_player_override: None,
@@ -700,6 +706,7 @@ mod tests {
         assert_eq!(data.artwork_vertical_height_pct, 0.0);
         assert!(!data.horizontal_volume);
         assert!(!data.slot_text_links);
+        assert!(!data.number_keys_follow_tab_order);
     }
 
     #[test]

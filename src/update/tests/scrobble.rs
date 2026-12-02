@@ -15,6 +15,10 @@ fn threshold_crossing_update(song_id: &str, pos: u32, dur: u32) -> PlaybackState
         artist: "Artist".to_string(),
         album: "Album".to_string(),
         art_url: None,
+        cover: crate::services::mpris_art_writer::CoverFile::None,
+        engine_on_item: true,
+        announced_row_gone: None,
+        read_at: std::time::Instant::now(),
         random: false,
         repeat: false,
         repeat_queue: false,
@@ -97,7 +101,10 @@ fn failed_submission_leaves_retryable() {
     app.scrobble.submitted = false;
     app.scrobble.submission_in_flight = true;
 
-    let _ = app.handle_scrobble_submission_result(Err(ScrobbleError::Failed("boom".to_string())));
+    let _ = app.handle_scrobble_submission_result(
+        app.scrobble.play.current(),
+        Err(ScrobbleError::Failed("boom".to_string())),
+    );
 
     assert!(
         !app.scrobble.submitted,
@@ -115,7 +122,7 @@ fn failed_submission_leaves_retryable() {
 /// (`reset_session_state` clears it for the next login).
 #[test]
 fn a_scrobble_rejected_by_the_session_goes_to_login() {
-    let msg = crate::Nokkvi::scrobble_submission_message(Err(ScrobbleError::SessionRejected));
+    let msg = crate::Nokkvi::scrobble_submission_message(0, Err(ScrobbleError::SessionRejected));
     assert!(
         matches!(msg, crate::app_message::Message::SessionExpired),
         "got {msg:?}"
@@ -136,9 +143,10 @@ fn a_refused_scrobble_is_not_sent_again_for_this_play() {
     app.scrobble.submitted = false;
     app.scrobble.submission_in_flight = true;
 
-    let _ = app.handle_scrobble_submission_result(Err(ScrobbleError::Refused(
-        "scrobble: Song not found".into(),
-    )));
+    let _ = app.handle_scrobble_submission_result(
+        app.scrobble.play.current(),
+        Err(ScrobbleError::Refused("scrobble: Song not found".into())),
+    );
 
     assert!(!app.scrobble.submitted, "a refusal is not a confirmed play");
     assert!(
@@ -154,7 +162,10 @@ fn successful_submission_latches_submitted() {
     app.scrobble.submitted = false;
     app.scrobble.submission_in_flight = true;
 
-    let _ = app.handle_scrobble_submission_result(Ok(app.scrobbled_song("s".into())));
+    let _ = app.handle_scrobble_submission_result(
+        app.scrobble.play.current(),
+        Ok(app.scrobbled_song("s".into())),
+    );
 
     assert!(
         app.scrobble.submitted,
@@ -167,26 +178,199 @@ fn successful_submission_latches_submitted() {
 }
 
 // ============================================================================
+// A submission's answer belongs to the play it was sent for
+// ============================================================================
+
+/// The play before (here a lap of the same song, so the song id cannot tell
+/// them apart) is submitted at the change, and the server accepts it once the
+/// new play is tracked. Read as the tracked play's answer, it marked the new
+/// play submitted, and that play was never scrobbled.
+#[test]
+fn an_answer_for_the_play_before_does_not_mark_the_new_play_submitted() {
+    let mut app = test_app();
+    app.settings.scrobbling_enabled = true;
+    app.settings.scrobble_threshold = 0.5;
+    app.playback.playing = true;
+    app.playback.duration = 200;
+    app.scrobble
+        .reset_for_new_song(Some("a".to_string()), 0.0, 200);
+    let play_before = app.scrobble.play.current();
+    let _ = app.handle_scrobble_song_started_again("a".to_string());
+    app.scrobble.listening_time = 150.0;
+
+    let _ = app.handle_scrobble_submission_result(play_before, Ok(app.scrobbled_song("a".into())));
+
+    assert!(
+        !app.scrobble.submitted,
+        "the new play is still owed its own scrobble"
+    );
+    assert!(app.scrobble.should_scrobble(200, 0.5));
+
+    let _ = app.handle_scrobble_submission_result(
+        app.scrobble.play.current(),
+        Ok(app.scrobbled_song("a".into())),
+    );
+    assert!(app.scrobble.submitted, "its own answer marks it");
+}
+
+/// The submission a song change or a new play of the same song owes the
+/// play before carries THAT play's number: read after the tracker moved on,
+/// its answer would be taken for the new play's again.
+#[test]
+fn the_play_befores_submission_carries_its_own_number() {
+    use crate::app_message::ScrobbleMessage;
+
+    let mut app = test_app();
+    app.scrobble
+        .reset_for_new_song(Some("a".to_string()), 0.0, 200);
+    let play_before = app.scrobble.play.current();
+
+    let submit = app.track_new_play(Some("a".into()), Some("b".into()), 0.0, 180);
+
+    assert!(
+        matches!(
+            &submit,
+            Some(ScrobbleMessage::Submit { song_id, play }) if song_id == "a" && *play == play_before
+        ),
+        "got {submit:?}"
+    );
+    assert!(!app.scrobble.play.accepts(play_before), "b is a new play");
+    assert_eq!(app.scrobble.current_song_id.as_deref(), Some("b"));
+    assert!(
+        app.track_new_play(None, Some("c".into()), 0.0, 180)
+            .is_none(),
+        "nothing owed, nothing sent"
+    );
+}
+
+/// Stop, then Play: the tick's length can read 0 by then (and a station's
+/// always does), and a play judged against 0 is never submitted. The play
+/// before is judged against the tracked song's own length, so one still
+/// owed (the server was failing) goes out when the song starts again.
+#[test]
+fn a_play_owed_at_a_start_by_hand_is_judged_by_the_songs_own_length() {
+    let mut app = test_app();
+    app.settings.scrobbling_enabled = true;
+    app.settings.scrobble_threshold = 0.5;
+    app.scrobble
+        .reset_for_new_song(Some("a".to_string()), 0.0, 200);
+    app.scrobble.listening_time = 150.0;
+    app.playback.duration = 0;
+
+    assert!(app.finished_lap_submits());
+    let _ = app.handle_scrobble_song_started_again("a".to_string());
+    assert_eq!(
+        app.scrobble.current_song_duration, 200,
+        "the new play keeps the song's length"
+    );
+}
+
+/// A late failure for the play before must not reopen the new play's
+/// in-flight guard: its own submission is still out, and the next tick would
+/// send it a second time.
+#[test]
+fn a_failure_for_the_play_before_leaves_the_new_plays_guard_up() {
+    let mut app = test_app();
+    app.scrobble
+        .reset_for_new_song(Some("a".to_string()), 0.0, 200);
+    let play_before = app.scrobble.play.current();
+    app.scrobble
+        .reset_for_new_song(Some("b".to_string()), 0.0, 200);
+    app.scrobble.submission_in_flight = true;
+
+    let _ = app.handle_scrobble_submission_result(
+        play_before,
+        Err(ScrobbleError::Failed("HTTP 500".into())),
+    );
+
+    assert!(
+        app.scrobble.submission_in_flight,
+        "the new play's submission is still out"
+    );
+}
+
+/// An accepted scrobble for a play already left still counted on the server,
+/// so what follows a confirmed play (here the rating reminder) follows it.
+#[test]
+fn an_accepted_play_already_left_still_counts_locally() {
+    let mut app = test_app();
+    app.settings.rating_reminder_enabled = true;
+    app.library.queue_songs = vec![make_queue_song("a", "Title", "Artist", "Album")];
+    app.scrobble
+        .reset_for_new_song(Some("a".to_string()), 0.0, 200);
+    let play_before = app.scrobble.play.current();
+    app.scrobble
+        .reset_for_new_song(Some("b".to_string()), 0.0, 200);
+
+    let _ = app.handle_scrobble_submission_result(play_before, Ok(app.scrobbled_song("a".into())));
+
+    assert_eq!(app.last_reminded_song_id.as_deref(), Some("a"));
+}
+
+// ============================================================================
 // I24 — now-playing heartbeat (resume re-emit + periodic refresh)
 // ============================================================================
 
+/// A tick of song `s` at `pos` with the transport as given.
+fn transport_tick(pos: u32, playing: bool, paused: bool) -> PlaybackStateUpdate {
+    PlaybackStateUpdate {
+        playing,
+        paused,
+        ..threshold_crossing_update("s", pos, 200)
+    }
+}
+
+/// The heartbeat ends at a pause, and a now-playing that comes due while
+/// paused is not sent. The first tick that hears the song again arms a new
+/// one, whichever control resumed it: the Play button, MPRIS and the `play`
+/// verb go through `handle_play`, which armed nothing, so a song paused in
+/// its first two seconds was never announced.
 #[test]
-fn resume_rearms_now_playing() {
+fn the_tick_that_hears_a_song_again_rearms_now_playing() {
     let mut app = test_app();
-    // Establish a tracked song and a known timer generation.
-    app.scrobble.current_song_id = Some("s".to_string());
-    app.scrobble.now_playing_timer_id = 5;
-    // Simulate a paused, loaded track (resume case).
-    app.playback.playing = true;
-    app.playback.paused = true;
+    app.settings.scrobbling_enabled = true;
+    let _ = app.handle_playback_state_updated(transport_tick(10, true, false));
+    let playing = app.scrobble.now_playing_timer_id;
 
-    let g1 = app.scrobble.now_playing_timer_id;
-    let _ = app.handle_toggle_play();
-
-    assert!(
-        app.scrobble.now_playing_timer_id > g1,
-        "resuming a paused track must re-arm the now-playing timer"
+    let _ = app.handle_playback_state_updated(transport_tick(11, true, false));
+    assert_eq!(
+        app.scrobble.now_playing_timer_id, playing,
+        "a song that keeps playing arms nothing"
     );
+
+    let _ = app.handle_pause();
+    let _ = app.handle_playback_state_updated(transport_tick(11, true, true));
+    assert_eq!(
+        app.scrobble.now_playing_timer_id, playing,
+        "nor does a pause"
+    );
+
+    let _ = app.handle_play();
+    let _ = app.handle_playback_state_updated(transport_tick(11, true, false));
+    assert!(
+        app.scrobble.now_playing_timer_id > playing,
+        "the resume is announced"
+    );
+
+    // Stop, then the same song from stopped.
+    let resumed = app.scrobble.now_playing_timer_id;
+    let _ = app.handle_stop();
+    let _ = app.handle_playback_state_updated(transport_tick(0, false, false));
+    let _ = app.handle_playback_state_updated(transport_tick(0, true, false));
+    assert!(app.scrobble.now_playing_timer_id > resumed);
+}
+
+/// A song change arms its own now-playing: the tick that brings it arms
+/// once, not twice.
+#[test]
+fn a_song_change_that_starts_playback_arms_once() {
+    let mut app = test_app();
+    app.settings.scrobbling_enabled = true;
+    let before = app.scrobble.now_playing_timer_id;
+
+    let _ = app.handle_playback_state_updated(transport_tick(0, true, false));
+
+    assert_eq!(app.scrobble.now_playing_timer_id, before + 1);
 }
 
 #[test]
@@ -249,6 +433,216 @@ fn now_playing_refresh_noop_when_radio() {
     assert_eq!(
         app.scrobble.now_playing_timer_id, 7,
         "radio playback must not heartbeat now-playing (no re-arm)"
+    );
+}
+
+// ============================================================================
+// A station plays: the queue song the tracker still names is not announced
+// ============================================================================
+
+/// The tracker keeps the last queue song through a station (its listening
+/// time is still that song's). Resuming the paused station once armed a
+/// now-playing for it, and the server showed a song nobody was hearing.
+#[test]
+fn resuming_a_station_arms_no_now_playing_for_the_queue_song() {
+    let mut app = radio_app();
+    app.settings.scrobbling_enabled = true;
+    app.scrobble.current_song_id = Some("s".to_string());
+    app.scrobble.now_playing_timer_id = 5;
+    app.playback.playing = true;
+    app.playback.paused = true;
+    let _ = app.handle_playback_state_updated(transport_tick(0, true, true));
+
+    let _ = app.handle_toggle_play();
+    let _ = app.handle_playback_state_updated(transport_tick(0, true, false));
+
+    assert!(app.playback.playing && !app.playback.paused, "it resumes");
+    assert_eq!(
+        app.scrobble.now_playing_timer_id, 5,
+        "a station's resume arms nothing for the queue song"
+    );
+}
+
+/// A now-playing waits out its debounce. A station started meanwhile owns
+/// the engine by the time it is due, so nothing is sent or recorded.
+#[test]
+fn a_now_playing_that_comes_due_under_a_station_is_not_sent() {
+    let mut app = test_app();
+    app.settings.scrobbling_enabled = true;
+    app.scrobble.current_song_id = Some("s".to_string());
+    let _ = app.arm_now_playing("s".to_string());
+    let armed = app.scrobble.now_playing_timer_id;
+    app.active_playback = radio_app().active_playback;
+
+    let _ = app.handle_scrobble_now_playing(armed, "s".to_string());
+
+    assert_eq!(
+        app.scrobble.now_playing_song, None,
+        "the queue song is not announced while a station plays"
+    );
+}
+
+/// A now-playing waits out its debounce, and the song can be stopped or
+/// paused inside it. Nothing plays then, so nothing is announced: a song
+/// stopped within two seconds of starting once showed as playing on the
+/// server. A resume arms its own.
+#[test]
+fn a_now_playing_that_comes_due_with_nothing_playing_is_not_sent() {
+    let mut app = test_app();
+    app.settings.scrobbling_enabled = true;
+    app.scrobble.current_song_id = Some("s".to_string());
+    app.playback.playing = true;
+
+    let _ = app.arm_now_playing("s".to_string());
+    let armed = app.scrobble.now_playing_timer_id;
+    let _ = app.handle_stop();
+    let _ = app.handle_scrobble_now_playing(armed, "s".to_string());
+    assert_eq!(app.scrobble.now_playing_song, None, "stopped");
+
+    app.playback.playing = true;
+    app.playback.paused = true;
+    let _ = app.handle_scrobble_now_playing(armed, "s".to_string());
+    assert_eq!(app.scrobble.now_playing_song, None, "paused");
+
+    app.playback.paused = false;
+    let _ = app.handle_scrobble_now_playing(armed, "s".to_string());
+    assert_eq!(
+        app.scrobble.now_playing_song.as_deref(),
+        Some("s"),
+        "the control: a playing song is announced"
+    );
+}
+
+// ============================================================================
+// The same song starts again: a lap (repeat-one, a one-song queue under
+// Repeat, the same song queued twice in a row) or a start by hand (the
+// playing row clicked again, Play after Stop). One signal, one handler.
+// ============================================================================
+
+/// A song heard past its threshold whose submission is still owed (the
+/// server was failing) and a lap signal naming ANOTHER song: the seconds on
+/// the clock are the tracked song's, so the play must not go out under the
+/// other id, and the tracker stays where it is for the tick's song change.
+#[test]
+fn a_lap_signal_for_another_song_credits_and_resets_nothing() {
+    let mut app = test_app();
+    app.settings.scrobbling_enabled = true;
+    app.settings.scrobble_threshold = 0.5;
+    app.playback.playing = true;
+    app.playback.duration = 200;
+    app.scrobble
+        .reset_for_new_song(Some("a".to_string()), 150.0, 200);
+    app.scrobble.listening_time = 150.0;
+    assert!(
+        app.finished_lap_submits(),
+        "the control: a lap of a submits"
+    );
+    let timer = app.scrobble.now_playing_timer_id;
+
+    let _ = app.handle_scrobble_song_started_again("b".to_string());
+
+    assert_eq!(
+        app.scrobble.current_song_id.as_deref(),
+        Some("a"),
+        "the tracker still names the song it timed"
+    );
+    assert!(
+        (app.scrobble.listening_time - 150.0).abs() < f32::EPSILON,
+        "its seconds are kept for the song change to judge"
+    );
+    assert_eq!(
+        app.scrobble.now_playing_timer_id, timer,
+        "nothing is announced for a lap that is not this song's"
+    );
+    assert_eq!(
+        app.finished_song_to_submit().as_deref(),
+        Some("a"),
+        "the song change submits the play under its own id"
+    );
+}
+
+/// A lap of the tracked song is a new play: fresh seconds, a fresh
+/// submission latch, a new now-playing.
+#[test]
+fn a_lap_of_the_tracked_song_starts_a_new_play() {
+    let mut app = test_app();
+    app.settings.scrobbling_enabled = true;
+    app.playback.playing = true;
+    app.playback.duration = 200;
+    app.scrobble
+        .reset_for_new_song(Some("a".to_string()), 199.0, 200);
+    app.scrobble.listening_time = 199.0;
+    app.scrobble.submitted = true;
+    let timer = app.scrobble.now_playing_timer_id;
+
+    let _ = app.handle_scrobble_song_started_again("a".to_string());
+
+    assert!(!app.scrobble.submitted, "the next lap can be submitted");
+    assert!(app.scrobble.listening_time.abs() < f32::EPSILON);
+    assert!(app.scrobble.now_playing_timer_id > timer);
+}
+
+/// A song restored at login is tracked before anything names its length,
+/// and a play that starts from stopped is told ahead of its first tick. The
+/// tick fills the length in: left at 0, a play still owed at the song change
+/// (the server was failing) was never submitted.
+#[test]
+fn a_play_tracked_without_a_length_takes_it_from_the_tick() {
+    let mut app = test_app();
+    app.settings.scrobbling_enabled = true;
+    app.settings.scrobble_threshold = 0.5;
+    let _ = app.handle_initialize_scrobble_state(Some("s".to_string()));
+    assert_eq!(app.scrobble.current_song_duration, 0, "seeded with none");
+
+    let _ = app.handle_scrobble_song_started_again("s".to_string());
+    assert_eq!(
+        app.scrobble.current_song_duration, 0,
+        "the first Play comes before any tick"
+    );
+    let _ = app.handle_playback_state_updated(threshold_crossing_update("s", 1, 200));
+    assert_eq!(app.scrobble.current_song_duration, 200);
+
+    app.scrobble.listening_time = 150.0;
+    assert_eq!(
+        app.finished_song_to_submit().as_deref(),
+        Some("s"),
+        "the song change can now submit it"
+    );
+}
+
+/// The 80% prep latch reopens on a song or queue-row change, and a lap is
+/// neither. Left shut after a lap joined gaplessly, the lap after it was
+/// never prepared and ended in a stop and a fresh load. It reopens at the
+/// first tick that reads the new lap: a tick read before the join can land
+/// after the lap signal, and its position is still past the prep point.
+#[test]
+fn a_lap_reopens_the_next_track_prep_latch_at_its_first_tick() {
+    let mut app = test_app();
+    app.playback.playing = true;
+    app.playback.duration = 200;
+    app.scrobble
+        .reset_for_new_song(Some("a".to_string()), 199.0, 200);
+    // The row the ticks name is already the current one: no row change.
+    app.queue_current.index = Some(0);
+    app.queue_current.entry_id = Some(0);
+    app.engine.gapless_preparing = true;
+
+    let _ = app.handle_scrobble_song_started_again("a".to_string());
+    let _ = app.handle_playback_state_updated(threshold_crossing_update("a", 199, 200));
+    assert!(
+        app.engine.gapless_preparing,
+        "a tick from before the join prepares nothing for the lap after next"
+    );
+
+    let _ = app.handle_playback_state_updated(threshold_crossing_update("a", 0, 200));
+    assert!(
+        !app.engine.gapless_preparing,
+        "the new lap's first tick reopens the latch"
+    );
+    let _ = app.handle_playback_state_updated(threshold_crossing_update("a", 170, 200));
+    assert!(
+        !app.engine.lap_reopens_prep,
+        "it reopens once: the prep at 80% stays latched"
     );
 }
 
@@ -430,7 +824,7 @@ fn confirmed_scrobble_refreshes_the_lists_it_changed() {
     app.scrobble.submission_in_flight = true;
 
     let scrobbled = app.scrobbled_song("q1".into());
-    let _ = app.handle_scrobble_submission_result(Ok(scrobbled));
+    let _ = app.handle_scrobble_submission_result(app.scrobble.play.current(), Ok(scrobbled));
 
     assert!(app.library.albums.is_loading(), "album play count changed");
     assert!(
@@ -452,7 +846,10 @@ fn failed_scrobble_refreshes_nothing() {
     seed_songs(&mut app, vec![make_song("s0", "Song 0", "Artist")]);
     app.scrobble.submission_in_flight = true;
 
-    let _ = app.handle_scrobble_submission_result(Err(ScrobbleError::Failed("HTTP 500".into())));
+    let _ = app.handle_scrobble_submission_result(
+        app.scrobble.play.current(),
+        Err(ScrobbleError::Failed("HTTP 500".into())),
+    );
 
     assert!(!app.library.albums.is_loading());
     assert!(!app.library.songs.is_loading());
@@ -517,4 +914,82 @@ fn radio_failures_without_a_dropped_session_stay_quiet() {
     let _ = app.handle_radio_submit_result("A".to_string(), "T".to_string(), failed);
 
     assert!(app.toast.toasts.is_empty(), "got {:?}", app.toast.toasts);
+}
+
+// ---- a tick describes one item ----------------------------------------------
+
+/// A tick built for a station can land after the switch back to the queue (a
+/// play from a list, a click on a queue row). It names no queue song: the
+/// tracked play keeps its seconds, and nothing is announced under the
+/// station's id.
+#[test]
+fn a_station_tick_in_queue_mode_is_no_song_change() {
+    let mut app = test_app();
+    app.settings.scrobbling_enabled = true;
+    app.scrobble
+        .reset_for_new_song(Some("a".to_string()), 0.0, 200);
+    app.scrobble.listening_time = 100.0;
+    let armed = app.scrobble.now_playing_timer_id;
+    let play = app.scrobble.play.current();
+
+    let _ = app.handle_playback_state_updated(PlaybackStateUpdate {
+        title: "Station".to_string(),
+        song_id: Some("st".to_string()),
+        station_id: Some("st".to_string()),
+        ..super::playback::make_playback_update()
+    });
+
+    assert_eq!(app.scrobble.current_song_id.as_deref(), Some("a"));
+    assert!((app.scrobble.listening_time - 100.0).abs() < f32::EPSILON);
+    assert_eq!(
+        app.scrobble.play.current(),
+        play,
+        "the tracked play goes on"
+    );
+    assert_eq!(
+        app.scrobble.now_playing_timer_id, armed,
+        "nothing is announced for a station"
+    );
+    assert!(!app.scrobble.heard, "the queue's song is not what sounds");
+
+    // A now-playing of the queue's song that comes due meanwhile is not sent:
+    // the station the play left still sounds.
+    let _ = app.handle_scrobble_now_playing(armed, "a".to_string());
+    assert_eq!(app.scrobble.now_playing_song, None);
+}
+
+/// A skip moves the queue before its decoder is built, so for a moment the
+/// queue names a song the engine is not on. It is not heard yet: no seconds
+/// count for it and it is not announced until it sounds.
+#[test]
+fn a_song_the_engine_is_not_on_yet_is_not_heard() {
+    let mut app = test_app();
+    app.settings.scrobbling_enabled = true;
+    let at = |position: u32, engine_on_item: bool| PlaybackStateUpdate {
+        position,
+        position_ms: position * 1000,
+        engine_on_item,
+        ..super::playback::make_playback_update()
+    };
+    let _ = app.handle_playback_state_updated(at(5, false));
+    let _ = app.handle_playback_state_updated(at(8, false));
+    assert!(!app.scrobble.heard);
+    assert!(
+        app.scrobble.listening_time.abs() < f32::EPSILON,
+        "seconds of the song before are not this one's"
+    );
+    let armed = app.scrobble.now_playing_timer_id;
+    let _ = app.handle_scrobble_now_playing(armed, "song_1".to_string());
+    assert_eq!(app.scrobble.now_playing_song, None, "not announced yet");
+
+    let _ = app.handle_playback_state_updated(at(9, true));
+    assert!(app.scrobble.heard);
+    assert!((app.scrobble.listening_time - 1.0).abs() < f32::EPSILON);
+    let rearmed = app.scrobble.now_playing_timer_id;
+    assert!(
+        rearmed > armed,
+        "the tick that hears it arms its now-playing"
+    );
+    let _ = app.handle_scrobble_now_playing(rearmed, "song_1".to_string());
+    assert_eq!(app.scrobble.now_playing_song.as_deref(), Some("song_1"));
 }

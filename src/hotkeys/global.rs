@@ -150,6 +150,9 @@ pub(crate) fn action_to_message(action: HotkeyAction) -> Message {
         HotkeyAction::SwitchToSettings => Message::ToggleSettings,
         HotkeyAction::ToggleTheater => Message::Theater(crate::app_message::TheaterMessage::Toggle),
         HotkeyAction::ToggleNowPlayingSidebar => Message::ToggleNowPlayingSidebar,
+        HotkeyAction::SwitchAccount => Message::AccountPicker(
+            crate::widgets::account_picker::AccountPickerMessage::Open,
+        ),
         // Playback
         HotkeyAction::TogglePlay
         // The media keys' play/pause, fixed beside the configurable key.
@@ -161,6 +164,9 @@ pub(crate) fn action_to_message(action: HotkeyAction) -> Message {
         HotkeyAction::ToggleRandom => Message::Playback(PlaybackMessage::ToggleRandom),
         HotkeyAction::ToggleRepeat => Message::Playback(PlaybackMessage::ToggleRepeat),
         HotkeyAction::ToggleConsume => Message::Playback(PlaybackMessage::ToggleConsume),
+        HotkeyAction::TogglePrivateMode => {
+            Message::Playback(PlaybackMessage::TogglePrivateMode)
+        }
         HotkeyAction::ToggleAutoplay => Message::Playback(PlaybackMessage::ToggleAutoplay),
         HotkeyAction::ToggleSoundEffects => Message::Playback(PlaybackMessage::ToggleSoundEffects),
         HotkeyAction::CycleVisualization => Message::Playback(PlaybackMessage::CycleVisualization),
@@ -223,6 +229,7 @@ pub(crate) fn action_to_message(action: HotkeyAction) -> Message {
         HotkeyAction::FindSimilar => Message::Hotkey(HotkeyMessage::FindSimilar),
         HotkeyAction::FindTopSongs => Message::Hotkey(HotkeyMessage::FindTopSongs),
         HotkeyAction::SimilarArtists => Message::Hotkey(HotkeyMessage::SimilarArtists),
+        HotkeyAction::InstantMix => Message::Hotkey(HotkeyMessage::InstantMix),
         // Queue reorder
         HotkeyAction::MoveTrackUp => Message::Hotkey(HotkeyMessage::MoveTrackUp),
         HotkeyAction::MoveTrackDown => Message::Hotkey(HotkeyMessage::MoveTrackDown),
