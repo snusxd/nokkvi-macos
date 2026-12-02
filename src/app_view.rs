@@ -2724,7 +2724,6 @@ impl Nokkvi {
         let (strip_context_open, strip_context_position) = strip_context_state(&self.open_menu);
 
         let nav_bar_data = widgets::NavBarViewData {
-            tab_order: self.nav_tab_order(),
             current_view: current_nav_view,
             tab_order: self.nav_tab_order(),
             nav_focus: self.nav_focus,

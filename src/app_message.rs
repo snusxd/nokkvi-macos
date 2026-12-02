@@ -911,9 +911,6 @@ pub enum NavigationMessage {
     /// toast if so. No-op when the find resolved within the threshold.
     /// Songs only enter the chain via the CenterOnPlaying (Shift+C) fallback.
     ExpandTimeout(crate::state::PendingExpand),
-    /// A nav tab was dragged from index `from` to index `to` of the shown
-    /// order (either bar); persists `general.nav_tab_order`.
-    ReorderTabs { from: usize, to: usize },
 }
 
 /// Cross-cutting Find/Similar lookup messages — triggered from any view to

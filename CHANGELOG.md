@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## v0.33.1-macos.1 — 2026-12-02
+
+### Changed
+
+- Syncs with upstream `main` through v0.33.1: parametric EQ with AutoEq profiles, saved account switcher, draggable nav tabs, and Private Mode.
+- Preserves macOS fork features: CoreAudio playback, Cover Beat visualizer, Now Playing sidebar, font size/weight settings, and Cmd shortcuts.
+
 ### Added
 
 - Private Mode in the app menu stops reporting what you play: no play counts, scrobbles, now playing, Discord status or rating reminders.
