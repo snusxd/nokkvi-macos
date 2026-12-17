@@ -248,8 +248,8 @@ fn every_interface_field_is_applied_on_settings_load() {
         player_settings::{
             ArtworkColumnMode, ArtworkCover, ArtworkStretchFit, CollapsedAppearance,
             CoverBeatStrength, IconSet, NavDisplayMode, NavLayout, ScrollbarVisibility,
-            SeekbarStyle, SlotRowHeight,
-            StripClickAction, StripSeparator, TheaterControls, ToolbarStyle, TrackInfoDisplay,
+            SeekbarStyle, SlotRowHeight, StripClickAction, StripSeparator, TheaterControls,
+            ToolbarStyle, TrackInfoDisplay,
         },
         settings_data::InterfaceSettingsData,
     };

@@ -1283,7 +1283,7 @@ fn build_slot<'a, T, Message: Clone + 'a>(
     } else {
         1.0
     };
-    let scale_factor = 1.0;
+    let _scale_factor = 1.0;
 
     let mut is_center_slot = false;
 

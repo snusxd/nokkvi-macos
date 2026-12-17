@@ -640,6 +640,7 @@ pub(crate) fn is_smooth_trackpad_scroll() -> bool {
 
 /// Set smooth trackpad scrolling (call when the persisted setting loads or changes)
 #[inline]
+#[allow(dead_code, reason = "retained after upstream merge")]
 pub(crate) fn set_smooth_trackpad_scroll(enabled: bool) {
     UI_MODE
         .smooth_trackpad_scroll

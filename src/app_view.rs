@@ -381,6 +381,7 @@ pub(crate) struct PlayingCover<'a> {
 /// How far (as a share of the column's height) the lyrics travel when the
 /// theater reveal brings them in: the whole column, so the sheet starts below
 /// the window instead of popping up mid-screen.
+#[allow(dead_code, reason = "retained after upstream merge")]
 const LYRICS_REVEAL_TRAVEL: f32 = 1.0;
 
 impl Nokkvi {
@@ -628,7 +629,7 @@ impl Nokkvi {
                 width: bar.width,
             };
         }
-        let left = self.side_nav_inset();
+        let _left = self.side_nav_inset();
         let lowered = if self.screen == Screen::Home && !self.theater.active {
             self.lowered_player_bar_width()
         } else {

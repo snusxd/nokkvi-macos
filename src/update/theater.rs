@@ -478,6 +478,7 @@ impl Nokkvi {
 
     /// Whether Theater Mode's panel draws the black backdrop instead of the
     /// cover (the Cover Art setting).
+    #[allow(dead_code, reason = "retained after upstream merge")]
     pub(crate) fn theater_cover_hidden() -> bool {
         Self::now_playing_cover_hidden(true)
     }

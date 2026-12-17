@@ -1235,7 +1235,7 @@ fn header_icon_cell_colored<'a, Message: Clone + 'a>(
     icon_path: &str,
     tooltip_text: &str,
     on_press: Message,
-    icon_color: iced::Color,
+    _icon_color: iced::Color,
 ) -> Element<'a, Message> {
     use iced::widget::{svg, tooltip};
 

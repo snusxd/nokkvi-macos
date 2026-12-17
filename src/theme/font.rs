@@ -41,6 +41,7 @@ pub(crate) fn fs(designed: impl Into<Pixels>) -> Pixels {
 }
 
 /// Set the font size in px (clamped to the setting's range).
+#[allow(dead_code, reason = "retained after upstream merge")]
 pub(crate) fn set_font_size_px(px: u32) {
     let px = px.clamp(FONT_SIZE_PX_MIN, FONT_SIZE_PX_MAX);
     FONT_SIZE_PX.store(px as u16, Ordering::Relaxed);
@@ -52,6 +53,7 @@ pub(crate) fn font_size_px() -> u32 {
 }
 
 /// Set the base font weight.
+#[allow(dead_code, reason = "retained after upstream merge")]
 pub(crate) fn set_font_weight(weight: FontWeight) {
     FONT_WEIGHT_SHIFT.store(weight.css_shift() as i16, Ordering::Relaxed);
 }

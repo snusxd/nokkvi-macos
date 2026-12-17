@@ -10,6 +10,7 @@ pub(crate) mod badge_pip;
 pub(crate) mod base_slot_list_layout;
 pub(crate) mod beat_scale;
 pub(crate) mod boat;
+#[allow(dead_code, reason = "retained after upstream merge")]
 pub(crate) mod bounds_tag;
 pub(crate) mod cover_card;
 pub(crate) mod cover_edge_fill;
@@ -37,8 +38,9 @@ pub(crate) mod metadata_pill;
 pub(crate) mod milkdrop_picker;
 pub(crate) mod modal_button;
 pub(crate) mod nav_bar;
-pub(crate) mod now_playing_sidebar;
 pub(crate) mod nav_pane;
+#[allow(dead_code, reason = "retained after upstream merge")]
+pub(crate) mod now_playing_sidebar;
 pub(crate) mod overflow_pin;
 pub(crate) mod pane_lines;
 pub(crate) mod picker_modal;

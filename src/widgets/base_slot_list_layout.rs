@@ -625,7 +625,14 @@ fn single_artwork_panel_inner<'a, Message: 'a + 'static>(
         // The cover fills the column edge to edge, and every layer above it
         // spans the same full (non-square) rect.
         return iced::widget::responsive(move |size| {
-            let cover = cover_layer(artwork_handle, placeholder, fit, size.width, size.height, cover_scale);
+            let cover = cover_layer(
+                artwork_handle,
+                placeholder,
+                fit,
+                size.width,
+                size.height,
+                cover_scale,
+            );
             let panel = compose_cover_panel(
                 cover,
                 size.width,
@@ -964,7 +971,7 @@ pub(crate) fn single_artwork_panel_with_visualizer_and_menu<'a, Message: Clone +
     placeholder: ArtworkPlaceholder,
     shape: PanelShape,
     // The Cover Beat visualizer's swell for the picture (`CoverScale::REST` when off).
-    cover_scale: crate::widgets::beat_scale::CoverScale,
+    _cover_scale: crate::widgets::beat_scale::CoverScale,
     menu_entries: Vec<crate::widgets::context_menu::PanelMenuEntry<Message>>,
     is_open: bool,
     open_position: Option<iced::Point>,
