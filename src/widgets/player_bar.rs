@@ -33,6 +33,10 @@ const SCRUB_SEPARATOR_HEIGHT: f32 = 1.0;
 /// `sep + scrub + sep + artwork`.
 const MINI_PLAYER_BAR_HEIGHT: f32 =
     2.0 * SCRUB_SEPARATOR_HEIGHT + MINI_SCRUB_HEIGHT + MINI_PLAYER_ARTWORK_SIZE;
+/// What the MiniPlayer bar loses while a pane of the layout draws the seek
+/// bar (`theme::seek_in_pane`): the scrub row and one of its two separators.
+/// The other stays as the bar's top line.
+pub(crate) const MINI_SCRUB_EXTENT: f32 = MINI_SCRUB_HEIGHT + SCRUB_SEPARATOR_HEIGHT;
 const CONTROL_ROW_HEIGHT: f32 = 44.0;
 /// Transport button (prev/play/pause/stop/next) — 40×40, borderless flat icon.
 const TRANSPORT_SIZE: f32 = 40.0;
@@ -81,16 +85,16 @@ pub(crate) fn transport_section_width() -> f32 {
 }
 
 /// Width of the mode-toggles section for the currently-rendered layout —
-/// `inline_count` mode buttons (`CULL_ORDER.len()` minus `kebab_mode_count`) plus a kebab
-/// when any modes are culled, plus the hamburger button in `NavLayout::None`.
+/// its inline mode buttons (`PlayerBarLayout::inline_mode_count`) plus a kebab
+/// when any mode is in it, plus the hamburger button in `NavLayout::None`.
 /// Returns 0 when no modes are inline and no kebab/hamburger renders.
 #[inline]
 pub(crate) fn mode_section_width(layout: PlayerBarLayout, has_hamburger: bool) -> f32 {
     let mode_btn_w = mode_button_width();
     let chrome_btn_w = super::sizes::TOOLBAR_BUTTON_SIZE;
 
-    let inline_count = (CULL_ORDER.len() as u8).saturating_sub(layout.kebab_mode_count);
-    let has_kebab = layout.kebab_mode_count > 0;
+    let inline_count = layout.inline_mode_count();
+    let has_kebab = layout.has_kebab();
 
     let mut widgets = inline_count as f32 * mode_btn_w;
     let mut count = inline_count as u32;
@@ -156,10 +160,10 @@ enum MiniModesRow {
 /// The mode row's part the mini player shows: all or none of it, by its
 /// Visible Controls setting, except that private mode keeps the app menu
 /// (which wears its icon) where the bar is the menu's only place.
-fn mini_modes_row(private_mode: bool) -> MiniModesRow {
+fn mini_modes_row(private_mode: bool, app_menu: bool) -> MiniModesRow {
     if theme::mini_player_show_modes() {
         MiniModesRow::All
-    } else if private_mode && theme::is_none_nav() {
+    } else if private_mode && app_menu {
         MiniModesRow::MenuOnly
     } else {
         MiniModesRow::Hidden
@@ -178,11 +182,11 @@ fn mini_modes_row(private_mode: bool) -> MiniModesRow {
 /// genuinely fits. Used ONLY by the compact regime; the three-section regime
 /// renders metadata unconditionally (its Fill half is always far wider).
 fn mini_player_min_width(width: f32, layout: PlayerBarLayout, private_mode: bool) -> f32 {
-    let has_hamburger = theme::is_none_nav();
+    let has_hamburger = layout.app_menu;
     let show_sfx = width >= BREAKPOINT_HIDE_SFX_SLIDER;
     // Only reserve room for the controls actually rendered.
     let show_volume = theme::mini_player_show_volume();
-    let mode_w = match mini_modes_row(private_mode) {
+    let mode_w = match mini_modes_row(private_mode, has_hamburger) {
         MiniModesRow::All => mode_section_width(layout, has_hamburger),
         MiniModesRow::MenuOnly => super::sizes::TOOLBAR_BUTTON_SIZE,
         MiniModesRow::Hidden => 0.0,
@@ -222,15 +226,24 @@ pub(crate) fn show_mini_player_section(
     layout: PlayerBarLayout,
     private_mode: bool,
 ) -> bool {
-    use nokkvi_data::types::player_settings::TrackInfoDisplay;
-    theme::track_info_display() == TrackInfoDisplay::MiniPlayer
-        && width >= mini_player_min_width(width, layout, private_mode)
+    theme::is_mini_player() && width >= mini_player_min_width(width, layout, private_mode)
 }
 
-/// Volume change per scroll line (e.g. mouse wheel notch)
-const SCROLL_VOLUME_STEP_LINES: f32 = 0.01;
-/// Volume change per scroll pixel (e.g. trackpad smooth scrolling)
-const SCROLL_VOLUME_STEP_PIXELS: f32 = 0.001;
+/// Whether previous and next are lit: there is a queue or a station to skip
+/// through. Dimmed, they still send their message: with nothing queued, Next
+/// toasts "No next track" and Previous does nothing. The Now Playing card
+/// dims its own by the same rule.
+pub(crate) fn skip_buttons_lit(data: &PlayerBarViewData) -> bool {
+    data.has_queue || data.is_radio
+}
+
+/// The wheel anywhere on the player bar sets the volume, by the volume
+/// slider's own step ([`super::volume_slider::wheel_step`]). The Now Playing
+/// card wraps itself in the same message, so the wheel acts there exactly as
+/// on the bar.
+pub(crate) fn wheel_volume(delta: ScrollDelta) -> PlayerBarMessage {
+    PlayerBarMessage::ScrollVolume(super::volume_slider::wheel_step(delta))
+}
 
 /// Base player-bar height: 72 px in both modes (see
 /// `BASE_PLAYER_BAR_HEIGHT` rationale). Kept as a function so future
@@ -240,13 +253,21 @@ fn base_player_bar_height() -> f32 {
     BASE_PLAYER_BAR_HEIGHT
 }
 
+/// Height the metadata strip adds to the player bar in the strip modes that
+/// dock it there: the strip, the separator between it and the controls, and
+/// the bar's own top separator.
+pub(crate) const PLAYER_BAR_STRIP_EXTENT: f32 = 1.0 + INFO_STRIP_WITH_SEPARATOR;
+
 /// Dynamic player bar height. The `PlayerBar` / `PlayerBarAbove` strip modes
 /// add the strip chrome below / above the base row. `MiniPlayer` mode is
 /// TALLER than the base bar ([`MINI_PLAYER_BAR_HEIGHT`] = 78) — the capsule
 /// seek scrub is its own row (framed by 1 px separators) above the
 /// artwork-sized content row. This is regime-independent: both the wide
 /// three-section and the compact layouts are horizontal-only variations of
-/// the same 78 px bar. Every other mode uses the base 72 px.
+/// the same 78 px bar. Every other mode uses the base 72 px. While a pane
+/// of the layout draws the seek bar the mini player has no scrub row
+/// ([`MINI_SCRUB_EXTENT`] shorter); the other modes carry their seek bar in
+/// the control row, so their height holds.
 ///
 /// When the strip is on, the rendered widget tree is
 /// `column![top_separator(1), main_row(base), separator(1), strip]` below the
@@ -255,14 +276,174 @@ fn base_player_bar_height() -> f32 {
 /// separator between the strip and the controls, so the chrome math here must
 /// add 1 more px for the player-bar's own top separator.
 pub(crate) fn player_bar_height() -> f32 {
-    use nokkvi_data::types::player_settings::TrackInfoDisplay;
+    bar_height_with_strip(crate::theme::show_player_bar_strip())
+}
+
+/// The height [`player_bar_height`] answers for the bar docked, whether or
+/// not it is lifted right now (a lifted Standard bar carries the strip:
+/// `theme::player_bar_strip_edge`). The pane grid measures with this one, so
+/// whether the panes fit never depends on where the bar is drawn.
+pub(crate) fn docked_player_bar_height() -> f32 {
+    bar_height_with_strip(crate::theme::docked_player_bar_strip_edge().is_some())
+}
+
+/// The room the player bar takes from the content area right now: its
+/// height docked, none while it is lifted over a cover (Over the Cover,
+/// `theme::bar_lifted`). Everything that keeps room for the bar (the slot
+/// counts, the docked chrome a pane adds back, `chrome_rect`) reads this;
+/// what draws the bar reads [`player_bar_height`].
+pub(crate) fn player_bar_reserve() -> f32 {
+    if crate::theme::bar_lifted() {
+        0.0
+    } else {
+        player_bar_height()
+    }
+}
+
+/// The bar's height with or without the metadata strip on it.
+fn bar_height_with_strip(strip: bool) -> f32 {
     let base = base_player_bar_height();
-    if crate::theme::show_player_bar_strip() {
-        base + 1.0 + INFO_STRIP_WITH_SEPARATOR
-    } else if theme::track_info_display() == TrackInfoDisplay::MiniPlayer {
-        MINI_PLAYER_BAR_HEIGHT
+    if strip {
+        base + PLAYER_BAR_STRIP_EXTENT
+    } else if theme::is_mini_player() {
+        if theme::seek_in_pane() {
+            MINI_PLAYER_BAR_HEIGHT - MINI_SCRUB_EXTENT
+        } else {
+            MINI_PLAYER_BAR_HEIGHT
+        }
     } else {
         base
+    }
+}
+
+/// Room kept between the transport and the modes of a bar whose seek bar is
+/// in a pane, at the stage where the fold credit leaves the least.
+const SEEKLESS_GAP: f32 = 48.0;
+
+/// How much wider a bar whose seek bar is in a pane is folded as
+/// (`compute_layout(width + credit, ..)`): the least room the fold
+/// thresholds keep for the seek bar at any stage, less [`SEEKLESS_GAP`].
+/// The thresholds exist to leave the seek bar that room; with the seek bar
+/// gone they would fold modes into the kebab beside an empty stretch.
+///
+/// Stage `k` (`k` modes in the kebab) is at its tightest at
+/// `CULL_ENTER_WIDTHS[k]`, so a bar folded `credit` wider still fits its
+/// transport, modes and volume with the gap to spare at every stage. The
+/// MiniPlayer keeps no seek bar in its row and takes no credit.
+pub(crate) fn seekless_fold_credit(has_hamburger: bool) -> f32 {
+    if theme::is_mini_player() {
+        return 0.0;
+    }
+    let padding = if theme::is_rounded_for_player() {
+        24.0
+    } else {
+        12.0
+    };
+    CULL_ENTER_WIDTHS
+        .iter()
+        .enumerate()
+        .map(|(culled, &width)| {
+            let layout = PlayerBarLayout {
+                kebab_mode_count: culled as u8,
+                ..PlayerBarLayout::default()
+            };
+            let fixed = transport_section_width()
+                + mode_section_width(layout, has_hamburger)
+                + volume_section_width(width >= BREAKPOINT_HIDE_SFX_SLIDER)
+                + 3.0 * MAIN_ROW_INNER_GAP
+                + padding;
+            width - fixed
+        })
+        .fold(f32::INFINITY, f32::min)
+        .max(SEEKLESS_GAP)
+        - SEEKLESS_GAP
+}
+
+/// A time on the seek bar's clock: `m:ss`.
+pub(crate) fn clock(seconds: u32) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// The elapsed time and the duration as the seek bar's labels show them. A
+/// station has no length.
+pub(crate) fn seek_times(position: u32, duration: u32, is_radio: bool) -> (String, String) {
+    let duration = if is_radio {
+        "--:--".to_string()
+    } else {
+        clock(duration)
+    };
+    (clock(position), duration)
+}
+
+/// What the pane layout's Seek Bar panel draws from.
+pub(crate) struct SeekPanelData {
+    pub position: u32,
+    pub duration: u32,
+    /// Playing and not paused: the Waveform style's motion.
+    pub playing: bool,
+    pub is_radio: bool,
+    /// See [`PlayerBarViewData::seekable`].
+    pub seekable: bool,
+    /// See [`PlayerBarViewData::waveform`].
+    pub waveform: Option<std::sync::Arc<nokkvi_data::types::waveform::Waveform>>,
+}
+
+/// The seek bar as a pane's panel, `height` tall: the bar the player bar
+/// carries (the Seekbar Style in force, the same seek message), with the
+/// elapsed time and the duration as its labels, inside a Capsule and beside
+/// the track otherwise. The mini player's codec and bitrate caps stay with
+/// the mini player's own scrub.
+pub(crate) fn seek_bar_panel<'a>(
+    data: &SeekPanelData,
+    height: f32,
+) -> Element<'a, PlayerBarMessage> {
+    let (elapsed, length) = seek_times(data.position, data.duration, data.is_radio);
+    widgets::progress_bar::progress_bar(
+        data.position as f32,
+        data.duration as f32,
+        PlayerBarMessage::Seek,
+    )
+    .style(theme::active_seekbar_style())
+    .waveform(data.waveform.clone())
+    .is_playing(data.playing)
+    .time_labels(CapLabel::time_only(elapsed), CapLabel::time_only(length))
+    .hide_handle(!data.seekable)
+    .interactive(data.seekable)
+    .width(Length::Fill)
+    .height(height)
+    .boxed()
+}
+
+/// The narrowest the player bar is ever laid out because it was scaled up
+/// ([`pane_scale`]): room for the transport, a seek bar worth using, the
+/// modes' kebab, the app menu and the volume. Under the mode-cull range
+/// (`CULL_ENTER_WIDTHS`), so a bar scaled this far keeps its modes in the
+/// kebab, as any bar this narrow does.
+pub(crate) const PANE_SCALE_MIN_WIDTH: f32 = 560.0;
+
+/// The most a pane scales the player bar. The bar's menus are drawn at the
+/// bar's scale, and the modes' kebab holds every mode exactly when the scale
+/// is at its largest (the width ran out): at 2 that menu is about 620 px
+/// tall, which a window wide enough to get there still fits.
+pub(crate) const PANE_SCALE_MAX: f32 = 2.0;
+
+/// How many times its own size the player bar is drawn in a pane of its own
+/// whose body is `width` by `height`: as tall as the pane, while that still
+/// leaves the bar [`PANE_SCALE_MIN_WIDTH`] of its own pixels to lay out in.
+/// Never under 1: a pane smaller than the bar clips it, as before.
+///
+/// Every size in the bar is a constant, so in a tall pane it was a thin row
+/// in the middle. The bar is laid out `width / scale` wide and drawn through
+/// `widgets::scaled::Scaled`, which is why the width gates (the mode cull,
+/// the SFX slider, the mini player's sections) read that width.
+pub(crate) fn pane_scale(width: f32, height: f32) -> f32 {
+    let by_height = height / player_bar_height();
+    let by_width = width / PANE_SCALE_MIN_WIDTH;
+    let scale = by_height.min(by_width);
+    if scale.is_finite() {
+        scale.clamp(1.0, PANE_SCALE_MAX)
+    } else {
+        1.0
     }
 }
 
@@ -273,7 +454,7 @@ const BREAKPOINT_HIDE_SFX_SLIDER: f32 = 840.0;
 /// One of the mode toggles the player bar exposes. Used to tag a mode
 /// for cull-priority and in-kebab queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ModeId {
+pub enum ModeId {
     Lyrics,
     Visualizer,
     Crossfade,
@@ -284,6 +465,136 @@ pub(crate) enum ModeId {
     Consume,
     Shuffle,
     Repeat,
+}
+
+impl ModeId {
+    /// The key the mode is saved under (`player_bar_menu_modes` in
+    /// config.toml).
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Lyrics => "lyrics",
+            Self::Visualizer => "visualizer",
+            Self::Crossfade => "crossfade",
+            Self::BitPerfect => "bit_perfect",
+            Self::Sfx => "sfx",
+            Self::Eq => "eq",
+            Self::Autoplay => "autoplay",
+            Self::Consume => "consume",
+            Self::Shuffle => "shuffle",
+            Self::Repeat => "repeat",
+        }
+    }
+
+    /// The mode a saved key names; `None` for a key that names none.
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        CULL_ORDER.into_iter().find(|mode| mode.key() == key)
+    }
+
+    /// The mode's name on its Settings badge.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Lyrics => "Lyrics",
+            Self::Visualizer => "Visualizer",
+            Self::Crossfade => "Crossfade",
+            Self::BitPerfect => "Bit-Perfect",
+            Self::Sfx => "SFX",
+            Self::Eq => "EQ",
+            Self::Autoplay => "Autoplay",
+            Self::Consume => "Consume",
+            Self::Shuffle => "Shuffle",
+            Self::Repeat => "Repeat",
+        }
+    }
+
+    /// The key of the mode's Settings badge (on = the bar shows its button).
+    pub(crate) const fn setting_key(self) -> &'static str {
+        match self {
+            Self::Lyrics => "general.bar_mode_lyrics",
+            Self::Visualizer => "general.bar_mode_visualizer",
+            Self::Crossfade => "general.bar_mode_crossfade",
+            Self::BitPerfect => "general.bar_mode_bit_perfect",
+            Self::Sfx => "general.bar_mode_sfx",
+            Self::Eq => "general.bar_mode_eq",
+            Self::Autoplay => "general.bar_mode_autoplay",
+            Self::Consume => "general.bar_mode_consume",
+            Self::Shuffle => "general.bar_mode_shuffle",
+            Self::Repeat => "general.bar_mode_repeat",
+        }
+    }
+
+    /// The mode a Settings badge's key names.
+    pub(crate) fn from_setting_key(key: &str) -> Option<Self> {
+        CULL_ORDER
+            .into_iter()
+            .find(|mode| mode.setting_key() == key)
+    }
+}
+
+/// The modes whose buttons the user keeps in the bar's overflow menu only
+/// (`settings.player_bar_menu_modes`): there they still show their state
+/// and toggle. Empty by default; with all ten in it the bar carries the
+/// menu button alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct MenuModes(u16);
+
+impl MenuModes {
+    const fn bit(mode: ModeId) -> u16 {
+        1 << mode as u16
+    }
+
+    /// From saved keys; a key that names no mode is dropped.
+    pub(crate) fn from_keys(keys: &[String]) -> Self {
+        keys.iter()
+            .filter_map(|key| ModeId::from_key(key))
+            .fold(Self::default(), |set, mode| set.with(mode, true))
+    }
+
+    /// The keys to save, in the menu's own order.
+    pub(crate) fn keys(self) -> Vec<String> {
+        KEBAB_GROUPS
+            .iter()
+            .flat_map(|group| group.iter())
+            .filter(|mode| self.contains(**mode))
+            .map(|mode| mode.key().to_string())
+            .collect()
+    }
+
+    pub(crate) const fn contains(self, mode: ModeId) -> bool {
+        self.0 & Self::bit(mode) != 0
+    }
+
+    #[must_use]
+    pub(crate) const fn with(self, mode: ModeId, in_menu: bool) -> Self {
+        if in_menu {
+            Self(self.0 | Self::bit(mode))
+        } else {
+            Self(self.0 & !Self::bit(mode))
+        }
+    }
+
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// The modes kept in the menu for the bar `data` describes: the user's own
+/// (`menu`), less, with Show Active Mode Buttons on (`show_active`), the
+/// ones whose mode is on right now. Such a button comes back to the bar
+/// while its mode is on and leaves when it is turned off, as the SFX button
+/// always has. "On" is the descriptor's `active`, the one the button's fill
+/// and the menu's check box read, so the three cannot disagree.
+pub(crate) fn menu_modes_in_force(
+    data: &PlayerBarViewData,
+    menu: MenuModes,
+    show_active: bool,
+) -> MenuModes {
+    if !show_active {
+        return menu;
+    }
+    CULL_ORDER
+        .into_iter()
+        .filter(|mode| menu.contains(*mode) && mode_descriptor(*mode, data).active)
+        .fold(menu, |menu, mode| menu.with(mode, false))
 }
 
 /// How a mode's inline button looks.
@@ -552,7 +863,7 @@ fn mode_descriptor(mode: ModeId, data: &PlayerBarViewData) -> ModeDescriptor {
 /// Kebab display order: the queue-flow group, then the audio-output group
 /// (Lyrics trails it). A separator sits between the groups only when both
 /// hold folded-in modes, so it doesn't dangle while the kebab fills up.
-const KEBAB_GROUPS: [&[ModeId]; 2] = [
+pub(crate) const KEBAB_GROUPS: [&[ModeId]; 2] = [
     &[
         ModeId::Shuffle,
         ModeId::Repeat,
@@ -594,6 +905,56 @@ fn kebab_rows(
             .iter()
             .copied()
             .filter(|&mode| data.layout.is_in_kebab(mode))
+            .map(|mode| {
+                let d = mode_descriptor(mode, data);
+                mode_menu_item(d.kebab_label, d.active, d.message, d.enabled)
+            })
+            .peekable();
+        if items.peek().is_some() && !rows.is_empty() {
+            rows.push(mode_menu_separator());
+        }
+        rows.extend(items);
+    }
+    rows
+}
+
+/// What a row of the app menu sends from the player bar, or from the Now
+/// Playing card that stands in for it (Over the Cover).
+pub(crate) fn app_menu_message(
+    action: crate::widgets::hamburger_menu::MenuAction,
+) -> PlayerBarMessage {
+    use crate::widgets::hamburger_menu::MenuAction;
+    match action {
+        MenuAction::ToggleLightMode => PlayerBarMessage::ToggleLightMode,
+        MenuAction::SwitchAccount => PlayerBarMessage::SwitchAccount,
+        MenuAction::TogglePrivateMode => PlayerBarMessage::TogglePrivateMode,
+        MenuAction::OpenSettings => PlayerBarMessage::OpenSettings,
+        MenuAction::EditLayout => PlayerBarMessage::EditLayout,
+        MenuAction::About => PlayerBarMessage::About,
+        MenuAction::CloseToTray => PlayerBarMessage::CloseToTray,
+        MenuAction::Quit => PlayerBarMessage::Quit,
+    }
+}
+
+/// The Now Playing card's ellipsis menu (Over the Cover, style Card): every
+/// mode the card draws no button for, in [`KEBAB_GROUPS`] order, from the
+/// same [`mode_descriptor`] as the bar's kebab. The card draws shuffle and
+/// repeat itself unless `with_shuffle_repeat` (a narrow card folds them in
+/// here); every other mode is here at every width, whatever the bar's own
+/// mode buttons are set to show, because the card has no row of them.
+pub(crate) fn card_mode_rows(
+    data: &PlayerBarViewData,
+    with_shuffle_repeat: bool,
+) -> Vec<crate::widgets::player_modes_menu::ModeMenuRow<PlayerBarMessage>> {
+    use crate::widgets::player_modes_menu::{mode_menu_item, mode_menu_separator};
+    let mut rows = Vec::new();
+    for group in KEBAB_GROUPS {
+        let mut items = group
+            .iter()
+            .copied()
+            .filter(|&mode| {
+                with_shuffle_repeat || !matches!(mode, ModeId::Shuffle | ModeId::Repeat)
+            })
             .map(|mode| {
                 let d = mode_descriptor(mode, data);
                 mode_menu_item(d.kebab_label, d.active, d.message, d.enabled)
@@ -716,13 +1077,78 @@ pub struct PlayerBarLayout {
     /// subtree. NOT an input to `player_bar_height()` — the bar is 78 px in both
     /// regimes (a horizontal-only change), so chrome math stays regime-blind.
     pub wide_for_three_section: bool,
+    /// The modes the user keeps in the kebab only, whatever the width
+    /// ([`MenuModes`]). Not width-driven: the view-data site sets it from
+    /// the setting ([`Self::with_menu_modes`]) and [`compute_layout`]
+    /// carries it through.
+    pub(crate) menu_modes: MenuModes,
+    /// Whether the bar draws the app menu's button: only where no
+    /// navigation does. The top bar and the sidebar each carry it, and so
+    /// does a Navigation pane, so the bar has it under the None nav layout
+    /// while no such pane is on screen (`Nokkvi::bar_has_app_menu`, set at
+    /// the view-data site through [`Self::with_app_menu`]). Every "does the
+    /// bar hold the menu" question reads this (the button, the width the
+    /// mode section takes, the mini player's private-mode fallback), never
+    /// `theme::is_none_nav()`: a None layout with a Navigation pane once
+    /// drew the menu twice, a few pixels apart.
+    pub(crate) app_menu: bool,
 }
 
 impl PlayerBarLayout {
-    /// Whether the given mode is currently folded into the kebab menu.
+    /// The layout with or without the app menu's button on the bar.
+    #[must_use]
+    pub(crate) const fn with_app_menu(mut self, app_menu: bool) -> Self {
+        self.app_menu = app_menu;
+        self
+    }
+
+    /// The layout with the user's menu-only modes.
+    #[must_use]
+    pub(crate) const fn with_menu_modes(mut self, menu_modes: MenuModes) -> Self {
+        self.menu_modes = menu_modes;
+        self
+    }
+
+    /// How many of the modes the user shows the width folds into the kebab.
+    /// `kebab_mode_count` says how many of the ten buttons the width has no
+    /// room for; a mode the user keeps in the menu takes no room, so the
+    /// ones left fold only once THEY outnumber the room.
+    fn width_folded(self) -> usize {
+        let room = CULL_ORDER
+            .len()
+            .saturating_sub(self.kebab_mode_count as usize);
+        self.shown_mode_count().saturating_sub(room)
+    }
+
+    /// How many modes the user has not sent to the menu.
+    fn shown_mode_count(self) -> usize {
+        CULL_ORDER
+            .iter()
+            .filter(|mode| !self.menu_modes.contains(**mode))
+            .count()
+    }
+
+    /// How many mode buttons the bar keeps a place for in its row.
+    pub(crate) fn inline_mode_count(self) -> usize {
+        self.shown_mode_count() - self.width_folded()
+    }
+
+    /// Whether the bar carries the kebab: a mode is in it, by the user's
+    /// choice or for want of room.
+    pub(crate) fn has_kebab(self) -> bool {
+        !self.menu_modes.is_empty() || self.width_folded() > 0
+    }
+
+    /// Whether the given mode is in the kebab menu: the user keeps it
+    /// there, or the width folded it (the shown modes fold in
+    /// [`CULL_ORDER`]).
     pub(crate) fn is_in_kebab(self, mode: ModeId) -> bool {
-        let n = self.kebab_mode_count as usize;
-        CULL_ORDER.iter().take(n).any(|m| *m == mode)
+        self.menu_modes.contains(mode)
+            || CULL_ORDER
+                .iter()
+                .filter(|m| !self.menu_modes.contains(**m))
+                .take(self.width_folded())
+                .any(|m| *m == mode)
     }
 }
 
@@ -733,6 +1159,8 @@ pub(crate) fn compute_layout(width: f32, prev: PlayerBarLayout) -> PlayerBarLayo
     PlayerBarLayout {
         kebab_mode_count: update_kebab_count(width, prev.kebab_mode_count),
         wide_for_three_section: update_three_section(width, prev.wide_for_three_section),
+        menu_modes: prev.menu_modes,
+        app_menu: prev.app_menu,
     }
 }
 
@@ -790,8 +1218,7 @@ fn update_three_section(width: f32, prev: bool) -> bool {
 /// Applied at the view-data construction site so `compute_layout` stays
 /// width-only and mode-agnostic (and is not clobbered every resize).
 pub(crate) fn effective_player_bar_layout(base: PlayerBarLayout) -> PlayerBarLayout {
-    use nokkvi_data::types::player_settings::TrackInfoDisplay;
-    if theme::track_info_display() == TrackInfoDisplay::MiniPlayer {
+    if theme::is_mini_player() {
         PlayerBarLayout {
             kebab_mode_count: if base.wide_for_three_section {
                 base.kebab_mode_count
@@ -799,6 +1226,8 @@ pub(crate) fn effective_player_bar_layout(base: PlayerBarLayout) -> PlayerBarLay
                 CULL_ORDER.len() as u8
             },
             wide_for_three_section: base.wide_for_three_section,
+            menu_modes: base.menu_modes,
+            app_menu: base.app_menu,
         }
     } else {
         base
@@ -841,6 +1270,12 @@ pub(crate) struct PlayerBarViewData {
     pub bit_perfect_mode: nokkvi_data::types::player_settings::BitPerfectMode,
     pub visualization_mode: nokkvi_data::types::player_settings::VisualizationMode,
     pub window_width: f32,
+    /// Whether the bar draws the 1 px divider along its top: on an edge,
+    /// where it parts the bar from the content above. In a pane of its own
+    /// the bar is centred in the pane's height, and the divider floated
+    /// over the controls with nothing to part; its row stays, so the bar's
+    /// height is the same either way.
+    pub top_separator: bool,
     pub layout: PlayerBarLayout,
     pub is_light_mode: bool,
     /// Whether the hamburger lists Close to Tray (the tray icon is on).
@@ -927,6 +1362,8 @@ pub enum PlayerBarMessage {
     SwitchAccount,
     /// Turn private mode on or off (the app menu in the None layout).
     TogglePrivateMode,
+    /// The hamburger's "Edit Layout…": open the layout editor.
+    EditLayout,
     About,
     /// The hamburger's "Close to Tray": close the window to the tray.
     CloseToTray,
@@ -998,7 +1435,7 @@ fn mode_toggle_style(active: bool) -> impl Fn(&Theme, button::Status) -> button:
 }
 
 /// Build a tinted SVG element sized for an inline icon button.
-fn svg_icon(icon_path: &'static str, size: f32, color: Color) -> Svg<'static, Theme> {
+pub(crate) fn svg_icon(icon_path: &'static str, size: f32, color: Color) -> Svg<'static, Theme> {
     let svg_content = crate::embedded_svg::get_svg(icon_path);
     let handle = Handle::from_memory(svg_content.as_bytes());
     svg(handle)
@@ -1015,7 +1452,11 @@ fn svg_icon(icon_path: &'static str, size: f32, color: Color) -> Svg<'static, Th
 /// just above. We want a truly fixed-size container so the wrapping button
 /// reports `Shrink` and doesn't stretch when placed inside a non-Shrink
 /// (e.g. fixed-width section) parent.
-fn fixed_centered<'a, M: 'a>(child: Element<'a, M>, width: f32, height: f32) -> Element<'a, M> {
+pub(crate) fn fixed_centered<'a, M: 'a>(
+    child: Element<'a, M>,
+    width: f32,
+    height: f32,
+) -> Element<'a, M> {
     container(child)
         .width(Length::Fixed(width))
         .height(Length::Fixed(height))
@@ -1413,8 +1854,7 @@ pub(crate) fn player_bar<'a>(
     info_strip: Option<PlayerBarStrip<'a>>,
 ) -> Element<'a, PlayerBarMessage> {
     // Player controls with SVG icons
-    let has_queue = data.has_queue && !data.is_radio;
-    let controls_active = has_queue || data.is_radio;
+    let controls_active = skip_buttons_lit(data);
     let playback_playing = data.playback_playing;
     let playback_paused = data.playback_paused;
 
@@ -1471,29 +1911,20 @@ pub(crate) fn player_bar<'a>(
     let duration = data.playback_duration as f32;
     let position = data.playback_position as f32;
 
-    let pos_str = format!(
-        "{}:{:02}",
-        position.floor() as u32 / 60,
-        position.floor() as u32 % 60
+    let (pos_str, dur_str) = seek_times(
+        data.playback_position,
+        data.playback_duration,
+        data.is_radio,
     );
-
-    let dur_str = if data.is_radio {
-        "--:--".to_string()
-    } else {
-        format!(
-            "{}:{:02}",
-            duration.floor() as u32 / 60,
-            duration.floor() as u32 % 60
-        )
-    };
+    // A pane of the layout draws the seek bar: this bar carries none.
+    let seek_on_bar = !theme::seek_in_pane();
 
     // The inline progress row used by every mode EXCEPT MiniPlayer, in the
     // normal bar's Seekbar Style. MiniPlayer instead runs a full-width scrub
     // row across the top (built in the assembly below). Radio and a live
     // transcode are non-seekable, so they hide the handle and disable
     // interaction.
-    use nokkvi_data::types::player_settings::TrackInfoDisplay;
-    let is_mini_player_mode = theme::track_info_display() == TrackInfoDisplay::MiniPlayer;
+    let is_mini_player_mode = theme::is_mini_player();
 
     let bar_style = theme::seekbar_style();
     let seek_bar = widgets::progress_bar::progress_bar(position, duration, PlayerBarMessage::Seek)
@@ -1504,7 +1935,14 @@ pub(crate) fn player_bar<'a>(
         .interactive(data.seekable)
         .width(Length::Fill);
 
-    let progress_row: Element<'_, PlayerBarMessage> = if bar_style.times_inside() {
+    let progress_row: Element<'_, PlayerBarMessage> = if !seek_on_bar {
+        // The stretch the seek bar had, so the modes and the volume keep
+        // the row's far end.
+        iced::widget::Space::new()
+            .width(Length::Fill)
+            .height(Length::Fixed(CONTROL_ROW_HEIGHT))
+            .boxed()
+    } else if bar_style.times_inside() {
         // Capsule: the times ride inside the block, so it takes the whole row.
         container(
             seek_bar
@@ -1555,8 +1993,8 @@ pub(crate) fn player_bar<'a>(
     // Both come from `mode_descriptor`, so a mode's label, message and
     // active / enabled state can't differ between the two.
     let layout = data.layout;
-    let menu_only =
-        is_mini_player_mode && mini_modes_row(data.private_mode) == MiniModesRow::MenuOnly;
+    let menu_only = is_mini_player_mode
+        && mini_modes_row(data.private_mode, data.layout.app_menu) == MiniModesRow::MenuOnly;
     let mut mode_toggles_row = iced::widget::Row::new().spacing(4);
     if !menu_only {
         for mode in inline_modes(data) {
@@ -1564,7 +2002,7 @@ pub(crate) fn player_bar<'a>(
         }
     }
 
-    if layout.kebab_mode_count > 0 && !menu_only {
+    if layout.has_kebab() && !menu_only {
         use crate::widgets::player_modes_menu::PlayerModesMenu;
         let kebab_rows = kebab_rows(data);
         mode_toggles_row = mode_toggles_row.push(Element::from(
@@ -1582,23 +2020,16 @@ pub(crate) fn player_bar<'a>(
         ));
     }
 
-    // Application menu — only visible in NavLayout::None (no nav chrome of
-    // any kind). Top has the hamburger in the top nav bar; Side has it in
-    // the side nav column.
-    if crate::theme::is_none_nav() {
-        use crate::widgets::hamburger_menu::{HamburgerMenu, MenuAction};
+    // Application menu: only where no navigation draws it
+    // (`PlayerBarLayout::app_menu`). Top has the hamburger in the top nav bar,
+    // Side has it in the side nav column, and a Navigation pane has it among
+    // its items.
+    if data.layout.app_menu {
+        use crate::widgets::hamburger_menu::HamburgerMenu;
         let is_light = data.is_light_mode;
         let hamburger_open = data.hamburger_open;
         let hamburger = HamburgerMenu::new(
-            |action| match action {
-                MenuAction::ToggleLightMode => PlayerBarMessage::ToggleLightMode,
-                MenuAction::SwitchAccount => PlayerBarMessage::SwitchAccount,
-                MenuAction::TogglePrivateMode => PlayerBarMessage::TogglePrivateMode,
-                MenuAction::OpenSettings => PlayerBarMessage::OpenSettings,
-                MenuAction::About => PlayerBarMessage::About,
-                MenuAction::CloseToTray => PlayerBarMessage::CloseToTray,
-                MenuAction::Quit => PlayerBarMessage::Quit,
-            },
+            app_menu_message,
             |open| {
                 PlayerBarMessage::SetOpenMenu(
                     open.then_some(crate::app_message::OpenMenu::Hamburger),
@@ -1709,7 +2140,7 @@ pub(crate) fn player_bar<'a>(
     // the is_mini_player_mode arm below builds either the three-section row
     // [metadata | centered transports | modes+volume] or the compact
     // single-cluster row from them (no Length::Fixed section wrappers).
-    let has_hamburger = crate::theme::is_none_nav();
+    let has_hamburger = data.layout.app_menu;
 
     let mut main_row = iced::widget::Row::<Element<'_, _>>::new()
         .spacing(MAIN_ROW_INNER_GAP)
@@ -1742,26 +2173,29 @@ pub(crate) fn player_bar<'a>(
         // codec + bitrate in beside the times (e.g. `3:40 · FLAC 44.1kHz` /
         // `1411kbps · 8:00`) for parity with the other strip modes — see
         // `capsule_scrub_labels`.
-        let (cap_left, cap_right) = capsule_scrub_labels(
-            &pos_str,
-            &dur_str,
-            &data.format_suffix,
-            data.sample_rate as f32 / 1000.0,
-            data.bitrate,
-            theme::strip_show_format_info(),
-            data.bit_perfect_status,
-            data.bit_perfect_holder.as_deref(),
-        );
-        let scrub = widgets::progress_bar::progress_bar(position, duration, PlayerBarMessage::Seek)
-            .style(theme::mini_player_seekbar_style())
-            .waveform(data.waveform.clone())
-            .is_playing(data.playback_playing && !data.playback_paused)
-            .time_labels(cap_left, cap_right)
-            // Radio and a live transcode are non-seekable.
-            .hide_handle(!data.seekable)
-            .interactive(data.seekable)
-            .width(Length::Fill)
-            .height(MINI_SCRUB_HEIGHT);
+        // No scrub row while a pane of the layout draws the seek bar.
+        let scrub = seek_on_bar.then(|| {
+            let (cap_left, cap_right) = capsule_scrub_labels(
+                &pos_str,
+                &dur_str,
+                &data.format_suffix,
+                data.sample_rate as f32 / 1000.0,
+                data.bitrate,
+                theme::strip_show_format_info(),
+                data.bit_perfect_status,
+                data.bit_perfect_holder.as_deref(),
+            );
+            widgets::progress_bar::progress_bar(position, duration, PlayerBarMessage::Seek)
+                .style(theme::mini_player_seekbar_style())
+                .waveform(data.waveform.clone())
+                .is_playing(data.playback_playing && !data.playback_paused)
+                .time_labels(cap_left, cap_right)
+                // Radio and a live transcode are non-seekable.
+                .hide_handle(!data.seekable)
+                .interactive(data.seekable)
+                .width(Length::Fill)
+                .height(MINI_SCRUB_HEIGHT)
+        });
 
         // Transports are shared by both regimes: a raw container with NO width
         // wrapper so it sizes to its content. In the WIDE regime the two equal
@@ -1786,7 +2220,8 @@ pub(crate) fn player_bar<'a>(
                     .boxed(),
             );
             main_row = main_row.push(transports_section.boxed());
-            let show_modes = mini_modes_row(data.private_mode) != MiniModesRow::Hidden;
+            let show_modes =
+                mini_modes_row(data.private_mode, data.layout.app_menu) != MiniModesRow::Hidden;
             let show_volume = theme::mini_player_show_volume();
             if show_modes || show_volume {
                 // Right cluster: modes then volume (volume pinned far right,
@@ -1853,7 +2288,8 @@ pub(crate) fn player_bar<'a>(
             // control in BOTH regimes (matches the wide [modes | volume] cluster),
             // instead of swapping past the kebab when the layout collapses. The
             // divider shows only when at least one trailing control is visible.
-            let show_modes = mini_modes_row(data.private_mode) != MiniModesRow::Hidden;
+            let show_modes =
+                mini_modes_row(data.private_mode, data.layout.app_menu) != MiniModesRow::Hidden;
             let show_volume = theme::mini_player_show_volume();
             if show_modes || show_volume {
                 main_row = main_row.push(divider.boxed());
@@ -1871,7 +2307,12 @@ pub(crate) fn player_bar<'a>(
         // divider color — matching the separator language elsewhere.
         let scrub_separator = || hairline(Length::Fill, Length::Fixed(SCRUB_SEPARATOR_HEIGHT));
 
-        column![scrub_separator(), scrub, scrub_separator(), main_row]
+        let mut rows =
+            iced::widget::Column::<Element<'_, PlayerBarMessage>>::new().push(scrub_separator());
+        if let Some(scrub) = scrub {
+            rows = rows.push(scrub.boxed()).push(scrub_separator());
+        }
+        rows.push(main_row.boxed())
             .width(Length::Fill)
             .height(Length::Fill)
             .boxed()
@@ -1927,8 +2368,14 @@ pub(crate) fn player_bar<'a>(
             .style(theme::container_bg0_hard)
             .boxed()
     } else {
-        let top_separator: Element<'_, PlayerBarMessage> =
-            hairline(Length::Fill, Length::Fixed(1.0));
+        let top_separator: Element<'_, PlayerBarMessage> = if data.top_separator {
+            hairline(Length::Fill, Length::Fixed(1.0))
+        } else {
+            iced::widget::Space::new()
+                .width(Length::Fill)
+                .height(Length::Fixed(1.0))
+                .boxed()
+        };
         column![
             top_separator,
             container(main_content)
@@ -1943,15 +2390,7 @@ pub(crate) fn player_bar<'a>(
     // Wrapped in a mouse_area so scrolling anywhere on the bar adjusts volume.
     let bar = container(bar_body).height(Length::Fixed(player_bar_height()));
 
-    mouse_area(bar)
-        .on_scroll(|delta| {
-            let y = match delta {
-                ScrollDelta::Lines { y, .. } => y * SCROLL_VOLUME_STEP_LINES,
-                ScrollDelta::Pixels { y, .. } => y * SCROLL_VOLUME_STEP_PIXELS,
-            };
-            PlayerBarMessage::ScrollVolume(y)
-        })
-        .boxed()
+    mouse_area(bar).on_scroll(wheel_volume).boxed()
 }
 
 #[cfg(test)]
@@ -1962,16 +2401,60 @@ mod player_bar_height_tests {
         super::track_info_strip::STRIP_HEIGHT_WITH_SEPARATOR, BASE_PLAYER_BAR_HEIGHT,
         player_bar_height,
     };
-    use crate::theme::{THEME_MODE_LOCK, set_track_info_display, track_info_display};
+    use crate::theme::{THEME_MODE_LOCK, set_strip_or_mini, track_info_display};
+
+    /// A bar in a pane of its own grows to the pane's height while it keeps
+    /// room to lay out in, and never shrinks.
+    #[test]
+    fn a_pane_scales_the_bar_by_its_height_until_the_width_runs_out() {
+        use super::{PANE_SCALE_MAX, PANE_SCALE_MIN_WIDTH, pane_scale};
+        let _guard = THEME_MODE_LOCK.lock();
+        let saved = track_info_display();
+        set_strip_or_mini(TrackInfoDisplay::Off);
+        let bar = player_bar_height();
+        // The pane's height decides while the width has room.
+        let wide = pane_scale(2000.0, bar * 1.5);
+        // The width decides in a tall, narrower pane: the bar keeps
+        // `PANE_SCALE_MIN_WIDTH` of its own pixels.
+        let narrow = pane_scale(PANE_SCALE_MIN_WIDTH * 1.25, bar * 4.0);
+        // A pane smaller than the bar, either way, leaves it at its size.
+        let short = pane_scale(2000.0, bar * 0.5);
+        let thin = pane_scale(PANE_SCALE_MIN_WIDTH * 0.5, bar * 4.0);
+        let huge = pane_scale(10_000.0, 10_000.0);
+        let none = pane_scale(0.0, 0.0);
+        set_strip_or_mini(saved);
+        assert!((wide - 1.5).abs() < 1e-4, "{wide}");
+        assert!((narrow - 1.25).abs() < 1e-4, "{narrow}");
+        assert_eq!(short, 1.0);
+        assert_eq!(thin, 1.0);
+        assert_eq!(huge, PANE_SCALE_MAX);
+        assert_eq!(none, 1.0);
+    }
+
+    /// A taller bar (the strip docked in it) scales less in the same pane.
+    #[test]
+    fn a_bar_with_the_strip_scales_by_its_own_height() {
+        use super::pane_scale;
+        let _guard = THEME_MODE_LOCK.lock();
+        let saved = track_info_display();
+        set_strip_or_mini(TrackInfoDisplay::Off);
+        let plain = pane_scale(4000.0, 120.0);
+        set_strip_or_mini(TrackInfoDisplay::PlayerBar);
+        let with_strip = pane_scale(4000.0, 120.0);
+        let height = player_bar_height();
+        set_strip_or_mini(saved);
+        assert!(with_strip < plain, "{with_strip} < {plain}");
+        assert!((with_strip - 120.0 / height).abs() < 1e-4);
+    }
 
     /// Player bar with no strip reports just the base 72 px footprint.
     #[test]
     fn player_bar_height_without_strip_is_base() {
         let _guard = THEME_MODE_LOCK.lock();
         let saved = track_info_display();
-        set_track_info_display(TrackInfoDisplay::Off);
+        set_strip_or_mini(TrackInfoDisplay::Off);
         let got = player_bar_height();
-        set_track_info_display(saved);
+        set_strip_or_mini(saved);
         assert!(
             (got - BASE_PLAYER_BAR_HEIGHT).abs() < f32::EPSILON,
             "strip-off height drifted: got {got}, expected {BASE_PLAYER_BAR_HEIGHT}",
@@ -1986,9 +2469,9 @@ mod player_bar_height_tests {
     fn player_bar_height_with_strip_includes_top_separator_and_strip_separator() {
         let _guard = THEME_MODE_LOCK.lock();
         let saved = track_info_display();
-        set_track_info_display(TrackInfoDisplay::PlayerBar);
+        set_strip_or_mini(TrackInfoDisplay::PlayerBar);
         let got = player_bar_height();
-        set_track_info_display(saved);
+        set_strip_or_mini(saved);
         let expected = BASE_PLAYER_BAR_HEIGHT + 1.0 + STRIP_HEIGHT_WITH_SEPARATOR;
         assert!(
             (got - expected).abs() < f32::EPSILON,
@@ -1999,14 +2482,14 @@ mod player_bar_height_tests {
 
 #[cfg(test)]
 mod mini_player_layout_tests {
-    use nokkvi_data::types::player_settings::{NavLayout, TrackInfoDisplay};
+    use nokkvi_data::types::player_settings::TrackInfoDisplay;
 
     use super::{
         CULL_ORDER, MINI_PLAYER_BAR_HEIGHT, MiniModesRow, PlayerBarLayout,
         effective_player_bar_layout, mini_modes_row, mini_player_min_width, player_bar_height,
         show_mini_player_section,
     };
-    use crate::theme::{THEME_MODE_LOCK, set_track_info_display, track_info_display};
+    use crate::theme::{THEME_MODE_LOCK, set_strip_or_mini, track_info_display};
 
     fn layout(kebab: u8) -> PlayerBarLayout {
         layout_w(kebab, false)
@@ -2016,6 +2499,7 @@ mod mini_player_layout_tests {
         PlayerBarLayout {
             kebab_mode_count: kebab,
             wide_for_three_section: wide,
+            ..PlayerBarLayout::default()
         }
     }
 
@@ -2023,17 +2507,52 @@ mod mini_player_layout_tests {
     /// MiniPlayer mode and the base height otherwise. The capsule scrub is a
     /// real layout row, so MiniPlayer is TALLER than the base bar — the chrome /
     /// slot-list / visualizer math keys off this, so the difference must hold.
+    /// The mini player is the bar's own style now, so the strip can have a
+    /// place of its own beside it: a place on the bar is not drawn (the mini
+    /// player names the song itself, and its height holds), and a place in
+    /// the top chrome is.
+    #[test]
+    fn the_mini_player_carries_no_strip_and_leaves_the_top_strip_alone() {
+        use nokkvi_data::types::player_settings::PlayerBarStyle;
+
+        use crate::theme::{
+            set_player_bar_style, set_track_info_display, show_player_bar_strip, top_strip_row_mode,
+        };
+        let _guard = THEME_MODE_LOCK.lock();
+        let saved = track_info_display();
+
+        set_strip_or_mini(TrackInfoDisplay::MiniPlayer);
+        let mini_h = player_bar_height();
+        set_player_bar_style(PlayerBarStyle::MiniPlayer);
+        set_track_info_display(TrackInfoDisplay::PlayerBarAbove);
+        let (on_bar, with_bar_place) = (show_player_bar_strip(), player_bar_height());
+        set_track_info_display(TrackInfoDisplay::TopBarUnder);
+        let (in_top_chrome, with_top_place, still_mini) = (
+            top_strip_row_mode(crate::theme::is_top_nav()),
+            player_bar_height(),
+            crate::theme::is_mini_player(),
+        );
+
+        set_strip_or_mini(saved);
+
+        assert!(!on_bar, "the mini player carries no strip");
+        assert!((with_bar_place - mini_h).abs() < f32::EPSILON);
+        assert!(in_top_chrome, "the strip keeps its place in the top chrome");
+        assert!(still_mini);
+        assert!((with_top_place - mini_h).abs() < f32::EPSILON);
+    }
+
     #[test]
     fn player_bar_height_is_capsule_height_in_mini_player() {
         let _guard = THEME_MODE_LOCK.lock();
         let saved = track_info_display();
 
-        set_track_info_display(TrackInfoDisplay::MiniPlayer);
+        set_strip_or_mini(TrackInfoDisplay::MiniPlayer);
         let mini_h = player_bar_height();
-        set_track_info_display(TrackInfoDisplay::Off);
+        set_strip_or_mini(TrackInfoDisplay::Off);
         let base_h = player_bar_height();
 
-        set_track_info_display(saved);
+        set_strip_or_mini(saved);
 
         assert_eq!(mini_h, MINI_PLAYER_BAR_HEIGHT);
         assert!(
@@ -2049,13 +2568,13 @@ mod mini_player_layout_tests {
         let _guard = THEME_MODE_LOCK.lock();
         let saved = track_info_display();
 
-        set_track_info_display(TrackInfoDisplay::MiniPlayer);
+        set_strip_or_mini(TrackInfoDisplay::MiniPlayer);
         let compact = effective_player_bar_layout(layout_w(0, false));
 
-        set_track_info_display(TrackInfoDisplay::PlayerBar);
+        set_strip_or_mini(TrackInfoDisplay::PlayerBar);
         let other = effective_player_bar_layout(layout_w(3, false));
 
-        set_track_info_display(saved);
+        set_strip_or_mini(saved);
 
         assert_eq!(
             compact.kebab_mode_count,
@@ -2077,11 +2596,11 @@ mod mini_player_layout_tests {
         let _guard = THEME_MODE_LOCK.lock();
         let saved = track_info_display();
 
-        set_track_info_display(TrackInfoDisplay::MiniPlayer);
+        set_strip_or_mini(TrackInfoDisplay::MiniPlayer);
         let all_inline = effective_player_bar_layout(layout_w(0, true));
         let some_culled = effective_player_bar_layout(layout_w(2, true));
 
-        set_track_info_display(saved);
+        set_strip_or_mini(saved);
 
         assert_eq!(
             all_inline.kebab_mode_count, 0,
@@ -2101,11 +2620,11 @@ mod mini_player_layout_tests {
         let _guard = THEME_MODE_LOCK.lock();
         let saved = track_info_display();
 
-        set_track_info_display(TrackInfoDisplay::MiniPlayer);
+        set_strip_or_mini(TrackInfoDisplay::MiniPlayer);
         let wide = effective_player_bar_layout(layout_w(0, true));
         let compact = effective_player_bar_layout(layout_w(0, false));
 
-        set_track_info_display(saved);
+        set_strip_or_mini(saved);
 
         assert!(wide.wide_for_three_section);
         assert!(!compact.wide_for_three_section);
@@ -2123,7 +2642,7 @@ mod mini_player_layout_tests {
             TrackInfoDisplay::PlayerBar,
             TrackInfoDisplay::TopBar,
         ] {
-            set_track_info_display(mode);
+            set_strip_or_mini(mode);
             assert_eq!(
                 effective_player_bar_layout(layout_w(3, true)),
                 layout_w(3, true),
@@ -2136,7 +2655,7 @@ mod mini_player_layout_tests {
             );
         }
 
-        set_track_info_display(saved);
+        set_strip_or_mini(saved);
     }
 
     /// The metadata section shows at generous widths and hides only when it can
@@ -2146,14 +2665,14 @@ mod mini_player_layout_tests {
         let _guard = THEME_MODE_LOCK.lock();
         let saved = track_info_display();
 
-        set_track_info_display(TrackInfoDisplay::MiniPlayer);
+        set_strip_or_mini(TrackInfoDisplay::MiniPlayer);
         let wide = show_mini_player_section(4000.0, layout(7), false);
         let narrow = show_mini_player_section(120.0, layout(7), false);
 
-        set_track_info_display(TrackInfoDisplay::Off);
+        set_strip_or_mini(TrackInfoDisplay::Off);
         let off = show_mini_player_section(4000.0, layout(7), false);
 
-        set_track_info_display(saved);
+        set_strip_or_mini(saved);
 
         assert!(wide, "metadata should show when there is ample width");
         assert!(
@@ -2163,30 +2682,33 @@ mod mini_player_layout_tests {
         assert!(!off, "metadata only renders in MiniPlayer mode");
     }
 
-    /// With the modes hidden and no nav bar the app menu goes with them, and
-    /// with it the only sign that private mode is on, so it stays while it is.
+    /// With the modes hidden, a bar that holds the app menu (no navigation
+    /// draws it) loses the menu with them, and with it the only sign that
+    /// private mode is on, so it stays while it is.
     #[test]
     fn private_mode_keeps_the_app_menu_in_a_bare_mini_player() {
         let _guard = THEME_MODE_LOCK.lock();
         let saved_m = crate::theme::mini_player_show_modes();
-        let saved_nav = crate::theme::nav_layout();
+        let with_menu_button = layout(0).with_app_menu(true);
 
-        crate::theme::set_nav_layout(NavLayout::None);
         crate::theme::set_mini_player_show_modes(true);
-        let shown = (mini_modes_row(false), mini_modes_row(true));
+        let shown = (mini_modes_row(false, true), mini_modes_row(true, true));
         crate::theme::set_mini_player_show_modes(false);
-        let hidden = (mini_modes_row(false), mini_modes_row(true));
-        let bare = mini_player_min_width(500.0, layout(0), false);
-        let with_menu = mini_player_min_width(500.0, layout(0), true);
-        crate::theme::set_nav_layout(NavLayout::Top);
-        let top = mini_modes_row(true);
+        let hidden = (mini_modes_row(false, true), mini_modes_row(true, true));
+        let bare = mini_player_min_width(500.0, with_menu_button, false);
+        let with_menu = mini_player_min_width(500.0, with_menu_button, true);
+        // A navigation that draws the menu (a bar, a Navigation pane).
+        let elsewhere = mini_modes_row(true, false);
 
         crate::theme::set_mini_player_show_modes(saved_m);
-        crate::theme::set_nav_layout(saved_nav);
 
         assert_eq!(shown, (MiniModesRow::All, MiniModesRow::All));
         assert_eq!(hidden, (MiniModesRow::Hidden, MiniModesRow::MenuOnly));
-        assert_eq!(top, MiniModesRow::Hidden, "the top bar has the menu");
+        assert_eq!(
+            elsewhere,
+            MiniModesRow::Hidden,
+            "the navigation has the menu"
+        );
         assert_eq!(with_menu - bare, crate::widgets::sizes::TOOLBAR_BUTTON_SIZE);
     }
 
@@ -2284,6 +2806,7 @@ mod section_width_tests {
         PlayerBarLayout {
             kebab_mode_count: kebab,
             wide_for_three_section: false,
+            ..PlayerBarLayout::default()
         }
     }
 
@@ -2351,8 +2874,10 @@ mod section_width_tests {
 #[cfg(test)]
 mod layout_tests {
     use super::{
-        CULL_ENTER_WIDTHS, CULL_HYSTERESIS_PX, CULL_ORDER, MINI_THREE_SECTION_ENTER,
-        MINI_THREE_SECTION_EXIT, ModeId, PlayerBarLayout, compute_layout,
+        BREAKPOINT_HIDE_SFX_SLIDER, CULL_ENTER_WIDTHS, CULL_HYSTERESIS_PX, CULL_ORDER,
+        MAIN_ROW_INNER_GAP, MINI_THREE_SECTION_ENTER, MINI_THREE_SECTION_EXIT, ModeId,
+        PlayerBarLayout, compute_layout, mode_section_width, seek_times, seekless_fold_credit,
+        transport_section_width, volume_section_width,
     };
 
     fn empty() -> PlayerBarLayout {
@@ -2367,6 +2892,7 @@ mod layout_tests {
         PlayerBarLayout {
             kebab_mode_count: count,
             wide_for_three_section: wide,
+            ..PlayerBarLayout::default()
         }
     }
 
@@ -2377,6 +2903,48 @@ mod layout_tests {
         // Above every threshold: no culling.
         let result = compute_layout(CULL_ENTER_WIDTHS[0] + 1.0, empty());
         assert_eq!(result.kebab_mode_count, 0);
+    }
+
+    #[test]
+    fn a_bar_folded_with_the_seekless_credit_still_fits_its_sections() {
+        let _guard = crate::theme::THEME_MODE_LOCK.lock();
+        let padding = if crate::theme::is_rounded_for_player() {
+            24.0
+        } else {
+            12.0
+        };
+        // With the app menu's button on the bar and without it.
+        for app_menu in [false, true] {
+            let credit = seekless_fold_credit(app_menu);
+            assert!(credit > 100.0, "the thresholds keep the seek bar real room");
+            // Every width down to where all ten modes are in the kebab.
+            let mut width = CULL_ENTER_WIDTHS[0] + 200.0;
+            let floor = CULL_ENTER_WIDTHS[CULL_ENTER_WIDTHS.len() - 1] - credit;
+            while width >= floor {
+                let layout = compute_layout(width + credit, empty());
+                let fixed = transport_section_width()
+                    + mode_section_width(layout, app_menu)
+                    + volume_section_width(width >= BREAKPOINT_HIDE_SFX_SLIDER)
+                    + 3.0 * MAIN_ROW_INNER_GAP
+                    + padding;
+                assert!(
+                    fixed <= width,
+                    "at {width} px the sections need {fixed} px with {} modes folded",
+                    layout.kebab_mode_count
+                );
+                width -= 1.0;
+            }
+        }
+    }
+
+    #[test]
+    fn the_seek_times_read_as_minutes_and_seconds() {
+        assert_eq!(
+            seek_times(65, 3725, false),
+            ("1:05".to_string(), "62:05".to_string())
+        );
+        // A station has no length.
+        assert_eq!(seek_times(5, 0, true).1, "--:--");
     }
 
     #[test]
@@ -2668,7 +3236,7 @@ mod layout_tests {
 }
 
 #[cfg(test)]
-mod mode_descriptor_tests {
+pub(crate) mod mode_descriptor_tests {
     use nokkvi_data::types::player_settings::VisualizationMode;
 
     use super::{
@@ -2679,8 +3247,9 @@ mod mode_descriptor_tests {
     const BP_OFF: crate::state::BitPerfectStatus = crate::state::BitPerfectStatus::Off;
 
     /// Baseline view data with every mode toggled off / neutral. Individual
-    /// tests flip just the fields they exercise.
-    fn sample_data() -> PlayerBarViewData {
+    /// tests flip just the fields they exercise (the Now Playing card's
+    /// tests draw the card from it too).
+    pub(crate) fn sample_data() -> PlayerBarViewData {
         PlayerBarViewData {
             playback_position: 0,
             playback_duration: 0,
@@ -2704,6 +3273,7 @@ mod mode_descriptor_tests {
             bit_perfect_mode: nokkvi_data::types::player_settings::BitPerfectMode::Off,
             visualization_mode: VisualizationMode::Off,
             window_width: 1200.0,
+            top_separator: true,
             layout: PlayerBarLayout::default(),
             is_light_mode: false,
             show_close_to_tray: false,
@@ -2963,6 +3533,8 @@ mod mode_descriptor_tests {
             assert_eq!(d.face, ModeFace::Icon(icon), "icon for {mode:?}");
             assert_eq!(d.tooltip, label, "tooltip for {mode:?}");
             assert_eq!(d.kebab_label, label, "kebab_label for {mode:?}");
+            // The Visualizer pane's menu lists the modes under the same names.
+            assert_eq!(label, format!("Visualizer: {}", mode.label()));
             assert!(matches!(d.message, PlayerBarMessage::CycleVisualization));
         }
     }
@@ -3064,6 +3636,44 @@ mod mode_descriptor_tests {
             .collect()
     }
 
+    /// The Now Playing card's ellipsis lists every mode the card draws no
+    /// button for, at any bar layout (the card has no mode row): all but
+    /// shuffle and repeat, and those too on a narrow card.
+    #[test]
+    fn the_cards_menu_lists_every_mode_it_draws_no_button_for() {
+        use crate::widgets::player_modes_menu::ModeMenuRow;
+        let labels = |rows: Vec<ModeMenuRow<PlayerBarMessage>>| -> Vec<Option<String>> {
+            rows.into_iter()
+                .map(|row| match row {
+                    ModeMenuRow::Item(item) => Some(item.label),
+                    ModeMenuRow::Separator => None,
+                })
+                .collect()
+        };
+        // A wide bar with no mode folded into its own kebab.
+        let mut data = sample_data();
+        data.layout = layout_with_kebab(0);
+        let wide = labels(super::card_mode_rows(&data, false));
+        assert_eq!(
+            wide,
+            [
+                Some("Consume: Off".to_string()),
+                Some("Autoplay: Off".into()),
+                None,
+                Some("Crossfade: Off".into()),
+                Some("Bit-Perfect: Off".into()),
+                Some("Equalizer: Off".into()),
+                Some("Visualizer: Off".into()),
+                Some("UI Sound Effects: Off".into()),
+                Some("Lyrics: Off".into()),
+            ]
+        );
+        let narrow = labels(super::card_mode_rows(&data, true));
+        assert_eq!(narrow.len(), wide.len() + 2);
+        assert_eq!(narrow[0].as_deref(), Some("Shuffle: Off"));
+        assert_eq!(narrow[1].as_deref(), Some("Repeat: Off"));
+    }
+
     /// The kebab's display order is a second hand-kept list beside
     /// `CULL_ORDER`; a mode missing from it would vanish once folded in.
     #[test]
@@ -3079,6 +3689,124 @@ mod mode_descriptor_tests {
                 1,
                 "{mode:?} must sit in exactly one kebab group",
             );
+        }
+    }
+
+    fn menu_modes(modes: &[ModeId]) -> super::MenuModes {
+        modes.iter().fold(super::MenuModes::default(), |set, mode| {
+            set.with(*mode, true)
+        })
+    }
+
+    #[test]
+    fn a_mode_kept_in_the_menu_is_in_the_kebab_at_any_width() {
+        // A bar with room for all ten, two of them sent to the menu.
+        let layout =
+            layout_with_kebab(0).with_menu_modes(menu_modes(&[ModeId::Lyrics, ModeId::Eq]));
+        assert!(layout.has_kebab());
+        assert!(layout.is_in_kebab(ModeId::Lyrics));
+        assert!(layout.is_in_kebab(ModeId::Eq));
+        assert_eq!(layout.inline_mode_count(), 8);
+        for mode in CULL_ORDER {
+            if !matches!(mode, ModeId::Lyrics | ModeId::Eq) {
+                assert!(!layout.is_in_kebab(mode), "{mode:?} has room and is shown");
+            }
+        }
+        // With none sent there, nothing changes: no kebab at full width.
+        assert!(!layout_with_kebab(0).has_kebab());
+    }
+
+    #[test]
+    fn the_modes_left_in_the_bar_fold_later_once_some_are_in_the_menu() {
+        // The width has room for seven buttons. With all ten shown the
+        // first three in the fold order go; with Lyrics and Visualizer (the
+        // first two) kept in the menu, only one more has to.
+        let narrow = layout_with_kebab(3);
+        assert!(narrow.is_in_kebab(ModeId::Crossfade));
+        let trimmed = narrow.with_menu_modes(menu_modes(&[ModeId::Lyrics, ModeId::Visualizer]));
+        assert_eq!(trimmed.inline_mode_count(), 7);
+        assert!(trimmed.is_in_kebab(ModeId::Crossfade));
+        assert!(!trimmed.is_in_kebab(ModeId::BitPerfect));
+        // Room for eight: the eight left all fit.
+        let roomier =
+            layout_with_kebab(2).with_menu_modes(menu_modes(&[ModeId::Lyrics, ModeId::Visualizer]));
+        assert_eq!(roomier.inline_mode_count(), 8);
+        assert!(!roomier.is_in_kebab(ModeId::Crossfade));
+        // A mode kept in the menu that the width would have left inline
+        // makes room for one it would have folded.
+        let swapped = layout_with_kebab(1).with_menu_modes(menu_modes(&[ModeId::Repeat]));
+        assert!(!swapped.is_in_kebab(ModeId::Lyrics));
+        assert_eq!(swapped.inline_mode_count(), 9);
+    }
+
+    #[test]
+    fn with_every_mode_in_the_menu_the_bar_keeps_the_menu_alone() {
+        let all = menu_modes(&CULL_ORDER);
+        for count in [0, 4, CULL_ORDER.len() as u8] {
+            let mut data = sample_data();
+            data.sound_effects_enabled = true;
+            data.layout = layout_with_kebab(count).with_menu_modes(all);
+            assert_eq!(data.layout.inline_mode_count(), 0);
+            assert!(data.layout.has_kebab());
+            assert_eq!(inline_modes(&data).count(), 0);
+            // Every mode is a row of the menu, where it still toggles.
+            let rows = kebab_items(&data).into_iter().flatten().count();
+            assert_eq!(rows, CULL_ORDER.len());
+        }
+    }
+
+    #[test]
+    fn a_mode_kept_in_the_menu_comes_back_while_it_is_on_when_asked_to() {
+        use super::menu_modes_in_force;
+        let menu = menu_modes(&[ModeId::Shuffle, ModeId::Consume, ModeId::Lyrics]);
+        let mut data = sample_data();
+        data.is_random_mode = true;
+
+        // Off (the default): the menu keeps what the user sent there.
+        assert_eq!(menu_modes_in_force(&data, menu, false), menu);
+
+        // On: Shuffle is on, so its button is back; the two that are off
+        // stay in the menu.
+        let in_force = menu_modes_in_force(&data, menu, true);
+        assert!(!in_force.contains(ModeId::Shuffle));
+        assert!(in_force.contains(ModeId::Consume) && in_force.contains(ModeId::Lyrics));
+        data.layout = layout_with_kebab(0).with_menu_modes(in_force);
+        let shown = inline_modes(&data).count();
+        assert_eq!(
+            shown,
+            CULL_ORDER.len() - 3,
+            "seven it never hid (SFX is off) plus Shuffle"
+        );
+        assert!(data.layout.has_kebab());
+
+        // Turned off again, it leaves again.
+        data.is_random_mode = false;
+        assert_eq!(menu_modes_in_force(&data, menu, true), menu);
+
+        // With every mode in the menu and none on, the bar keeps the menu
+        // alone; each one turned on brings its own button back.
+        let all = menu_modes(&CULL_ORDER);
+        assert_eq!(menu_modes_in_force(&data, all, true), all);
+        data.is_consume_mode = true;
+        assert_eq!(
+            menu_modes_in_force(&data, all, true),
+            all.with(ModeId::Consume, false)
+        );
+    }
+
+    #[test]
+    fn the_saved_menu_modes_read_back_and_drop_what_names_no_mode() {
+        let keys = |list: &[&str]| list.iter().map(|k| (*k).to_string()).collect::<Vec<_>>();
+        let set = super::MenuModes::from_keys(&keys(&["lyrics", "bogus", "shuffle", "sfx"]));
+        assert!(set.contains(ModeId::Lyrics) && set.contains(ModeId::Shuffle));
+        assert!(!set.contains(ModeId::Repeat));
+        // Saved in the menu's own order, each once.
+        assert_eq!(set.keys(), keys(&["shuffle", "sfx", "lyrics"]));
+        assert!(super::MenuModes::from_keys(&[]).is_empty());
+        // Every mode has a key and a Settings badge of its own.
+        for mode in CULL_ORDER {
+            assert_eq!(ModeId::from_key(mode.key()), Some(mode));
+            assert_eq!(ModeId::from_setting_key(mode.setting_key()), Some(mode));
         }
     }
 

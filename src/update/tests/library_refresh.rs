@@ -11,13 +11,6 @@ fn wildcard_change() -> LibraryChange {
     }
 }
 
-/// A logged-in app: a library change is only acted on inside a session.
-fn home_app() -> crate::Nokkvi {
-    let mut app = test_app();
-    app.screen = crate::Screen::Home;
-    app
-}
-
 // Library Refresh Toast Suppression (library_refresh.rs)
 // ============================================================================
 
@@ -43,9 +36,10 @@ fn library_changed_on_the_login_screen_toasts_and_loads_nothing() {
 }
 
 #[test]
-fn library_refreshed_emits_toast_by_default() {
+fn library_refreshed_emits_toast_while_toasts_are_not_suppressed() {
     let mut app = home_app();
-    assert!(!app.settings.suppress_library_refresh_toasts);
+    // A fresh install suppresses them; this checks the toast itself.
+    app.settings.suppress_library_refresh_toasts = false;
     assert!(app.toast.toasts.is_empty());
 
     let _ = app.handle_library_changed(wildcard_change());
@@ -53,7 +47,7 @@ fn library_refreshed_emits_toast_by_default() {
     assert_eq!(
         app.toast.toasts.len(),
         1,
-        "Wildcard refresh should emit one info toast by default"
+        "Wildcard refresh should emit one info toast while toasts are not suppressed"
     );
     let toast = &app.toast.toasts[0];
     assert!(

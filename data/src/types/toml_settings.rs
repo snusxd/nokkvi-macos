@@ -11,13 +11,14 @@ use crate::{
     types::{
         player_settings::{
             ArtworkColumnMode, ArtworkCover, ArtworkResolution, ArtworkStretchFit, BitPerfectMode,
-            CollapsedAppearance, CoverBeatStrength, CrossfadeCurve, EnterBehavior,
-            FONT_SIZE_PX_DEFAULT, FadeOnSkip, FontWeight, IconSet, LYRICS_FONT_SIZE_PX_DEFAULT,
-            LibraryPageSize, LyricsAlignment, LyricsBackdropBlur, LyricsMode, LyricsWordHighlight,
-            NavDisplayMode, NavLayout, NormalizationLevel, RatingReminderTrigger, RoundedMode,
+            CollapsedAppearance, CoverBeatStrength, CoverCardPosition, CoverCardSurface,
+            CoverPaneFit, CrossfadeCurve, EnterBehavior, FONT_SIZE_PX_DEFAULT, FadeOnSkip,
+            FontWeight, IconSet, LibraryPageSize, LyricsAlignment, LyricsBackdropBlur, LyricsMode,
+            LyricsOtherLines, LyricsWordHighlight, NavDisplayMode, NavLayout, NormalizationLevel,
+            OverCoverStyle, PlayerBarStyle, RatingReminderTrigger, RoundedMode,
             ScrollbarVisibility, SeekbarStyle, SlotRowHeight, SongChangeNotification, StreamFormat,
-            StreamMaxBitrate, StripClickAction, TheaterControls, TrackArtwork, TrackInfoDisplay,
-            VerboseConfig, VisualizationMode, VolumeNormalizationMode,
+            StreamMaxBitrate, StripClickAction, TheaterControls, ToolbarStyle, TrackArtwork,
+            TrackInfoDisplay, VerboseConfig, VisualizationMode, VolumeNormalizationMode,
             deserialize_bit_perfect_with_bool_compat, deserialize_rounded_mode_with_bool_compat,
             deserialize_string_list_lenient, deserialize_verbose_config_with_bool_compat,
         },
@@ -81,6 +82,12 @@ pub struct TomlSettings {
     #[serde(default)]
     pub artwork_cover: ArtworkCover,
     #[serde(default)]
+    pub cover_pane_fit: CoverPaneFit,
+    #[serde(default)]
+    pub theater_cover_fit: CoverPaneFit,
+    /// Whether a Native Shape cover's edges stretch across the backdrop.
+    pub cover_extend_edges: bool,
+    #[serde(default)]
     pub theater_controls: TheaterControls,
     #[serde(default)]
     pub theater_window_fullscreen: bool,
@@ -104,6 +111,11 @@ pub struct TomlSettings {
         serialize_with = "round_f32"
     )]
     pub artwork_vertical_height_pct: f32,
+    /// Interface Scale: the factor the whole window is drawn at (0.5..=2.0,
+    /// default 1.0, a browser's zoom). Read once before the window opens, so
+    /// the first frame is drawn at it.
+    #[serde(default = "default_ui_scale", serialize_with = "round_f32")]
+    pub ui_scale: f32,
 
     // -- Behavior --
     pub stable_viewport: bool,
@@ -149,11 +161,44 @@ pub struct TomlSettings {
     /// The nav tabs' order (tab keys); empty = the built-in order.
     #[serde(deserialize_with = "deserialize_string_list_lenient")]
     pub nav_tab_order: Vec<String>,
+    /// The nav items the bars leave out (tab keys, `harbour`, `libraries`);
+    /// empty = everything shows.
+    #[serde(deserialize_with = "deserialize_string_list_lenient")]
+    pub nav_hidden_items: Vec<String>,
+    /// The player bar's mode buttons kept in its overflow menu only (mode
+    /// keys); empty = every button shows while the bar has room.
+    #[serde(deserialize_with = "deserialize_string_list_lenient")]
+    pub player_bar_menu_modes: Vec<String>,
+    /// Whether a mode button kept in the menu shows in the bar while its
+    /// mode is on.
+    pub player_bar_show_active_modes: bool,
+    /// Whether the player bar shows over the cover (Over the Cover).
+    pub player_bar_over_cover: bool,
+    /// What Over the Cover draws over the cover (default Card).
+    pub player_bar_over_cover_style: OverCoverStyle,
+    /// What the Over the Cover card is drawn on (default Tinted).
+    pub player_bar_card_surface: CoverCardSurface,
+    /// Where the Over the Cover card sits on its cover (default Bottom).
+    pub player_bar_card_position: CoverCardPosition,
+    /// Whether the Over the Cover card or bar slides away when idle.
+    pub player_bar_over_cover_auto_hide: bool,
     /// Whether 1 to 7 open the tab in that place instead of a fixed view.
     pub number_keys_follow_tab_order: bool,
+    /// The window's pane layout as a spec; empty = the main view alone.
+    pub pane_layout: String,
+    /// The layouts saved under a name, one `"<name>: <spec>"` entry each.
+    #[serde(deserialize_with = "deserialize_string_list_lenient")]
+    pub saved_layouts: Vec<String>,
+    /// Which saved layout a window size asks for: `"w<=900: Name"` entries.
+    #[serde(deserialize_with = "deserialize_string_list_lenient")]
+    pub layout_rules: Vec<String>,
+    /// Whether the gaps between panes resize them only in the layout editor.
+    pub lock_pane_sizes: bool,
+    /// Whether the app menu button sits at the navigation's end.
+    pub nav_menu_at_end: bool,
     pub horizontal_volume: bool,
     /// Whether the view-header toolbar auto-hides to a thin line until hovered
-    /// or a sort/search shortcut is used (default true). Missing keys fill from
+    /// or a sort/search shortcut is used (default false). Missing keys fill from
     /// the container `#[serde(default)]` -> `TomlSettings::default()`, the single
     /// anchor the sparse-strip round-trip is pinned against.
     pub autohide_toolbar: bool,
@@ -163,14 +208,19 @@ pub struct TomlSettings {
     pub autohide_toolbar_grip: bool,
     /// What the collapsed auto-hide toolbar shows (default Count strip).
     pub autohide_collapsed_appearance: CollapsedAppearance,
+    /// The view-header toolbar's size (default Full).
+    pub toolbar_style: ToolbarStyle,
     pub mini_player_show_volume: bool,
     pub mini_player_show_modes: bool,
     pub mini_player_show_artwork: bool,
     /// Seek bar look for every strip mode except MiniPlayer (default Classic).
     pub seekbar_style: SeekbarStyle,
+    /// The player bar's shape.
+    pub player_bar_style: PlayerBarStyle,
     /// Seek bar look in MiniPlayer mode (default Capsule).
     pub mini_player_seekbar_style: SeekbarStyle,
-    /// Font family override. Empty = system default sans-serif.
+    /// The UI font. Empty = the bundled Fira Sans; `"system"` = the
+    /// desktop's sans-serif (`fc-match sans-serif`); else a family name.
     #[serde(default)]
     pub font_family: String,
 
@@ -198,8 +248,11 @@ pub struct TomlSettings {
     pub lyrics_word_highlight: LyricsWordHighlight,
     /// Where lyric lines sit across the lyrics panel (left / center / right).
     pub lyrics_alignment: LyricsAlignment,
-    /// Lyrics text size in px (default 16).
-    pub lyrics_font_size_px: u32,
+    /// Lyric text size, a multiplier on the panel-fit size (0.5..=2.0).
+    #[serde(serialize_with = "round_f32")]
+    pub lyrics_text_size: f32,
+    /// How far the lyric lines around the current one fade.
+    pub lyrics_other_lines: LyricsOtherLines,
     #[serde(deserialize_with = "deserialize_bit_perfect_with_bool_compat")]
     pub bit_perfect: BitPerfectMode,
     pub crossfade_duration_secs: u32,
@@ -370,6 +423,10 @@ fn default_artwork_vertical_height_pct() -> f32 {
     crate::types::player_settings::ARTWORK_VERTICAL_HEIGHT_PCT_DEFAULT
 }
 
+fn default_ui_scale() -> f32 {
+    crate::types::player_settings::UI_SCALE_DEFAULT
+}
+
 /// Serialize an f32 rounded to 4 decimal places to avoid f32→f64 representation noise
 /// (e.g. 0.8999999761581421 → 0.9).
 fn round_f32<S: Serializer>(val: &f32, s: S) -> Result<S::Ok, S::Error> {
@@ -436,12 +493,16 @@ impl Default for TomlSettings {
             artwork_column_mode: ArtworkColumnMode::default(),
             artwork_column_stretch_fit: ArtworkStretchFit::default(),
             artwork_cover: ArtworkCover::default(),
+            cover_pane_fit: CoverPaneFit::default(),
+            theater_cover_fit: CoverPaneFit::default(),
+            cover_extend_edges: true,
             theater_controls: TheaterControls::default(),
             theater_window_fullscreen: false,
             cover_beat_strength: CoverBeatStrength::default(),
             artwork_column_width_pct: default_artwork_column_width_pct(),
             artwork_auto_max_pct: default_artwork_auto_max_pct(),
             artwork_vertical_height_pct: default_artwork_vertical_height_pct(),
+            ui_scale: default_ui_scale(),
             stable_viewport: true,
             smooth_trackpad_scroll: true,
             auto_follow_playing: true,
@@ -462,16 +523,31 @@ impl Default for TomlSettings {
             font_weight: FontWeight::default(),
             now_playing_sidebar: false,
             nav_tab_order: Vec::new(),
+            nav_hidden_items: Vec::new(),
+            player_bar_menu_modes: Vec::new(),
+            player_bar_show_active_modes: false,
+            player_bar_over_cover: false,
+            player_bar_over_cover_style: OverCoverStyle::default(),
+            player_bar_card_surface: CoverCardSurface::default(),
+            player_bar_card_position: CoverCardPosition::default(),
+            player_bar_over_cover_auto_hide: true,
             number_keys_follow_tab_order: false,
+            pane_layout: String::new(),
+            saved_layouts: Vec::new(),
+            layout_rules: Vec::new(),
+            lock_pane_sizes: false,
+            nav_menu_at_end: false,
             horizontal_volume: false,
-            autohide_toolbar: true,
+            autohide_toolbar: false,
             autohide_toolbar_height: 4,
             autohide_toolbar_grip: true,
             autohide_collapsed_appearance: CollapsedAppearance::CountStrip,
+            toolbar_style: ToolbarStyle::Full,
             mini_player_show_volume: true,
             mini_player_show_modes: true,
             mini_player_show_artwork: true,
             seekbar_style: SeekbarStyle::default(),
+            player_bar_style: PlayerBarStyle::default(),
             mini_player_seekbar_style: SeekbarStyle::MINI_PLAYER_DEFAULT,
             font_family: String::new(),
             strip_show_title: true,
@@ -488,7 +564,8 @@ impl Default for TomlSettings {
             lyrics_backdrop_blur: LyricsBackdropBlur::default(),
             lyrics_word_highlight: LyricsWordHighlight::default(),
             lyrics_alignment: LyricsAlignment::Center,
-            lyrics_font_size_px: LYRICS_FONT_SIZE_PX_DEFAULT,
+            lyrics_text_size: crate::types::player_settings::LYRICS_TEXT_SIZE_DEFAULT,
+            lyrics_other_lines: LyricsOtherLines::default(),
             bit_perfect: BitPerfectMode::default(),
             crossfade_duration_secs: 7,
             crossfade_curve: CrossfadeCurve::default(),
@@ -629,6 +706,31 @@ mod tests {
             let text = format!("crossfade_duration_secs = 11\nnav_tab_order = {written}\n");
             let parsed: TomlSettings = toml::from_str(&text).expect(written);
             assert_eq!(parsed.nav_tab_order, read, "{written}");
+            assert_eq!(parsed.crossfade_duration_secs, 11, "{written}");
+        }
+    }
+
+    /// The same for `nav_hidden_items`: a wrongly typed list hides nothing,
+    /// a wrongly typed entry is skipped, and an unknown key is kept as text
+    /// for the UI to drop (it knows the items).
+    #[test]
+    fn a_wrongly_typed_hidden_list_keeps_the_rest_of_the_section() {
+        for (written, read) in [
+            ("\"radio, queue\"", vec![]),
+            ("true", vec![]),
+            ("7", vec![]),
+            ("[1, 2]", vec![]),
+            ("[\"radio\", 3, false]", vec!["radio"]),
+            ("[\"harbour\", \"bogus\"]", vec!["harbour", "bogus"]),
+            ("[\"radio\", \"libraries\"]", vec!["radio", "libraries"]),
+        ] {
+            let text = format!(
+                "crossfade_duration_secs = 11\nnav_hidden_items = {written}\n\
+                 nav_tab_order = [\"songs\"]\n"
+            );
+            let parsed: TomlSettings = toml::from_str(&text).expect(written);
+            assert_eq!(parsed.nav_hidden_items, read, "{written}");
+            assert_eq!(parsed.nav_tab_order, ["songs"], "{written}");
             assert_eq!(parsed.crossfade_duration_secs, 11, "{written}");
         }
     }

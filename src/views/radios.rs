@@ -37,7 +37,6 @@ pub struct RadiosViewData<'a> {
     /// shared with `resync_slot_counts` so the stored `slot_count` equals the
     /// rendered one. `window_width` / `window_height` above carry its pane size.
     pub chrome: crate::widgets::slot_list::SlotListChrome,
-    pub scale_factor: f32,
     pub loading: bool,
     pub total_station_count: usize,
     pub stable_viewport: bool,
@@ -147,8 +146,6 @@ pub enum RadiosAction {
     CenterOnPlaying,
     None,
 }
-
-crate::views::impl_has_common_action!(RadiosAction, no_navigate_filter);
 
 // ============================================================================
 // Default / Constructor
@@ -332,10 +329,12 @@ impl RadiosPage {
         let layout_config = BaseSlotListLayoutConfig {
             window_width: data.window_width,
             window_height: data.window_height,
-            show_artwork_column: true, // station logos / remembered stream art
+            // Station logos / remembered stream art.
+            show_artwork_column: data.chrome.show_artwork,
             slot_list_chrome,
             header_reserve: data.chrome.header_reserve(),
             bleed: data.bleed,
+            in_pane: data.chrome.in_pane,
         };
 
         if data.loading {
@@ -546,7 +545,40 @@ impl RadiosPage {
         use crate::widgets::slot_list::slot_list_background_container;
         let slot_list_content = slot_list_background_container(slot_list_content);
 
-        // Large artwork panel. Mirrors the Queue view's cover selection: while a
+        // The artwork column, unless the pane layout's Browsing Art pane draws
+        // this panel in the view's place.
+        let open_menu = data.open_menu;
+        let artwork_content = data.chrome.show_artwork.then(|| {
+            let (menu_open, menu_position, on_menu_change) =
+                crate::widgets::context_menu::artwork_panel_open_state(
+                    crate::View::Radios,
+                    open_menu,
+                    RadiosMessage::SetOpenMenu,
+                );
+            self.artwork_panel(
+                data,
+                crate::widgets::base_slot_list_layout::PanelShape::FollowColumnMode,
+            )
+            .with_menu(menu_open, menu_position, on_menu_change)
+        });
+
+        use crate::widgets::base_slot_list_layout::base_slot_list_layout;
+        base_slot_list_layout(&layout_config, header, slot_list_content, artwork_content)
+    }
+
+    /// The view's artwork panel: the playing station's logo while one
+    /// plays, else the centred station's, under the over-cover visualizer,
+    /// with the panel's menu. Drawn in the view's own artwork column
+    /// ([`PanelShape::FollowColumnMode`]) and, with the pane layout's
+    /// Browsing Art pane on screen, in that pane instead, at the pane's shape.
+    /// Takes the view data whole: the visualizer in it is drawn once.
+    pub(crate) fn artwork_panel<'a>(
+        &'a self,
+        data: RadiosViewData<'a>,
+        shape: crate::widgets::base_slot_list_layout::PanelShape,
+    ) -> crate::widgets::base_slot_list_layout::ArtworkPanelParts<'a, RadiosMessage> {
+        let stations = data.stations.as_ref();
+        // Mirrors the Queue view's cover selection: while a
         // radio station is playing the panel LOCKS to that station's art (so it
         // doesn't change as you scroll the list); otherwise it follows the
         // centered station so you can browse the different stations' artwork.
@@ -564,8 +596,10 @@ impl RadiosPage {
                 data.radio_large_art.contains_key(&s.id) || data.radio_art.contains_key(&s.id)
             })
             .or_else(|| {
-                self.common
-                    .get_center_item_index(stations.len())
+                // No panel content while the list says "Loading...".
+                (!data.loading)
+                    .then(|| self.common.get_center_item_index(stations.len()))
+                    .flatten()
                     .and_then(|idx| stations.get(idx))
             });
         let panel_handle = panel_station.and_then(|s| {
@@ -605,48 +639,27 @@ impl RadiosPage {
                 entries
             })
             .unwrap_or_default();
-        let (menu_open, menu_position, on_menu_change) =
-            crate::widgets::context_menu::artwork_panel_open_state(
-                crate::View::Radios,
-                data.open_menu,
-                RadiosMessage::SetOpenMenu,
-            );
         // The Cover Art setting swaps the picture for a black backdrop.
         let cover_hidden = crate::theme::artwork_cover().hides_cover(false);
-        let artwork_content = Some(
-            crate::widgets::base_slot_list_layout::single_artwork_panel_with_visualizer_and_menu(
-                panel_handle.filter(|_| !cover_hidden),
-                over_art_visualizer,
-                over_art_boat,
-                // Lyrics are Queue-only (ICY stream titles starve the matcher),
-                // so there is no plain sheet here and no wheel to capture.
-                None,
-                None,
-                if cover_hidden {
-                    crate::widgets::base_slot_list_layout::ArtworkPlaceholder::Backdrop
-                } else {
-                    crate::widgets::base_slot_list_layout::ArtworkPlaceholder::RadioTower
-                },
-                crate::widgets::base_slot_list_layout::PanelShape::FollowColumnMode,
-                crate::widgets::beat_scale::CoverScale {
-                    factor: if panel_station
-                        .is_some_and(|p| data.playing_station.is_some_and(|s| s.id == p.id))
-                    {
-                        data.cover_beat_scale
-                    } else {
-                        1.0
-                    },
-                    overflow: false,
-                },
-                panel_menu_entries,
-                menu_open,
-                menu_position,
-                on_menu_change,
-            ),
+        let panel = crate::widgets::base_slot_list_layout::single_artwork_panel_with_visualizer(
+            panel_handle.filter(|_| !cover_hidden),
+            over_art_visualizer,
+            over_art_boat,
+            // Lyrics are Queue-only (ICY stream titles starve the matcher),
+            // so there is no plain sheet here and no wheel to capture.
+            None,
+            None,
+            if cover_hidden {
+                crate::widgets::base_slot_list_layout::ArtworkPlaceholder::Backdrop
+            } else {
+                crate::widgets::base_slot_list_layout::ArtworkPlaceholder::RadioTower
+            },
+            shape,
         );
-
-        use crate::widgets::base_slot_list_layout::base_slot_list_layout;
-        base_slot_list_layout(&layout_config, header, slot_list_content, artwork_content)
+        crate::widgets::base_slot_list_layout::ArtworkPanelParts {
+            panel,
+            menu: panel_menu_entries,
+        }
     }
 }
 

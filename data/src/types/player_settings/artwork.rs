@@ -178,6 +178,32 @@ impl ArtworkCover {
 }
 
 define_labeled_enum! {
+    /// How a pane layout's Now Playing and Browsing Art panes size the cover. A
+    /// pane of its own is the user's to shape, so this is its own choice and
+    /// not the artwork column's mode (a user who hides that column in the
+    /// views still wants to say how a cover pane fills). The key keeps the
+    /// name of the Cover pane it was made for, since folded into Now
+    /// Playing.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum CoverPaneFit {
+        /// The cover's own shape, centred, the pane's backdrop beside it.
+        #[default]
+        Native { label: "Native", wire: "native" },
+        /// Fills the pane, keeping the cover's proportions: what does not
+        /// fit is cropped.
+        Crop { label: "Crop to Fill", wire: "crop" },
+        /// Fills the pane edge to edge, stretching the cover to its shape.
+        Stretch { label: "Stretch", wire: "stretch" },
+    }
+}
+
+impl CoverPaneFit {
+    /// Every fit, in the order the setting and the cover's menu list them.
+    pub const ALL: [CoverPaneFit; 3] = [Self::Native, Self::Crop, Self::Stretch];
+}
+
+define_labeled_enum! {
     /// Fit mode for `ArtworkColumnMode::AlwaysStretched` — picks how the image
     /// fills the non-square column. Other modes ignore this value.
     ///

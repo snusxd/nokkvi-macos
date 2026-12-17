@@ -32,8 +32,14 @@ use crate::{
         queue::QueueContextEntry,
         song_list_pane::{SongListPaneParams, SongListRowEvent, song_list_pane},
     },
-    widgets::{self, hover_overlay::HoverOverlay, text_field::text_field},
+    widgets::{
+        self, context_menu::LibraryContextEntry, hover_overlay::HoverOverlay,
+        text_field::text_field,
+    },
 };
+
+/// Get Info, the one shared row-menu entry the editor's rows offer.
+const GET_INFO: QueueContextEntry = QueueContextEntry::Library(LibraryContextEntry::GetInfo);
 
 /// Height of the editor's edit-bar header (eyebrow over the name + comment
 /// inputs, with the public/de-dupe/save/discard actions). Sized to sit comfortably
@@ -91,6 +97,7 @@ pub(crate) fn editor_effective_chrome(
         slot_list_chrome: chrome,
         header_reserve: None,
         bleed: crate::widgets::base_slot_list_layout::ArtworkBleed::NONE,
+        in_pane: false,
     };
     chrome + vertical_artwork_chrome(&layout)
 }
@@ -133,6 +140,7 @@ impl PlaylistEditorState {
             slot_list_chrome: chrome_height,
             header_reserve: None,
             bleed: crate::widgets::base_slot_list_layout::ArtworkBleed::NONE,
+            in_pane: false,
         };
 
         // Empty state: keep the same root widget type as the populated path
@@ -183,7 +191,7 @@ impl PlaylistEditorState {
         )
         .with_modifiers(data.modifiers);
 
-        let songs = data.songs.as_ref();
+        let songs = nokkvi_data::utils::search::ShownRows::all(data.songs.as_ref());
         let album_art = data.album_art;
         let placeholders = data.placeholders;
         let large_artwork = data.large_artwork;
@@ -197,7 +205,7 @@ impl PlaylistEditorState {
         let slot_list_content = song_list_pane(
             SongListPaneParams {
                 slot_list: &self.common.slot_list,
-                songs,
+                songs: &songs,
                 list_config: &config,
                 drop_indicator_slot: data.drop_indicator_slot,
                 columns,
@@ -211,25 +219,19 @@ impl PlaylistEditorState {
             // Map the neutral row vocabulary to editor messages. Slot routing
             // (selection/navigation/scroll/hover) is fully functional. Drag is
             // emitted (handler lands in Phase 4). Title-click and the
-            // nav/rating/love affordances route to ContextMenuAction /
-            // currently-no-op variants — the editor surfaces metadata edits and
-            // removal, not library navigation or per-row scrobble mutations.
+            // rating/love affordances open the row's Get Info — the editor
+            // surfaces metadata edits and removal, not per-row scrobble
+            // mutations.
             |e| match e {
                 SongListRowEvent::Slot(m) => EditorMessage::SlotList(m),
                 SongListRowEvent::Drag(d) => EditorMessage::DragReorder(d),
                 SongListRowEvent::TitleClick(i)
                 | SongListRowEvent::SetRating(i, _)
-                | SongListRowEvent::ToggleLove(i) => {
-                    EditorMessage::ContextMenuAction(i, QueueContextEntry::GetInfo)
-                }
-                // Navigation away from the editor is not offered while editing;
-                // map to a no-op metadata action so the row stays inert.
-                SongListRowEvent::NavArtist(_)
-                | SongListRowEvent::NavAlbum(_)
-                | SongListRowEvent::NavGenre(_) => {
-                    EditorMessage::ContextMenuAction(0, QueueContextEntry::GetInfo)
-                }
+                | SongListRowEvent::ToggleLove(i) => EditorMessage::ContextMenuAction(i, GET_INFO),
             },
+            // Navigation away from the editor is not offered while editing:
+            // the artist, album and genre are plain text.
+            None,
             // Editor-specific context menu: Get Info, Remove from Playlist,
             // Remove Duplicates.
             move |slot_button, item_idx| {
@@ -241,7 +243,7 @@ impl PlaylistEditorState {
                 // shared menu chrome applies; the editor's handler interprets
                 // RemoveFromQueue as "remove from playlist" (Phase 4).
                 let entries = vec![
-                    QueueContextEntry::GetInfo,
+                    GET_INFO,
                     QueueContextEntry::Separator,
                     QueueContextEntry::RemoveFromQueue,
                     QueueContextEntry::RemoveDuplicates,
@@ -252,10 +254,10 @@ impl PlaylistEditorState {
                     slot_button,
                     entries,
                     move |entry, _length| match entry {
-                        QueueContextEntry::GetInfo => menu_button(
+                        QueueContextEntry::Library(LibraryContextEntry::GetInfo) => menu_button(
                             Some("assets/icons/info.svg"),
                             "Get Info",
-                            EditorMessage::ContextMenuAction(item_idx, QueueContextEntry::GetInfo),
+                            EditorMessage::ContextMenuAction(item_idx, GET_INFO),
                         ),
                         QueueContextEntry::RemoveFromQueue => menu_button(
                             Some("assets/icons/trash-2.svg"),
@@ -298,6 +300,7 @@ impl PlaylistEditorState {
             .and_then(|key| crate::views::panel_cover(large_artwork, album_art, placeholders, key));
         let artwork_content = Some(single_artwork_panel_with_menu::<EditorMessage>(
             center_handle,
+            crate::widgets::base_slot_list_layout::PanelShape::FollowColumnMode,
             Vec::new(),
             false,
             None,

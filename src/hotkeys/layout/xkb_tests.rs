@@ -31,8 +31,8 @@ const TABLES: &str = include_str!("../testdata/xkb_level0.json");
 /// - `` ` `` (Settings) and `=` (Increase Rating): the US key types other
 ///   ASCII the layout keeps (Italian `\`), holds a dead key (German `^`,
 ///   Swiss `^`, US-International `` ` ``), or is Zenkaku/Hankaku (Japanese).
-/// - `-` (Decrease Rating) on French: AZERTY types it on the 6 key, which
-///   binds as the digit.
+/// - `-` (Decrease Rating, and Ctrl+- Zoom Out) on French: AZERTY types it
+///   on the 6 key, which binds as the digit.
 const KNOWN_UNREACHABLE: &[(&str, char)] = &[
     ("be", '/'),
     ("ch", '/'),
@@ -65,15 +65,20 @@ const KNOWN_UNREACHABLE: &[(&str, char)] = &[
 /// lookup made of it). All of them predate the layout rewrite: the US shift
 /// map in `iced_key_to_keycode` turns a symbol the layout types unshifted
 /// into a US digit or `=` (French `$` → `4`, Songs; German `#` → `3`,
-/// Artists; German `+` → `=`, Increase Rating).
+/// Artists; German `+` → `=`, Increase Rating, and with Ctrl Zoom In, as a
+/// browser reads Ctrl and that key). The `)` keys that read as `0` came with
+/// Reset Zoom (Ctrl+0): on AZERTY and Czech, Ctrl+`)` resets the zoom too.
 const KNOWN_MISFIRES: &[(&str, &str, char)] = &[
     ("be", "BracketRight", '4'),
+    ("be", "Minus", '0'),
     ("ch", "Backslash", '4'),
+    ("cz", "BracketRight", '0'),
     ("de", "Backslash", '3'),
     ("de", "BracketRight", '='),
     ("es", "BracketRight", '='),
     ("fr", "Backslash", '8'),
     ("fr", "BracketRight", '4'),
+    ("fr", "Minus", '0'),
     ("fr", "Slash", '1'),
     ("gb", "Backslash", '3'),
     ("it", "BracketRight", '='),

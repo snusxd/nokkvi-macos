@@ -3969,7 +3969,7 @@ fn every_settle_clears_the_busy_flag() {
 
     let outcomes = [
         // The play's success.
-        Message::Navigation(NavigationMessage::SwitchView(View::Queue)),
+        Message::Navigation(NavigationMessage::QueueAfterPlay),
         // The add's success.
         crate::update::harbour::instant_mix_added_message(Ok(12)),
         // A failed play, as `queue_play_task` maps it.
@@ -4386,7 +4386,9 @@ fn a_pause_with_another_row_centred_warms_nothing() {
 #[test]
 fn a_pause_behind_another_view_is_warmed_by_the_return_to_harbour() {
     let mut app = centred_mix_app();
-    app.current_view = View::Queue;
+    // A view that draws no playing cover: the Queue's own panel does, and
+    // the first tick's song change asks for that cover there.
+    app.current_view = View::Albums;
 
     let _ = app.handle_playback_state_updated(cursor_tick(&app, true, false));
     let _ = app.handle_playback_state_updated(cursor_tick(&app, false, true));

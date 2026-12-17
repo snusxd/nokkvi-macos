@@ -9,14 +9,17 @@
 
 mod navigation;
 mod order;
+pub(crate) mod saver;
 pub mod slots;
 mod write_guard;
 
 use std::collections::HashSet;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 pub use navigation::{PreviousOutcome, PreviousSongResult, TransitionReason};
 use rand::seq::SliceRandom;
+pub use saver::SAVE_DELAY;
+use saver::Unsaved;
 use tracing::{debug, warn};
 
 use crate::{
@@ -85,6 +88,11 @@ pub struct QueueManager {
     /// queue replace, a reload). An id whose row was removed since stays
     /// behind harmlessly: `entry_id`s are never reused within a session.
     pub(crate) autoplay_entries: HashSet<u64>,
+    /// What the queue holds that storage doesn't yet, for the writer
+    /// ([`saver`]).
+    pub(crate) unsaved: Unsaved,
+    /// Wakes the writer at a mark ([`Self::mark_unsaved`]).
+    pub(crate) save_wake: std::sync::Arc<tokio::sync::Notify>,
 }
 
 /// Outcome of [`QueueManager::append_autoplay_songs`].
@@ -101,6 +109,14 @@ pub struct UserAppend {
     /// The first new row's `entry_id` (`None` when no songs were given).
     pub first_entry_id: Option<u64>,
     pub effect: NextTrackResetEffect,
+}
+
+/// A queue that goes wakes its writer, which then finds it gone and ends
+/// (`saver::run_saver`).
+impl Drop for QueueManager {
+    fn drop(&mut self) {
+        self.save_wake.notify_one();
+    }
 }
 
 impl std::fmt::Debug for QueueManager {
@@ -244,6 +260,8 @@ impl QueueManager {
             max_history_size: 100,
             next_entry_id,
             autoplay_entries: HashSet::new(),
+            unsaved: Unsaved::Nothing,
+            save_wake: std::sync::Arc::default(),
         };
 
         // Persist the cleaned state so the repair is durable (best-effort: a
@@ -266,6 +284,9 @@ impl QueueManager {
         self.pool = pool;
         self.playback_history.clear();
         self.autoplay_entries.clear();
+        // What was unsaved belonged to the queue the claim replaced (the
+        // claim flushed it first).
+        self.unsaved = Unsaved::Nothing;
         if dirty && let Err(e) = self.save_all() {
             warn!(" [QUEUE] Failed to persist reconciled queue on reload: {e}");
         }
@@ -274,41 +295,29 @@ impl QueueManager {
     /// The persisted queue and pool, reconciled, with `entry_id`s seeded
     /// `0..len`, plus whether the repair changed anything worth saving.
     fn load_persisted(storage: &StateStorage) -> (Queue, SongPool, bool) {
-        // ORDER load is best-effort: a physically-corrupt or
-        // schema-incompatible Queue blob must never abort AppService
-        // construction (which would bounce the user to the login screen).
-        // Degrade to an empty queue on decode error, mirroring the pool's
-        // existing degradation below. The bad blob self-heals on the next
-        // save_order once a track plays.
-        let loaded_order: Option<Queue> = match storage.load_binary::<Queue>(KEY_QUEUE_ORDER) {
-            Ok(opt) => opt,
+        // A blob that can't be read must never abort AppService construction
+        // (which would bounce the user to the login screen): the queue starts
+        // empty. Both blobs are kept first, since the empty queue is saved
+        // over them. With no copy made nothing is saved here, so the
+        // originals stay until the queue next changes.
+        let (mut queue, pool) = match Self::read_blobs(storage) {
+            Ok(read) => read,
             Err(e) => {
-                warn!(" [QUEUE] Failed to load persisted queue order, starting empty: {e}");
-                None
-            }
-        };
-
-        let (mut queue, pool) = if let Some(queue) = loaded_order {
-            // Pool load is best-effort: a corrupted/incompatible pool must never
-            // block login. Start with an empty pool if anything goes wrong.
-            let pool: SongPool = match storage.load_binary(KEY_QUEUE_SONGS) {
-                Ok(Some(p)) => p,
-                Ok(None) => SongPool::default(),
-                Err(e) => {
-                    warn!(" [QUEUE] Failed to load song pool, starting empty: {e}");
-                    SongPool::default()
+                warn!(" [QUEUE] Couldn't read the saved queue, starting empty: {e:#}");
+                let kept = slots::set_aside_unreadable(storage);
+                if let Err(e) = &kept {
+                    warn!(" [QUEUE] Couldn't keep a copy of the unreadable queue: {e:#}");
                 }
-            };
-            (queue, pool)
-        } else {
-            (Queue::default(), SongPool::default())
+                return (Queue::default(), SongPool::default(), kept.is_ok());
+            }
         };
 
         // Reconcile the independently-loaded ORDER and POOL: prune queue rows
         // whose id is absent from the pool, remap the order array + playhead,
         // and always clear the transient `queued` field. A torn write (pre-fix
-        // I28), server-side id churn, or an empty-pool fallback can otherwise
-        // leave current_index/order pointing at ids the pool no longer holds.
+        // I28) or server-side id churn can otherwise leave current_index/order
+        // pointing at ids the pool no longer holds. An unreadable pool never
+        // gets here: read as an empty one, it pruned every row.
         let dirty = reconcile_loaded_queue(&mut queue, &pool);
 
         // Reseed runtime entry_ids over the (now pruned) rows, replacing
@@ -320,6 +329,20 @@ impl QueueManager {
         }
 
         (queue, pool, dirty)
+    }
+
+    /// The order and the pool as stored; empty where nothing is.
+    fn read_blobs(storage: &StateStorage) -> Result<(Queue, SongPool)> {
+        let Some(queue) = storage
+            .load_binary::<Queue>(KEY_QUEUE_ORDER)
+            .context("queue order")?
+        else {
+            return Ok((Queue::default(), SongPool::default()));
+        };
+        let pool = storage
+            .load_binary::<SongPool>(KEY_QUEUE_SONGS)
+            .context("queue songs")?;
+        Ok((queue, pool.unwrap_or_default()))
     }
 
     // ── Song Pool Accessors ──
@@ -961,30 +984,17 @@ impl QueueManager {
 
     // ── Persistence ──
 
-    /// Save queue ordering (IDs + flags + order array). Uses bincode.
-    /// Called on every index change, mode toggle, shuffle/sort.
-    pub fn save_order(&self) -> Result<()> {
-        self.storage.save_binary(KEY_QUEUE_ORDER, &self.queue)?;
-        Ok(())
-    }
-
-    /// Save only the song pool. Slower — serializes all Song data.
-    /// Called only when songs are added, removed, or modified.
-    pub(crate) fn save_songs(&self) -> Result<()> {
-        self.storage.save_binary(KEY_QUEUE_SONGS, &self.pool)?;
-        Ok(())
-    }
-
     /// Save both queue ordering and song pool in ONE atomic redb
-    /// transaction. Used for mutations that change both (add, remove,
-    /// set_queue, reorder + remove).
+    /// transaction, at once: only for the load's repair (`new`, `reload`),
+    /// where no writer can be in the middle of a save. Every change marks
+    /// the queue for its writer instead ([`Self::mark_unsaved`], [`saver`]).
     ///
     /// Persisting both blobs in a single `save_binary_batch` commit closes
     /// the torn-write window the prior two-transaction version exposed: a
     /// crash/kill between the two commits could otherwise leave a new ORDER
     /// blob paired with a stale (or missing) SONG-POOL, silently dropping
     /// queue rows on the next load.
-    pub fn save_all(&self) -> Result<()> {
+    pub(crate) fn save_all(&self) -> Result<()> {
         // Hold the encoded buffers in locals so the &[u8] slices passed to
         // `save_binary_batch` outlive the call. Mirror `save_binary`'s
         // bincode config + error mapping for on-disk compatibility.
@@ -1297,7 +1307,7 @@ impl QueueManager {
         let effect = self
             .insert_songs_at(clamped, vec![song])
             .and(self.reposition_to_index(Some(clamped)));
-        warn_if_unsaved(self.save_order(), "re-inserting a consumed song");
+        self.mark_unsaved(Unsaved::Order);
         effect
     }
 
@@ -1340,14 +1350,14 @@ impl QueueManager {
         tx.commit_save_all()
     }
 
-    // The song-field writers save the pool like every other queue write: the
-    // field changed in memory either way, so a failed save is only logged.
+    // The song-field writers mark the pool like every other queue write: the
+    // field changed in memory either way, and the writer saves it.
 
     /// Update the rating for a song in the persisted queue by song ID (O(1)).
     pub fn update_song_rating(&mut self, song_id: &str, rating: Option<u32>) {
         if let Some(song) = self.pool.get_mut(song_id) {
             song.rating = rating;
-            warn_if_unsaved(self.save_songs(), "a rating change");
+            self.mark_unsaved(Unsaved::All);
         }
     }
 
@@ -1355,7 +1365,7 @@ impl QueueManager {
     pub fn update_song_starred(&mut self, song_id: &str, starred: bool) {
         if let Some(song) = self.pool.get_mut(song_id) {
             song.starred = starred;
-            warn_if_unsaved(self.save_songs(), "a love change");
+            self.mark_unsaved(Unsaved::All);
         }
     }
 
@@ -1365,7 +1375,7 @@ impl QueueManager {
         if let Some(song) = self.pool.get_mut(song_id) {
             let next = song.play_count.unwrap_or(0).saturating_add(1);
             song.play_count = Some(next);
-            warn_if_unsaved(self.save_songs(), "a play-count bump");
+            self.mark_unsaved(Unsaved::All);
         }
     }
 }
@@ -2853,7 +2863,7 @@ pub(crate) mod tests {
 
         // Reconstruct a fresh QueueManager on the SAME StateStorage (clone
         // shares the underlying redb Arc) and confirm a consistent snapshot.
-        let storage = qm.storage;
+        let storage = qm.storage.clone();
         let qm2 = QueueManager::new(storage).unwrap();
         assert!(
             qm2.get_current_song().is_some(),
@@ -2891,18 +2901,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn save_order_does_not_include_song_data() {
+    fn an_order_save_does_not_include_song_data() {
         let songs = vec![make_test_song("x"), make_test_song("y")];
-        let (qm, _temp) = make_test_manager(songs, Some(0));
+        let (mut qm, _temp) = make_test_manager(songs, Some(0));
 
         // Save order only
-        qm.save_order().unwrap();
+        qm.mark_unsaved(Unsaved::Order);
+        qm.save_unsaved_now().unwrap();
 
         // Load via bincode
         let raw_order: Option<Queue> = qm.storage.load_binary(KEY_QUEUE_ORDER).unwrap();
         let queue = raw_order.unwrap();
         assert_eq!(song_ids_of(&queue), vec!["x", "y"]);
         assert_eq!(queue.current_index(), Some(0));
+        assert_eq!(qm.storage.writes_to_for_test(KEY_QUEUE_SONGS).writes, 0);
     }
 
     // ── Order Array Tests ──
@@ -4034,8 +4046,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// The single-pass removal is durable: a manager reopened on the same
-    /// file loads the queue it left, cursor included.
+    /// The single-pass removal is durable once saved: a manager reopened on
+    /// the same file loads the queue it left, cursor included.
     #[test]
     fn remove_entries_by_ids_persists_the_result() {
         let songs = ["a", "b", "a", "c", "b"].map(make_test_song).to_vec();
@@ -4043,6 +4055,7 @@ pub(crate) mod tests {
         let entry_ids = qm.entry_ids();
 
         let _ = qm.remove_entries_by_ids(&[entry_ids[0], entry_ids[4]]);
+        qm.save_unsaved_now().unwrap();
         let expected_ids = qm.song_ids_snapshot();
         let expected_index = qm.get_queue().current_index();
         drop(qm);

@@ -7,20 +7,21 @@
 //!
 //! `font_family` is intentionally absent — it routes through `SettingsAction::WriteFontFamily`,
 //! not `handle_settings_general`. The pixel-drag-driven `artwork_column_width_pct`
-//! and the drag-driven `nav_tab_order` are also absent: each has a setter but no
-//! UI dispatch arm.
+//! the drag-driven `nav_tab_order` and the badge-driven `nav_hidden_items` are
+//! also absent: each has a setter but no UI dispatch arm.
 
 use crate::{
     define_settings,
     types::{
         player_settings::{
-            ARTWORK_AUTO_MAX_PCT_DEFAULT, ARTWORK_AUTO_MAX_PCT_MAX, ARTWORK_AUTO_MAX_PCT_MIN,
-            ARTWORK_VERTICAL_HEIGHT_PCT_DEFAULT, ARTWORK_VERTICAL_HEIGHT_PCT_MAX,
+            ARTWORK_AUTO_MAX_PCT_MAX, ARTWORK_AUTO_MAX_PCT_MIN, ARTWORK_VERTICAL_HEIGHT_PCT_MAX,
             ARTWORK_VERTICAL_HEIGHT_PCT_MIN, AUTOHIDE_TOOLBAR_HEIGHT_MAX,
             AUTOHIDE_TOOLBAR_HEIGHT_MIN, ArtworkColumnMode, ArtworkCover, ArtworkStretchFit,
-            CollapsedAppearance, CoverBeatStrength, FONT_SIZE_PX_MAX, FONT_SIZE_PX_MIN, FontWeight,
-            IconSet, NavDisplayMode, NavLayout, ScrollbarVisibility, SeekbarStyle, SlotRowHeight,
-            StripClickAction, StripSeparator, TheaterControls, TrackInfoDisplay,
+            CollapsedAppearance, CoverBeatStrength, CoverCardPosition, CoverCardSurface,
+            CoverPaneFit, FONT_SIZE_PX_MAX, FONT_SIZE_PX_MIN, FontWeight, IconSet, NavDisplayMode,
+            NavLayout, OverCoverStyle, PlayerBarStyle, ScrollbarVisibility, SeekbarStyle,
+            SlotRowHeight, StripClickAction, StripSeparator, TheaterControls, ToolbarStyle,
+            TrackInfoDisplay, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SLIDER_STEP,
         },
         setting_def::Tab,
         settings_data::InterfaceSettingsData,
@@ -45,6 +46,9 @@ define_settings! {
     apply_fn: apply_toml_interface_tab,
     dump_fn: dump_interface_tab_player_settings,
     write_fn: write_interface_tab_toml,
+    shipped: crate::types::settings_data::InterfaceSettingsData::from_live(
+        &crate::services::settings_tables::shipped_live_settings(),
+    ),
     settings: [
         // --- Layout ---
         NavLayoutSetting {
@@ -57,8 +61,9 @@ define_settings! {
             ui_meta: {
                 label: "Navigation Layout",
                 category: "Layout",
-                subtitle: Some("Top bar tabs, vertical sidebar, or no navigation chrome"),
-                default: "Top",
+                subtitle: Some(
+                    "Top bar tabs, vertical sidebar, or no navigation chrome. A Navigation pane in the layout takes the bar's place",
+                ),
                 options: NavLayout::LABELS,
                 read_field: |d| d.nav_layout.as_ref(),
             },
@@ -74,7 +79,6 @@ define_settings! {
                 label: "Nav Display",
                 category: "Layout",
                 subtitle: Some("Show text, icons, or both in navigation tabs"),
-                default: "Text Only",
                 options: NavDisplayMode::LABELS,
                 read_field: |d| d.nav_display_mode.as_ref(),
             },
@@ -93,8 +97,59 @@ define_settings! {
                     "On: 1 to 7 open the first to seventh tab, wherever you dragged them. Off: each \
                      number keeps its view. A number bound to anything but a tab keeps it.",
                 ),
-                default: false,
                 read_field: |d| d.number_keys_follow_tab_order,
+            },
+        },
+        PlayerBarShowActiveModes {
+            key: "general.player_bar_show_active_modes",
+            value_type: Bool,
+            setter: |mgr, v: bool| mgr.set_player_bar_show_active_modes(v),
+            toml_apply: |ts, p| p.player_bar_show_active_modes = ts.player_bar_show_active_modes,
+            read: |src, out| out.player_bar_show_active_modes = src.player_bar_show_active_modes,
+            write: |ps, ts| ts.player_bar_show_active_modes = ps.player_bar_show_active_modes,
+            ui_meta: {
+                label: "Show Active Mode Buttons",
+                category: "Player Bar",
+                subtitle: Some(
+                    "On: a mode button turned off in the two rows above comes back to the \
+                     player bar while its mode is on, and leaves again when the mode is \
+                     turned off. Off: it stays in the overflow menu, whose button shows a dot \
+                     while a mode in it is on.",
+                ),
+                read_field: |d| d.player_bar_show_active_modes,
+            },
+        },
+        LockPaneSizes {
+            key: "general.lock_pane_sizes",
+            value_type: Bool,
+            setter: |mgr, v: bool| mgr.set_lock_pane_sizes(v),
+            toml_apply: |ts, p| p.lock_pane_sizes = ts.lock_pane_sizes,
+            read: |src, out| out.lock_pane_sizes = src.lock_pane_sizes,
+            write: |ps, ts| ts.lock_pane_sizes = ps.lock_pane_sizes,
+            ui_meta: {
+                label: "Lock Pane Sizes",
+                category: "Layout",
+                subtitle: Some(
+                    "On: the gaps between panes resize them only while the layout editor is \
+                     open. Off: drag a gap at any time.",
+                ),
+                read_field: |d| d.lock_pane_sizes,
+            },
+        },
+        NavMenuAtEnd {
+            key: "general.nav_menu_at_end",
+            value_type: Bool,
+            setter: |mgr, v: bool| mgr.set_nav_menu_at_end(v),
+            toml_apply: |ts, p| p.nav_menu_at_end = ts.nav_menu_at_end,
+            read: |src, out| out.nav_menu_at_end = src.nav_menu_at_end,
+            write: |ps, ts| ts.nav_menu_at_end = ps.nav_menu_at_end,
+            ui_meta: {
+                label: "App Menu Button at End",
+                category: "Navigation",
+                subtitle: Some(
+                    "On: the app menu button sits at the right end of the top bar, or the                      bottom of the sidebar. Off: at the left end, or the top.",
+                ),
+                read_field: |d| d.nav_menu_at_end,
             },
         },
         TrackInfoDisplaySetting {
@@ -108,8 +163,7 @@ define_settings! {
                 label: "Metadata Strip",
                 category: "Layout",
                 subtitle: Some("Where to show the now-playing metadata strip"),
-                default: "Player Bar Above",
-                options: TrackInfoDisplay::LABELS,
+                options: TrackInfoDisplay::PLACEMENT_LABELS,
                 read_field: |d| d.track_info_display.as_ref(),
             },
         },
@@ -126,7 +180,6 @@ define_settings! {
                 subtitle: Some(
                     "Controls how many rows are visible · fewer rows = larger artwork & text",
                 ),
-                default: "Default",
                 options: SlotRowHeight::LABELS,
                 read_field: |d| d.slot_row_height.as_ref(),
             },
@@ -144,7 +197,6 @@ define_settings! {
                 subtitle: Some(
                     "A sidebar left of the content with the playing track's title, artist and album card",
                 ),
-                default: false,
                 read_field: |d| d.now_playing_sidebar,
             },
         },
@@ -159,8 +211,24 @@ define_settings! {
                 label: "Horizontal Volume Controls",
                 category: "Layout",
                 subtitle: Some("Stack volume sliders horizontally in the player bar"),
-                default: false,
                 read_field: |d| d.horizontal_volume,
+            },
+        },
+        ToolbarStyleSetting {
+            key: "general.toolbar_style",
+            value_type: Enum,
+            setter: |mgr, v: String| mgr.set_toolbar_style(ToolbarStyle::from_label(&v)),
+            toml_apply: |ts, p| p.toolbar_style = ts.toolbar_style,
+            read: |src, out| out.toolbar_style = src.toolbar_style,
+            write: |ps, ts| ts.toolbar_style = ps.toolbar_style,
+            ui_meta: {
+                label: "Toolbar Style",
+                category: "Slot List",
+                subtitle: Some(
+                    "Full is the tall sort and search bar. Compact is a one-line strip with the same controls that never changes height, so the rows under it never move.",
+                ),
+                options: ToolbarStyle::LABELS,
+                read_field: |d| d.toolbar_style.as_ref(),
             },
         },
         AutohideToolbar {
@@ -176,7 +244,6 @@ define_settings! {
                 subtitle: Some(
                     "Collapse the sort & search bar to a thin line until you hover it or use a sort/search shortcut",
                 ),
-                default: true,
                 read_field: |d| d.autohide_toolbar,
             },
         },
@@ -191,7 +258,6 @@ define_settings! {
                 label: "Toolbar Hidden Height",
                 category: "Slot List",
                 subtitle: Some("Height of the collapsed toolbar's hover strip"),
-                default: 4_i64,
                 min: i64::from(AUTOHIDE_TOOLBAR_HEIGHT_MIN),
                 max: i64::from(AUTOHIDE_TOOLBAR_HEIGHT_MAX),
                 step: 1_i64,
@@ -212,7 +278,6 @@ define_settings! {
                 subtitle: Some(
                     "Show a centered accent bar on the collapsed toolbar as a hover hint",
                 ),
-                default: true,
                 read_field: |d| d.autohide_toolbar_grip,
             },
         },
@@ -229,7 +294,6 @@ define_settings! {
                 label: "Collapsed Appearance",
                 category: "Slot List",
                 subtitle: Some("What stays on screen while the bar is hidden"),
-                default: "Count strip",
                 options: CollapsedAppearance::LABELS,
                 read_field: |d| d.autohide_collapsed_appearance.as_ref(),
             },
@@ -251,7 +315,6 @@ define_settings! {
                      Always: a permanent track keeps a column reserved on the right · \
                      Hidden: no scrollbar at all",
                 ),
-                default: "Always",
                 options: ScrollbarVisibility::LABELS,
                 read_field: |d| d.scrollbar_visibility.as_ref(),
             },
@@ -270,7 +333,6 @@ define_settings! {
                     "Phosphor: the default solid glyphs (a nod to Claude) · \
                      Lucide: the original thin-outline alternate",
                 ),
-                default: "Phosphor",
                 options: IconSet::LABELS,
                 read_field: |d| d.icon_set.as_ref(),
             },
@@ -286,7 +348,6 @@ define_settings! {
                 label: "Font Size",
                 category: "Font & Icons",
                 subtitle: Some("Scales all text; 14px is the designed size"),
-                default: 14_i64,
                 min: i64::from(FONT_SIZE_PX_MIN),
                 max: i64::from(FONT_SIZE_PX_MAX),
                 step: 1_i64,
@@ -308,7 +369,6 @@ define_settings! {
                     "Shifts every text weight one step; a font that lacks a weight \
                      uses its nearest one",
                 ),
-                default: "Regular",
                 options: FontWeight::LABELS,
                 read_field: |d| d.font_weight.as_ref(),
             },
@@ -339,6 +399,128 @@ define_settings! {
         },
         // The Player Bar section shows ONE "Seekbar Style" row: this one in
         // every strip mode except MiniPlayer, the mini player's below it there.
+        PlayerBarStyleSetting {
+            key: "general.player_bar_style",
+            value_type: Enum,
+            setter: |mgr, v: String| mgr.set_player_bar_style(PlayerBarStyle::from_label(&v)),
+            toml_apply: |ts, p| p.player_bar_style = ts.player_bar_style,
+            read: |src, out| out.player_bar_style = src.player_bar_style,
+            write: |ps, ts| ts.player_bar_style = ps.player_bar_style,
+            ui_meta: {
+                label: "Player Bar Style",
+                category: "Player Bar",
+                subtitle: Some(
+                    "Standard: the transport, the seek bar, the mode buttons and the volume in \
+                     one row. Mini Player: a cover with the title, artist and album beside the \
+                     transport, and the seek bar across the top. The mini player names the \
+                     song itself, so a Metadata Strip set to the player bar is not shown with \
+                     it.",
+                ),
+                options: PlayerBarStyle::LABELS,
+                read_field: |d| d.player_bar_style.as_ref(),
+            },
+        },
+        PlayerBarOverCover {
+            key: "general.player_bar_over_cover",
+            value_type: Bool,
+            setter: |mgr, v: bool| mgr.set_player_bar_over_cover(v),
+            toml_apply: |ts, p| p.player_bar_over_cover = ts.player_bar_over_cover,
+            read: |src, out| out.player_bar_over_cover = src.player_bar_over_cover,
+            write: |ps, ts| ts.player_bar_over_cover = ps.player_bar_over_cover,
+            ui_meta: {
+                label: "Over the Cover",
+                category: "Player Bar",
+                subtitle: Some(
+                    "On: while the Queue's cover or a Now Playing, Browsing Art, Visualizer or \
+                     Lyrics pane is on screen, the player bar leaves the bottom edge, and the Now \
+                     Playing card (or the bar itself, by its style) comes up over that cover when \
+                     you point at it or press a playback key, then goes away. Off: the bar stays \
+                     docked where the layout puts it.",
+                ),
+                read_field: |d| d.player_bar_over_cover,
+            },
+        },
+        PlayerBarOverCoverStyle {
+            key: "general.player_bar_over_cover_style",
+            value_type: Enum,
+            setter: |mgr, v: String| {
+                mgr.set_player_bar_over_cover_style(OverCoverStyle::from_label(&v))
+            },
+            toml_apply: |ts, p| p.player_bar_over_cover_style = ts.player_bar_over_cover_style,
+            read: |src, out| out.player_bar_over_cover_style = src.player_bar_over_cover_style,
+            write: |ps, ts| ts.player_bar_over_cover_style = ps.player_bar_over_cover_style,
+            ui_meta: {
+                label: "Over the Cover Style",
+                category: "Player Bar",
+                subtitle: Some(
+                    "Card: a panel inset over the cover with the song, the seek bar, the \
+                     transport and the volume. Bar: the player bar itself, across the bottom \
+                     of the cover.",
+                ),
+                options: OverCoverStyle::LABELS,
+                read_field: |d| d.player_bar_over_cover_style.as_ref(),
+            },
+        },
+        PlayerBarCardSurface {
+            key: "general.player_bar_card_surface",
+            value_type: Enum,
+            setter: |mgr, v: String| {
+                mgr.set_player_bar_card_surface(CoverCardSurface::from_label(&v))
+            },
+            toml_apply: |ts, p| p.player_bar_card_surface = ts.player_bar_card_surface,
+            read: |src, out| out.player_bar_card_surface = src.player_bar_card_surface,
+            write: |ps, ts| ts.player_bar_card_surface = ps.player_bar_card_surface,
+            ui_meta: {
+                label: "Card Surface",
+                category: "Player Bar",
+                subtitle: Some(
+                    "Tinted: the cover's main colour, darkened under light text or lightened \
+                     under dark. Theme: the theme's own raised surface.",
+                ),
+                options: CoverCardSurface::LABELS,
+                read_field: |d| d.player_bar_card_surface.as_ref(),
+            },
+        },
+        PlayerBarCardPosition {
+            key: "general.player_bar_card_position",
+            value_type: Enum,
+            setter: |mgr, v: String| {
+                mgr.set_player_bar_card_position(CoverCardPosition::from_label(&v))
+            },
+            toml_apply: |ts, p| p.player_bar_card_position = ts.player_bar_card_position,
+            read: |src, out| out.player_bar_card_position = src.player_bar_card_position,
+            write: |ps, ts| ts.player_bar_card_position = ps.player_bar_card_position,
+            ui_meta: {
+                label: "Card Position",
+                category: "Player Bar",
+                subtitle: Some(
+                    "Top: along the cover's top edge. Middle: across its middle. Bottom: along \
+                     its bottom edge, or its top edge over a Browsing Art pane following a \
+                     library view, whose details sit at the bottom. Where no cover has room \
+                     for it, the card comes up from the window's bottom edge instead.",
+                ),
+                options: CoverCardPosition::LABELS,
+                read_field: |d| d.player_bar_card_position.as_ref(),
+            },
+        },
+        PlayerBarOverCoverAutoHide {
+            key: "general.player_bar_over_cover_auto_hide",
+            value_type: Bool,
+            setter: |mgr, v: bool| mgr.set_player_bar_over_cover_auto_hide(v),
+            toml_apply: |ts, p| p.player_bar_over_cover_auto_hide = ts.player_bar_over_cover_auto_hide,
+            read: |src, out| out.player_bar_over_cover_auto_hide = src.player_bar_over_cover_auto_hide,
+            write: |ps, ts| ts.player_bar_over_cover_auto_hide = ps.player_bar_over_cover_auto_hide,
+            ui_meta: {
+                label: "Auto-Hide",
+                category: "Player Bar",
+                subtitle: Some(
+                    "On: the card (or the bar) slides away once the pointer rests or leaves the \
+                     cover, and comes back when you point at it or press a playback key. Off: \
+                     it stays up over the cover, even while the window is in the background.",
+                ),
+                read_field: |d| d.player_bar_over_cover_auto_hide,
+            },
+        },
         SeekbarStyleSetting {
             key: "general.seekbar_style",
             value_type: Enum,
@@ -350,7 +532,6 @@ define_settings! {
                 label: "Seekbar Style",
                 category: "Player Bar",
                 subtitle: Some(SEEKBAR_STYLE_SUBTITLE),
-                default: "Classic",
                 options: SeekbarStyle::LABELS,
                 read_field: |d| d.seekbar_style.as_ref(),
             },
@@ -368,7 +549,6 @@ define_settings! {
                 label: "Seekbar Style",
                 category: "Player Bar",
                 subtitle: Some(SEEKBAR_STYLE_SUBTITLE),
-                default: "Capsule",
                 options: SeekbarStyle::LABELS,
                 read_field: |d| d.mini_player_seekbar_style.as_ref(),
             },
@@ -387,7 +567,6 @@ define_settings! {
                 subtitle: Some(
                     "Make title and artist text clickable to navigate to albums and artists",
                 ),
-                default: false,
                 read_field: |d| d.slot_text_links,
             },
         },
@@ -470,7 +649,6 @@ define_settings! {
                     "Render artist/album/title as a single scrolling unit \
                      with one set of bookends",
                 ),
-                default: false,
                 read_field: |d| d.strip_merged_mode,
             },
         },
@@ -487,7 +665,6 @@ define_settings! {
                 subtitle: Some(
                     "Prefix each field with its name (title:, artist:, album:)",
                 ),
-                default: true,
                 read_field: |d| d.strip_show_labels,
             },
         },
@@ -502,7 +679,6 @@ define_settings! {
                 label: "Field Separator",
                 category: "Metadata Strip",
                 subtitle: Some("Character used to join fields in merged mode"),
-                default: "Slash /",
                 options: StripSeparator::LABELS,
                 read_field: |d| d.strip_separator.as_ref(),
             },
@@ -518,7 +694,6 @@ define_settings! {
                 label: "Click Action",
                 category: "Metadata Strip",
                 subtitle: Some("What happens when you click the track info strip"),
-                default: "Go to Queue",
                 options: StripClickAction::LABELS,
                 read_field: |d| d.strip_click_action.as_ref(),
             },
@@ -539,7 +714,6 @@ define_settings! {
                      Always (Vertical): stack artwork above the slot list · \
                      Never: hidden everywhere",
                 ),
-                default: "Auto",
                 options: ArtworkColumnMode::LABELS,
                 read_field: |d| d.artwork_column_mode.as_ref(),
             },
@@ -573,9 +747,67 @@ define_settings! {
                      mode) so the visualizer stands out; lyrics and the visualizer stay. Hide \
                      in Theater Mode keeps covers in the Queue and Radios columns",
                 ),
-                default: "Show",
                 options: ArtworkCover::LABELS,
                 read_field: |d| d.artwork_cover.as_ref(),
+            },
+        },
+        CoverPaneFitSetting {
+            key: "general.cover_pane_fit",
+            value_type: Enum,
+            setter: |mgr, v: String| mgr.set_cover_pane_fit(CoverPaneFit::from_label(&v)),
+            toml_apply: |ts, p| p.cover_pane_fit = ts.cover_pane_fit,
+            read: |src, out| out.cover_pane_fit = src.cover_pane_fit,
+            write: |ps, ts| ts.cover_pane_fit = ps.cover_pane_fit,
+            ui_meta: {
+                label: "Cover Pane Fit",
+                category: "Artwork Column",
+                subtitle: Some(
+                    "How the Now Playing and Browsing Art panes of a pane layout size the cover, \
+                     whatever the artwork column's mode · Native keeps its shape, the space \
+                     beside it plain or filled by Extend Cover Edges, Crop to Fill fills the pane and cuts off what does \
+                     not fit, Stretch fills it edge to edge · also in the cover's right-click menu",
+                ),
+                options: CoverPaneFit::LABELS,
+                read_field: |d| d.cover_pane_fit.as_ref(),
+            },
+        },
+        CoverExtendEdges {
+            key: "general.cover_extend_edges",
+            value_type: Bool,
+            setter: |mgr, v: bool| mgr.set_cover_extend_edges(v),
+            toml_apply: |ts, p| p.cover_extend_edges = ts.cover_extend_edges,
+            read: |src, out| out.cover_extend_edges = src.cover_extend_edges,
+            write: |ps, ts| ts.cover_extend_edges = ps.cover_extend_edges,
+            ui_meta: {
+                label: "Extend Cover Edges",
+                category: "Artwork Column",
+                subtitle: Some(
+                    "With Native Shape, the cover's outer edges stretch across the empty space \
+                     beside it and fade into the backdrop, in the Now Playing and Browsing Art \
+                     panes and Theater Mode · Off leaves the plain backdrop · also in the \
+                     cover's right-click menu",
+                ),
+                read_field: |d| d.cover_extend_edges,
+            },
+        },
+        TheaterCoverFitSetting {
+            key: "general.theater_cover_fit",
+            value_type: Enum,
+            setter: |mgr, v: String| mgr.set_theater_cover_fit(CoverPaneFit::from_label(&v)),
+            toml_apply: |ts, p| p.theater_cover_fit = ts.theater_cover_fit,
+            read: |src, out| out.theater_cover_fit = src.theater_cover_fit,
+            write: |ps, ts| ts.theater_cover_fit = ps.theater_cover_fit,
+            ui_meta: {
+                label: "Theater Cover Fit",
+                category: "Theater",
+                subtitle: Some(
+                    "How Theater Mode sizes the cover · Native keeps its shape, the space \
+                     beside it plain or filled by Extend Cover Edges, Crop to Fill fills the screen and cuts off what does \
+                     not fit, Stretch fills it edge to edge · also in Theater Mode's \
+                     right-click menu",
+                ),
+                options: CoverPaneFit::LABELS,
+                read_field: |d| d.theater_cover_fit.as_ref(),
             },
         },
         TheaterControlsSetting {
@@ -593,7 +825,6 @@ define_settings! {
                      key activity and brings it back on any movement. Always shown keeps it on \
                      screen. Always hidden keeps it away; hotkeys still work",
                 ),
-                default: "Auto-hide",
                 options: TheaterControls::LABELS,
                 read_field: |d| d.theater_controls.as_ref(),
             },
@@ -613,7 +844,6 @@ define_settings! {
                      restores it. Off: only the layout changes; your compositor's fullscreen \
                      key still works on top",
                 ),
-                default: false,
                 read_field: |d| d.theater_window_fullscreen,
             },
         },
@@ -632,7 +862,6 @@ define_settings! {
                      button) swells the cover on each kick drum. Subtle is a gentle pulse, \
                      Punchy a clear bump",
                 ),
-                default: "Subtle",
                 options: CoverBeatStrength::LABELS,
                 read_field: |d| d.cover_beat_strength.as_ref(),
             },
@@ -650,7 +879,6 @@ define_settings! {
                 subtitle: Some(
                     "Maximum fraction of the window's short axis the Auto-mode artwork can grow to",
                 ),
-                default: f64::from(ARTWORK_AUTO_MAX_PCT_DEFAULT),
                 min: f64::from(ARTWORK_AUTO_MAX_PCT_MIN),
                 max: f64::from(ARTWORK_AUTO_MAX_PCT_MAX),
                 step: 0.05_f64, unit: "",
@@ -672,11 +900,32 @@ define_settings! {
                      Always (Vertical Native / Stretched) modes · drag the handle \
                      below the artwork for live resize",
                 ),
-                default: f64::from(ARTWORK_VERTICAL_HEIGHT_PCT_DEFAULT),
                 min: f64::from(ARTWORK_VERTICAL_HEIGHT_PCT_MIN),
                 max: f64::from(ARTWORK_VERTICAL_HEIGHT_PCT_MAX),
                 step: 0.05_f64, unit: "",
                 read_field: |d| d.artwork_vertical_height_pct,
+            },
+        },
+        UiScaleSetting {
+            key: "general.ui_scale",
+            value_type: Float,
+            setter: |mgr, v: f64| mgr.set_ui_scale(v as f32),
+            toml_apply: |ts, p| p.ui_scale = ts.ui_scale,
+            read: |src, out| out.ui_scale = src.ui_scale,
+            write: |ps, ts| ts.ui_scale = ps.ui_scale,
+            ui_meta: {
+                label: "Interface Scale",
+                category: "Font & Icons",
+                subtitle: Some(
+                    "Draws the whole window bigger or smaller, like a browser's zoom: text, \
+                     icons, rows, bars and gaps. 50% fits twice as much on screen, 200% draws \
+                     everything twice as big. Zoom In / Zoom Out (Ctrl+= / Ctrl+- by default) \
+                     step it 10%, Reset Zoom (Ctrl+0) goes back to 100%",
+                ),
+                min: f64::from(UI_SCALE_MIN),
+                max: f64::from(UI_SCALE_MAX),
+                step: f64::from(UI_SCALE_SLIDER_STEP), unit: "%",
+                read_field: |d| d.ui_scale,
             },
         },
     ],
@@ -686,8 +935,8 @@ define_settings! {
         // no dispatch arm, no ui_meta row. Their write paths live elsewhere
         // (see each entry).
         //
-        // `font_family` routes through Message::ApplyFont in the UI crate
-        // (font picker modal), not the tab dispatcher.
+        // `font_family` routes through `SettingsAction::WriteFontFamily` in
+        // the UI crate (the font picker modal), not the tab dispatcher.
         FontFamily {
             key: "interface.font_family",
             toml_apply: |ts, p| p.font_family = ts.font_family.clone(),
@@ -710,6 +959,48 @@ define_settings! {
             toml_apply: |ts, p| p.nav_tab_order = ts.nav_tab_order.clone(),
             read: |src, out| out.nav_tab_order = src.nav_tab_order.clone(),
             write: |ps, ts| ts.nav_tab_order = ps.nav_tab_order.clone(),
+        },
+        // `nav_hidden_items` persists from the Visible Tabs / Visible Buttons
+        // rows and a tab's Hide Tab menu entry (`NavItem`, UI crate). The rows
+        // are hand-written ToggleSets whose badges the UI handles itself.
+        NavHiddenItems {
+            key: "interface.nav_hidden_items",
+            toml_apply: |ts, p| p.nav_hidden_items = ts.nav_hidden_items.clone(),
+            read: |src, out| out.nav_hidden_items = src.nav_hidden_items.clone(),
+            write: |ps, ts| ts.nav_hidden_items = ps.nav_hidden_items.clone(),
+        },
+        // `player_bar_menu_modes` persists from the two Mode Buttons rows
+        // (`ModeId`, UI crate): hand-written ToggleSets whose badges the UI
+        // handles itself, like the nav's.
+        PlayerBarMenuModes {
+            key: "interface.player_bar_menu_modes",
+            toml_apply: |ts, p| p.player_bar_menu_modes = ts.player_bar_menu_modes.clone(),
+            read: |src, out| out.player_bar_menu_modes = src.player_bar_menu_modes.clone(),
+            write: |ps, ts| ts.player_bar_menu_modes = ps.player_bar_menu_modes.clone(),
+        },
+        // `pane_layout` persists from the layout editor (`LayoutMessage`): a
+        // spec string, no Settings row.
+        PaneLayout {
+            key: "interface.pane_layout",
+            toml_apply: |ts, p| p.pane_layout = ts.pane_layout.clone(),
+            read: |src, out| out.pane_layout = src.pane_layout.clone(),
+            write: |ps, ts| ts.pane_layout = ps.pane_layout.clone(),
+        },
+        // `saved_layouts` persists from the layout editor's Save chip and the
+        // `layout save` verb: `"<name>: <spec>"` entries, no Settings row.
+        SavedLayouts {
+            key: "interface.saved_layouts",
+            toml_apply: |ts, p| p.saved_layouts = ts.saved_layouts.clone(),
+            read: |src, out| out.saved_layouts = src.saved_layouts.clone(),
+            write: |ps, ts| ts.saved_layouts = ps.saved_layouts.clone(),
+        },
+        // `layout_rules` persists from a saved layout's size toggle in the
+        // layout editor and the `layout rule` verb: no Settings row.
+        LayoutRules {
+            key: "interface.layout_rules",
+            toml_apply: |ts, p| p.layout_rules = ts.layout_rules.clone(),
+            read: |src, out| out.layout_rules = src.layout_rules.clone(),
+            write: |ps, ts| ts.layout_rules = ps.layout_rules.clone(),
         },
     ]
 }
@@ -746,13 +1037,26 @@ mod tests {
             autohide_toolbar_height: 6,
             autohide_toolbar_grip: true,
             autohide_collapsed_appearance: "Hairline".into(),
+            toolbar_style: "Full".into(),
             mini_player_show_volume: true,
             mini_player_show_modes: true,
             mini_player_show_artwork: true,
             seekbar_style: "Classic".into(),
+            player_bar_style: "Standard".into(),
             mini_player_seekbar_style: "Capsule".into(),
             slot_text_links: true,
             number_keys_follow_tab_order: true,
+            nav_tab_order: Vec::new(),
+            nav_hidden_items: Vec::new(),
+            player_bar_menu_modes: Vec::new(),
+            player_bar_show_active_modes: false,
+            player_bar_over_cover: false,
+            player_bar_over_cover_style: "Card".into(),
+            player_bar_card_surface: "Tinted".into(),
+            player_bar_card_position: "Bottom".into(),
+            player_bar_over_cover_auto_hide: true,
+            lock_pane_sizes: false,
+            nav_menu_at_end: false,
             scrollbar_visibility: "Always".into(),
             icon_set: "Phosphor".into(),
             font_size_px: 14,
@@ -774,43 +1078,47 @@ mod tests {
             artwork_column_mode: "Auto".into(),
             artwork_column_stretch_fit: "Cover".into(),
             artwork_cover: "Show".into(),
+            cover_pane_fit: "Native".into(),
+            theater_cover_fit: "Native".into(),
+            cover_extend_edges: true,
             theater_controls: "Auto-hide".into(),
             theater_window_fullscreen: false,
             cover_beat_strength: "Subtle".into(),
             artwork_auto_max_pct: 0.40,
             artwork_vertical_height_pct: 0.40,
+            ui_scale: 1.0,
         }
     }
 
-    /// 22 entries get ui_meta — 5 Layout + 5 Slot List (autohide toggle +
-    /// collapsed-appearance + hidden-height + grip + scrollbar visibility) +
-    /// 1 Views + 1 Appearance (icon set) + 2 Font & Icons (size, weight) + 4 Metadata Strip + 4 Artwork Column
-    /// (mode dropdown + cover art dropdown + auto-max-pct slider +
-    /// vertical-height slider + cover beat strength) + 2 Theater (controls + fills
-    /// the screen). The
+    /// 39 entries get ui_meta — 7 Layout + 1 Navigation (menu at the end) +
+    /// 6 Slot List (toolbar style + autohide toggle + collapsed-appearance +
+    /// hidden-height + grip + scrollbar visibility) + 1 Views + 1 Appearance
+    /// (icon set) + 9 Player Bar (the bar's style, Over the Cover, its style,
+    /// card surface, card position and Auto-Hide, the two seek bar styles,
+    /// Show Active Mode Buttons) + 4 Metadata Strip + 6 Artwork Column
+    /// (mode dropdown + cover art dropdown + cover pane fit dropdown +
+    /// Extend Cover Edges + auto-max-pct slider + vertical-height slider) + 3 Theater (cover fit + controls + fills the screen) +
+    /// 1 Interface Scale slider (Font & Icons). The
     /// mini-player show-volume/show-modes toggles and the 8 ToggleSet sub-keys
     /// (`strip_show_*`, `*_artwork_overlay`) plus the conditional
     /// `artwork_column_stretch_fit` stay hand-written.
     #[test]
-    fn build_interface_tab_settings_items_emits_twenty_eight_rows() {
+    fn build_interface_tab_settings_items_emits_thirty_nine_rows() {
         let data = default_interface_data();
         let entries = build_interface_tab_settings_items(&data);
-        assert_eq!(entries.len(), 28);
+        assert_eq!(entries.len(), 39);
         for e in &entries {
             assert!(matches!(e, SettingsEntry::Item(_)));
         }
     }
 
-    /// The Field Separator row's `ui_meta.default` must equal the shipped
-    /// `StripSeparator::default()` label, so "Restore Default" is a correct
-    /// no-op on a fresh install. Pins the 6b179e4 default retune: the literal
-    /// silently lagged at "Dot ·" while the real default moved to Slash.
-    /// (The full per-tab drift class is covered by
-    /// `ui_meta_defaults_match_persisted_player_settings_defaults` below;
-    /// this pin stays because it asserts label-vs-enum rather than the
-    /// projection path.)
+    /// The Field Separator row resets to the shipped
+    /// `StripSeparator::default()` label. Pins the 6b179e4 default retune: a
+    /// hand-written row default lagged at "Dot ·" while the real default
+    /// moved to Slash (rows have had no defaults of their own since
+    /// 2026-12-12; `a_fresh_install_reads_every_rows_reset_value`).
     #[test]
-    fn strip_separator_ui_meta_default_matches_enum_default() {
+    fn strip_separator_resets_to_the_enum_default() {
         use crate::types::player_settings::StripSeparator;
         let item = build_interface_tab_settings_items(&default_interface_data())
             .into_iter()
@@ -822,7 +1130,7 @@ mod tests {
         assert_eq!(
             item.default.display(),
             StripSeparator::default().as_label(),
-            "ui_meta default for general.strip_separator must equal StripSeparator::default()'s label",
+            "general.strip_separator must reset to StripSeparator::default()'s label",
         );
     }
 
@@ -869,6 +1177,68 @@ mod tests {
             ))
         ));
         assert!(!mgr.get_player_settings().strip_show_title);
+    }
+
+    #[test]
+    fn dispatch_interface_theater_cover_fit_persists_via_setter() {
+        use crate::types::player_settings::CoverPaneFit;
+        let (mut mgr, _tmp) = make_test_manager();
+        assert_eq!(
+            mgr.get_player_settings().theater_cover_fit,
+            CoverPaneFit::Native
+        );
+
+        let result = dispatch_interface_tab_setting(
+            "general.theater_cover_fit",
+            SettingValue::Enum {
+                val: "Stretch".to_string(),
+                options: CoverPaneFit::LABELS.to_vec(),
+            },
+            &mut mgr,
+        );
+
+        assert!(matches!(
+            result,
+            Some(Ok(
+                crate::types::settings_side_effect::SettingsSideEffect::None
+            ))
+        ));
+        let settings = mgr.get_player_settings();
+        assert_eq!(settings.theater_cover_fit, CoverPaneFit::Stretch);
+        // The panes' fit is its own setting and stays put.
+        assert_eq!(settings.cover_pane_fit, CoverPaneFit::Native);
+    }
+
+    #[test]
+    fn dispatch_interface_cover_pane_fit_persists_via_setter() {
+        use crate::types::player_settings::CoverPaneFit;
+        let (mut mgr, _tmp) = make_test_manager();
+        assert_eq!(
+            mgr.get_player_settings().cover_pane_fit,
+            CoverPaneFit::Native
+        );
+
+        let result = dispatch_interface_tab_setting(
+            "general.cover_pane_fit",
+            SettingValue::Enum {
+                val: "Crop to Fill".to_string(),
+                options: CoverPaneFit::LABELS.to_vec(),
+            },
+            &mut mgr,
+        );
+
+        assert!(matches!(
+            result,
+            Some(Ok(
+                crate::types::settings_side_effect::SettingsSideEffect::None
+            ))
+        ));
+        assert_eq!(mgr.get_player_settings().cover_pane_fit, CoverPaneFit::Crop);
+        // The artwork column's mode is its own setting and stays put.
+        assert_eq!(
+            mgr.get_player_settings().artwork_column_mode,
+            ArtworkColumnMode::default()
+        );
     }
 
     #[test]
@@ -1026,6 +1396,7 @@ mod tests {
         assert!(keys.contains(&"general.theater_controls"));
         assert!(keys.contains(&"general.theater_window_fullscreen"));
         assert!(keys.contains(&"general.cover_beat_strength"));
+        assert!(keys.contains(&"general.toolbar_style"));
         assert!(keys.contains(&"general.autohide_toolbar"));
         assert!(keys.contains(&"general.autohide_toolbar_height"));
         assert!(keys.contains(&"general.autohide_toolbar_grip"));
@@ -1039,7 +1410,20 @@ mod tests {
         assert!(keys.contains(&"general.mini_player_seekbar_style"));
         assert!(keys.contains(&"general.mini_player_show_artwork"));
         assert!(keys.contains(&"general.number_keys_follow_tab_order"));
-        assert_eq!(keys.len(), 41);
+        assert!(keys.contains(&"general.cover_pane_fit"));
+        assert!(keys.contains(&"general.theater_cover_fit"));
+        assert!(keys.contains(&"general.cover_extend_edges"));
+        assert!(keys.contains(&"general.lock_pane_sizes"));
+        assert!(keys.contains(&"general.nav_menu_at_end"));
+        assert!(keys.contains(&"general.player_bar_show_active_modes"));
+        assert!(keys.contains(&"general.player_bar_style"));
+        assert!(keys.contains(&"general.player_bar_over_cover"));
+        assert!(keys.contains(&"general.player_bar_over_cover_style"));
+        assert!(keys.contains(&"general.player_bar_card_surface"));
+        assert!(keys.contains(&"general.player_bar_card_position"));
+        assert!(keys.contains(&"general.player_bar_over_cover_auto_hide"));
+        assert!(keys.contains(&"general.ui_scale"));
+        assert_eq!(keys.len(), 52);
     }
 
     /// Read-side: `dump_interface_tab_player_settings` copies the migrated
@@ -1082,6 +1466,7 @@ mod tests {
         ps.artwork_column_mode = ArtworkColumnMode::from_label("Never");
         ps.artwork_auto_max_pct = 0.55;
         ps.artwork_vertical_height_pct = 0.65;
+        ps.ui_scale = 1.25;
 
         let mut ts = TomlSettings::default();
         write_interface_tab_toml(&ps, &mut ts);
@@ -1095,71 +1480,66 @@ mod tests {
         );
         assert!((ts.artwork_auto_max_pct - 0.55).abs() < f32::EPSILON);
         assert!((ts.artwork_vertical_height_pct - 0.65).abs() < f32::EPSILON);
-    }
-
-    /// Parity guard: every Interface-tab row's `ui_meta.default` must agree
-    /// with the canonical `PersistedPlayerSettings::default()` projected
-    /// through the production `dump_interface_tab_player_settings` ->
-    /// `InterfaceSettingsData` path. The live UI builds this data from the
-    /// `crate::theme` atomics (src/update/settings.rs), but those atomics are
-    /// synced FROM `LivePlayerSettings` on `PlayerSettingsLoaded`, so the
-    /// dump projection here is the same canonical source. Mirrors the
-    /// Playback guard in `playback.rs`.
-    ///
-    /// Keys in `KNOWN_SPLITS` are pre-existing intentional ui_meta-vs-struct-
-    /// `Default` disagreements awaiting an owner ruling (retune the ui_meta
-    /// literal vs retune the `Default` impl — the latter changes fresh-install
-    /// behavior, the former changes Restore Default). They are pinned with
-    /// `assert_ne!` so each exception self-expires: the moment either side
-    /// moves, the pin fails and the entry must be removed.
-    #[test]
-    fn ui_meta_defaults_match_persisted_player_settings_defaults() {
-        const KNOWN_SPLITS: &[&str] = &[
-            // ui_meta "Default" vs `SlotRowHeight::Compact` ("Compact") in
-            // the struct `Default` impl (settings.rs).
-            "general.slot_row_height",
-            // ui_meta `false` (matching the serde-fill default for
-            // pre-feature redb rows) vs `true` in the struct `Default` impl.
-            "general.strip_merged_mode",
-        ];
-
-        let p = PersistedPlayerSettings::default();
-        let mut live = crate::types::player_settings::LivePlayerSettings::default();
-        dump_interface_tab_player_settings(&p, &mut live);
-
-        // The rows the UI builds from the theme atomics, which the load
-        // handler fills from `live` (held to this by the UI crate's
-        // `every_interface_field_is_applied_on_settings_load`).
-        // `font_family` has no macro row (it routes through
-        // `SettingsAction::WriteFontFamily`) — its value is never visited by the loop.
-        let data = InterfaceSettingsData::from_live(&live);
-
-        for e in build_interface_tab_settings_items(&data) {
-            if let SettingsEntry::Item(item) = e {
-                if KNOWN_SPLITS.contains(&item.key.as_ref()) {
-                    assert_ne!(
-                        item.value.display(),
-                        item.default.display(),
-                        "{} is pinned as a known ui_meta-vs-Default split but now agrees — \
-                         remove it from KNOWN_SPLITS",
-                        item.key
-                    );
-                } else {
-                    assert_eq!(
-                        item.value.display(),
-                        item.default.display(),
-                        "ui_meta default for {} disagrees with PersistedPlayerSettings::default()",
-                        item.key
-                    );
-                }
-            }
-        }
+        assert!((ts.ui_scale - 1.25).abs() < f32::EPSILON);
     }
 
     /// Each bar starts at the seek bar it shipped with (the handle bar, the
     /// mini player's capsule) on every default path: the redb struct, a sparse
     /// config.toml, and the ui_meta "Restore Default" literal (held to the
     /// struct by the parity guard above).
+    /// A config from before the mini player was the player bar's own style
+    /// keeps its mini player: the strip's old choice becomes the style, with
+    /// no strip, from config.toml and from the saved state alike.
+    #[test]
+    fn a_mini_player_strip_mode_is_carried_over_to_the_player_bar_style() {
+        use crate::types::player_settings::PlayerBarStyle;
+        for wire in ["mini_player", "progress_track"] {
+            let text = format!("track_info_display = \"{wire}\"\n");
+            let ts: TomlSettings = toml::from_str(&text).expect(wire);
+            let mut p = PersistedPlayerSettings::default();
+            apply_toml_interface_tab(&ts, &mut p);
+            p.validate();
+            assert_eq!(p.player_bar_style, PlayerBarStyle::MiniPlayer, "{wire}");
+            assert_eq!(p.track_info_display, TrackInfoDisplay::Off, "{wire}");
+        }
+
+        // The saved state (JSON) from an older build.
+        let mut old: PersistedPlayerSettings =
+            serde_json::from_str(r#"{"track_info_display":"mini_player"}"#).unwrap();
+        assert_eq!(old.player_bar_style, PlayerBarStyle::Standard);
+        old.settle_player_bar_style();
+        assert_eq!(old.player_bar_style, PlayerBarStyle::MiniPlayer);
+        assert_eq!(old.track_info_display, TrackInfoDisplay::Off);
+
+        // A strip mode and a style of the new kind are left as they are, and
+        // the two can be combined.
+        let ts: TomlSettings = toml::from_str(
+            "track_info_display = \"top_bar\"\nplayer_bar_style = \"mini_player\"\n",
+        )
+        .unwrap();
+        let mut p = PersistedPlayerSettings::default();
+        apply_toml_interface_tab(&ts, &mut p);
+        p.validate();
+        assert_eq!(p.player_bar_style, PlayerBarStyle::MiniPlayer);
+        assert_eq!(p.track_info_display, TrackInfoDisplay::TopBar);
+
+        // The Metadata Strip row no longer offers it.
+        let rows = build_interface_tab_settings_items(&default_interface_data());
+        let strip_options = rows.iter().find_map(|entry| match entry {
+            SettingsEntry::Item(item) if item.key.as_ref() == "general.track_info_display" => {
+                match &item.value {
+                    SettingValue::Enum { options, .. } => Some(options.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        });
+        assert_eq!(
+            strip_options.as_deref(),
+            Some(TrackInfoDisplay::PLACEMENT_LABELS)
+        );
+    }
+
     #[test]
     fn seekbar_styles_default_to_each_bars_shipped_look() {
         use crate::types::player_settings::SeekbarStyle;
@@ -1175,6 +1555,18 @@ mod tests {
         assert_eq!(old.seekbar_style, SeekbarStyle::Classic);
         assert_eq!(old.mini_player_seekbar_style, SeekbarStyle::Capsule);
         assert!(old.mini_player_show_artwork);
+    }
+
+    /// Extend Cover Edges ships on, and a config.toml or redb row from
+    /// before it loads it on.
+    #[test]
+    fn extend_cover_edges_ships_on_and_an_old_config_loads_it_on() {
+        assert!(PersistedPlayerSettings::default().cover_extend_edges);
+        assert!(TomlSettings::default().cover_extend_edges);
+        let old: PersistedPlayerSettings = serde_json::from_str("{}").expect("empty row");
+        assert!(old.cover_extend_edges);
+        let old_toml: TomlSettings = toml::from_str("").expect("empty [settings]");
+        assert!(old_toml.cover_extend_edges);
     }
 
     #[test]
@@ -1193,6 +1585,74 @@ mod tests {
         let live = mgr.get_player_settings();
         assert_eq!(live.mini_player_seekbar_style, SeekbarStyle::Waveform);
         assert_eq!(live.seekbar_style, SeekbarStyle::Classic);
+    }
+
+    /// Over the Cover Style, Card Surface, Card Position and Auto-Hide: a
+    /// row's value persists through its setter, and config.toml's values
+    /// load and write back.
+    #[test]
+    fn the_over_the_cover_style_card_surface_position_and_auto_hide_persist_and_round_trip() {
+        let (mut mgr, _tmp) = make_test_manager();
+        let live = mgr.get_player_settings();
+        assert_eq!(live.player_bar_over_cover_style, OverCoverStyle::Card);
+        assert_eq!(live.player_bar_card_surface, CoverCardSurface::Tinted);
+        assert_eq!(live.player_bar_card_position, CoverCardPosition::Bottom);
+
+        for (key, val) in [
+            ("general.player_bar_over_cover_style", "Bar"),
+            ("general.player_bar_card_surface", "Theme"),
+            ("general.player_bar_card_position", "Top"),
+        ] {
+            let result = dispatch_interface_tab_setting(
+                key,
+                SettingValue::Enum {
+                    val: val.into(),
+                    options: vec![],
+                },
+                &mut mgr,
+            );
+            assert!(matches!(result, Some(Ok(_))), "{key}: dispatch claimed it");
+        }
+        assert!(live.player_bar_over_cover_auto_hide, "Auto-Hide ships on");
+        let result = dispatch_interface_tab_setting(
+            "general.player_bar_over_cover_auto_hide",
+            SettingValue::Bool(false),
+            &mut mgr,
+        );
+        assert!(
+            matches!(result, Some(Ok(_))),
+            "Auto-Hide: dispatch claimed it"
+        );
+        let live = mgr.get_player_settings();
+        assert_eq!(live.player_bar_over_cover_style, OverCoverStyle::Bar);
+        assert_eq!(live.player_bar_card_surface, CoverCardSurface::Theme);
+        assert_eq!(live.player_bar_card_position, CoverCardPosition::Top);
+        assert!(!live.player_bar_over_cover_auto_hide);
+
+        let ts: TomlSettings = toml::from_str(
+            "player_bar_over_cover_style = \"bar\"\nplayer_bar_card_surface = \"theme\"\n\
+             player_bar_card_position = \"middle\"\nplayer_bar_over_cover_auto_hide = false\n",
+        )
+        .expect("parse [settings]");
+        let mut p = PersistedPlayerSettings::default();
+        assert!(p.player_bar_over_cover_auto_hide, "absent, it is on");
+        apply_toml_interface_tab(&ts, &mut p);
+        assert_eq!(p.player_bar_over_cover_style, OverCoverStyle::Bar);
+        assert_eq!(p.player_bar_card_surface, CoverCardSurface::Theme);
+        assert_eq!(p.player_bar_card_position, CoverCardPosition::Middle);
+        assert!(!p.player_bar_over_cover_auto_hide);
+
+        let mut live = crate::types::player_settings::LivePlayerSettings::default();
+        live.player_bar_over_cover_style = p.player_bar_over_cover_style;
+        live.player_bar_card_surface = p.player_bar_card_surface;
+        live.player_bar_card_position = p.player_bar_card_position;
+        live.player_bar_over_cover_auto_hide = p.player_bar_over_cover_auto_hide;
+        let mut back = TomlSettings::default();
+        write_interface_tab_toml(&live, &mut back);
+        assert_eq!(back.player_bar_over_cover_style, OverCoverStyle::Bar);
+        assert_eq!(back.player_bar_card_surface, CoverCardSurface::Theme);
+        assert_eq!(back.player_bar_card_position, CoverCardPosition::Middle);
+        assert!(!back.player_bar_over_cover_auto_hide);
     }
 
     /// Player Bar Above is the shipped metadata strip: the Mini Player's

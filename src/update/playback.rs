@@ -12,6 +12,7 @@ use crate::{
     app_message::{Message, PlaybackMessage, ScrobbleMessage, ToastMessage},
     services::mpris_art_writer::{self, MprisArtItem},
     state::StreamOrigin,
+    update::components::Playing,
     views,
 };
 
@@ -307,6 +308,38 @@ struct MprisUpdate<'a> {
 
 /// Why a song failed to play, in plain words for a toast: a busy server
 /// and one that didn't answer read as such, anything else as its error.
+/// What a Play from stopped starts ([`Nokkvi::start_plan`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StartFrom {
+    /// The stopped station, from the top (radio mode stays on).
+    Station(nokkvi_data::types::radio_station::RadioStation),
+    /// What the engine holds: the stopped song, from its top, or a song cued
+    /// for the next Play (a pulled queue, a removal while stopped).
+    Held,
+    /// The highlighted queue row (`cold_start_entry_id`): nothing played
+    /// this session.
+    Row(u64),
+    /// Nothing to start: no station and an empty queue.
+    Nothing,
+}
+
+/// The answer to a start from stopped: a tick on success, else the failure
+/// toast, with `what` in the log line.
+fn play_start_result(result: anyhow::Result<()>, what: &str) -> Message {
+    match result {
+        Ok(()) => Message::Playback(PlaybackMessage::Tick),
+        Err(e) => {
+            tracing::error!(" Starting {what} from stopped failed: {e}");
+            Message::Toast(crate::app_message::ToastMessage::Push(
+                nokkvi_data::types::toast::Toast::new(
+                    format!("Failed to start playback: {}", play_failure_text(&e)),
+                    nokkvi_data::types::toast::ToastLevel::Error,
+                ),
+            ))
+        }
+    }
+}
+
 pub(crate) fn play_failure_text(error: &anyhow::Error) -> String {
     use nokkvi_data::audio::{NoAnswer, ServerBusy, error_is};
     if error_is::<ServerBusy>(error) {
@@ -506,6 +539,7 @@ impl Nokkvi {
                 let dur = engine.duration();
                 let playing = engine.playing();
                 let paused = engine.immediate_paused();
+                let engine_loaded = !engine.source().is_empty();
                 let sample_rate = engine.sample_rate();
                 // Build-time bit-perfect fact for the honest badge: whether the
                 // CURRENTLY-PLAYING stream was actually built bit-perfect, not
@@ -689,6 +723,7 @@ impl Nokkvi {
                     art_url: art.uri,
                     cover: art.cover,
                     engine_on_item,
+                    engine_loaded,
                     announced_row_gone,
                     read_at,
                     random,
@@ -738,6 +773,7 @@ impl Nokkvi {
             art_url,
             cover,
             engine_on_item,
+            engine_loaded,
             announced_row_gone,
             read_at,
             random,
@@ -773,6 +809,7 @@ impl Nokkvi {
         let tick_current = tick_matches_active_item(station_id.as_deref(), &self.active_playback);
         let queue_tick = tick_current && self.active_playback.is_queue();
         self.playback.engine_elsewhere = !(tick_current && engine_on_item);
+        self.playback.engine_loaded = engine_loaded;
 
         // A seek that reopened the stream failed (a busy server, the
         // network); the old stream played on. The engine hands it over once.
@@ -865,6 +902,9 @@ impl Nokkvi {
         // Update playback and mode fields
         let prev_rate = self.playback.sample_rate;
         let prev_playing = self.playback.playing;
+        // Whether the transport was live (playing or paused) before this
+        // tick: only then was the lyrics layer drawn for the song before.
+        let transport_was_live = prev_playing || self.playback.paused;
         if position_is_current {
             self.playback.position = pos;
         }
@@ -1040,7 +1080,7 @@ impl Nokkvi {
         let mut tasks: Vec<Task<Message>> = Vec::new();
 
         // Scrobble: song change detection + previous-song submission
-        let song_changed = self.scrobble.current_song_id != song_id;
+        let song_changed = self.scrobble.tracked_song_id != song_id;
 
         // PipeWire stream description update
         let pw_title = if is_stopped || self.playback.title.is_empty() {
@@ -1086,15 +1126,28 @@ impl Nokkvi {
         self.scrobble.heard = heard;
 
         if queue_tick {
+            // The playing row's mirror names this tick's row before anything
+            // below reads the playing row (`queue_song`, the cover key).
+            // Refreshed after the song-change block, it still named the row
+            // before at a song change, so the landed song's full-size cover
+            // and thumbnail were looked up under the previous song's cover
+            // (a cached one asked for nothing, and the panel kept the
+            // thumbnail). Refreshed on EVERY queue tick, index change or
+            // not: a same-index queue swap (a genre played at index 0 over a
+            // queue parked at index 0) stamps a fresh entry id at that row,
+            // and a mirror gated on the index left `entry_id` stale, failing
+            // the entry-id half of the queue view's `is_current` test (the
+            // playing row's glow and sheen never armed).
+            let prev_index = self.queue_current.index;
+            self.queue_current.index = current_index;
+            self.queue_current.entry_id = current_entry_id;
+
             if song_changed {
-                // Reset gapless flag BEFORE scrobble updates current_song_id.
+                // Reset gapless flag BEFORE scrobble updates tracked_song_id.
                 // Must happen here because consume mode can cause the queue index
                 // to round-trip (0→1→0), making the index-based reset in
                 // handle_queue_focus_change miss the song transition.
                 self.engine.gapless_preparing = false;
-                // Theater Mode rolls its cover over to the new track; read
-                // before the scrobble handler moves `current_song_id`.
-                self.begin_theater_roll(song_id.as_deref());
                 self.handle_scrobble_on_song_change(&song_id, pos, &mut tasks);
 
                 // Warm the now-playing track's artwork independent of the
@@ -1104,7 +1157,7 @@ impl Nokkvi {
                 // so skipping to a track that's filtered out of / scrolled away
                 // from the view leaves its album cold and the thumbnail gray
                 // until the row is scrolled in. `now_playing_artwork_to_warm`
-                // (resolved after `reset_for_new_song` updated current_song_id
+                // (resolved after `reset_for_new_song` updated tracked_song_id
                 // above, so it names the LANDED track) returns the cold album;
                 // fetch its 80px mini into `album_art`, the LRU the mini-player
                 // fallback reads. Deduped (Some only when neither LRU is warm
@@ -1116,10 +1169,12 @@ impl Nokkvi {
                     tasks.push(task);
                 }
 
-                // Theater Mode shows the playing cover full-window, and only
-                // the Queue's centered-row prefetch loads large art; load the
-                // landed album's large cover here while theater is active.
-                if self.theater.active
+                // Every surface that draws the playing cover needs the landed
+                // song's at full size. The queue's reload loads its centred
+                // row's, which is the playing one only once auto-follow has
+                // moved the centre there first: never with auto-follow off,
+                // and not when a click left the follow suppressed.
+                if self.playing_cover_drawn_full_size()
                     && let Some(task) = self.theater_large_art_task()
                 {
                     tasks.push(task);
@@ -1141,8 +1196,14 @@ impl Nokkvi {
                     // UI-timed off the crossfade duration (the engine's blend
                     // phase isn't surfaced to the UI); a hard swap when
                     // crossfade is off. Only a sheet on screen dissolves: in
-                    // Auto one hidden by Toggle Lyrics stays hidden.
-                    if self.settings.crossfade_enabled && self.lyrics_sheet_on_screen() {
+                    // Auto one hidden by Toggle Lyrics stays hidden, and so
+                    // does the sheet of a song that was not playing (a queue
+                    // restored at launch resolves its song's sheet while
+                    // stopped; parked, it faded over the next cover).
+                    if self.settings.crossfade_enabled
+                        && transport_was_live
+                        && self.lyrics_sheet_on_screen()
+                    {
                         let center = crate::widgets::lyrics_viewport::lyrics_center_pos();
                         let duration_ms =
                             self.settings.crossfade_duration_secs.saturating_mul(1000);
@@ -1261,7 +1322,7 @@ impl Nokkvi {
             }
 
             // Queue focus tracking + gapless preparation
-            self.handle_queue_focus_change(current_index, current_entry_id, &mut tasks);
+            self.handle_queue_focus_change(prev_index, current_index, current_entry_id, &mut tasks);
             // The engine threw its prepared next track away since the last
             // tick (a queue edit, a mode toggle, a transition-shaping
             // setting, a skip plan): reopen the latch so the 80% trigger
@@ -1297,7 +1358,7 @@ impl Nokkvi {
                 {
                     let pct = self.settings.rating_reminder_percent;
                     if pos.saturating_mul(100) >= pct.saturating_mul(dur)
-                        && let Some(song_id) = self.scrobble.current_song_id.clone()
+                        && let Some(song_id) = self.scrobble.tracked_song_id.clone()
                     {
                         self.maybe_fire_rating_reminder(&song_id);
                     }
@@ -1333,6 +1394,12 @@ impl Nokkvi {
         // follows the transport and the play cursor this tick just applied:
         // warm the centred row's cover when it changed under it.
         if let Some(task) = self.instant_mix_cover_tick() {
+            tasks.push(task);
+        }
+
+        // The Track Info panel lists the playing song's details: ask for
+        // them when the song changed under it or the panel just got room.
+        if let Some(task) = self.track_info_tick() {
             tasks.push(task);
         }
 
@@ -1441,7 +1508,7 @@ impl Nokkvi {
     /// (`current_song_duration`, captured at the last `reset_for_new_song`),
     /// never `self.playback.duration`, which by then holds the successor's.
     pub(crate) fn finished_song_to_submit(&self) -> Option<String> {
-        let song_id = self.scrobble.current_song_id.as_ref()?;
+        let song_id = self.scrobble.tracked_song_id.as_ref()?;
         if self.hides_song(song_id) {
             return None;
         }
@@ -1526,7 +1593,9 @@ impl Nokkvi {
         }
     }
 
-    /// Handle queue focus changes when the current track index changes.
+    /// Handle queue focus changes when the current track index changes
+    /// (`prev_index`, the index before this tick; the tick has already put
+    /// its row in `queue_current`).
     ///
     /// Resets the gapless preparation flag and focuses the queue view on
     /// the currently playing song (by queue index for correct duplicate handling).
@@ -1536,28 +1605,12 @@ impl Nokkvi {
     /// index adjustment can cause the index to round-trip and appear unchanged.
     fn handle_queue_focus_change(
         &mut self,
+        prev_index: Option<usize>,
         current_index: Option<usize>,
         current_entry_id: Option<u64>,
         tasks: &mut Vec<Task<Message>>,
     ) {
-        let index_changed = self.queue_current.index != current_index;
-        let prev_index = self.queue_current.index;
-
-        // Refresh the now-playing identity mirror on EVERY call, before the
-        // index-change early-return. `current_entry_id` is the authoritative
-        // per-row id of the playing track (`entry_id_at(current_index)`). A
-        // same-index queue swap — e.g. playing a genre at index 0 while the
-        // prior queue was also parked at index 0 — leaves the index unchanged
-        // but stamps a fresh, never-reused entry_id at that row. Gating the
-        // mirror on index change alone left `queue_current.entry_id`
-        // stale, failing the entry_id half of the queue view's `is_current`
-        // test, so the now-playing row's breathing glow + sheen never armed
-        // until the next real index change. The focus + gapless side effects
-        // below still run only on a true index transition.
-        self.queue_current.index = current_index;
-        self.queue_current.entry_id = current_entry_id;
-
-        if !index_changed {
+        if prev_index == current_index {
             return;
         }
 
@@ -1572,7 +1625,7 @@ impl Nokkvi {
         // Focus by per-row entry_id (drift-immune across the
         // optimistic-mutation window — see QueueAction::FocusOnSong).
         if let Some(entry_id) = current_entry_id
-            && self.current_view == View::Queue
+            && self.view_on_screen(View::Queue)
             && self.settings.auto_follow_playing
         {
             trace!(
@@ -1619,29 +1672,19 @@ impl Nokkvi {
 
         let duration_us = i64::from(u.duration) * 1_000_000;
 
-        // For radio streams, override title/artist with ICY metadata so MPRIS
-        // consumers see the actual artist/track instead of the station name.
-        // self.playback.title/artist are set to station name / empty by handle_tick;
-        // the richer ICY data lives in RadioPlaybackState.
-        let (mpris_title, mpris_artist) =
-            if let crate::state::ActivePlayback::Radio(ref state) = self.active_playback {
-                let title = state.icy_title.as_deref().unwrap_or(&self.playback.title);
-                let artist = state.icy_artist.as_deref().unwrap_or(&self.playback.artist);
-                (title, artist)
-            } else {
-                (self.playback.title.as_str(), self.playback.artist.as_str())
-            };
-
         // Push state via channel (synchronous, non-blocking)
         conn.set_playback_status(status);
         // CanSeek rides along with every current tick, like the metadata:
         // mpris-server drops an unchanged value, so a fresh player or a failed
         // emit is corrected on the next tick with no bookkeeping here.
         if u.metadata_current {
+            // A station's stream names its track in its ICY metadata, so MPRIS
+            // consumers see the actual artist/track instead of the station name.
+            let text = self.playing_text();
             conn.set_metadata(
                 &self.mpris_track.track_id,
-                mpris_title,
-                mpris_artist,
+                text.title,
+                text.artist,
                 u.album,
                 duration_us,
                 u.art_url,
@@ -1672,10 +1715,8 @@ impl Nokkvi {
 
         // Mirror Play/Pause label + tooltip title to the system tray.
         if let Some(ref tray) = self.tray_connection {
-            tray.set_playing_state(
-                u.playing && !u.paused,
-                tray_title(mpris_title, mpris_artist),
-            );
+            let text = self.playing_text();
+            tray.set_playing_state(u.playing && !u.paused, tray_title(text.title, text.artist));
         }
     }
 }
@@ -1696,12 +1737,6 @@ pub(crate) fn tray_title(title: &str, artist: &str) -> String {
 impl Nokkvi {
     pub(crate) fn handle_toggle_play(&mut self) -> Task<Message> {
         self.forget_autoplay_resume();
-        // Nothing loaded and nothing in the queue — toast instead of silently failing.
-        if !self.playback.playing && !self.playback.paused && self.library.queue_songs.is_empty() {
-            self.toast_info("Queue is empty");
-            return Task::none();
-        }
-
         // Currently playing → pause. Optimistic flip is safe: a loaded source
         // is guaranteed, so the engine cannot no-op.
         if self.playback.playing && !self.playback.paused {
@@ -1734,25 +1769,8 @@ impl Nokkvi {
             );
         }
 
-        // Cold start (nothing loaded, queue non-empty). The engine may no-op
-        // (empty server_url, current id absent from the pool) and still return
-        // Ok(()), so do NOT assert Playing up front — reconcile from the
-        // Result and surface a toast on failure, mirroring handle_play.
-        self.shell_task(
-            |shell| async move { shell.play_pause().await },
-            |result| match result {
-                Ok(()) => Message::Playback(PlaybackMessage::Tick),
-                Err(e) => {
-                    tracing::error!(" Play toggle cold-start failed: {}", e);
-                    Message::Toast(crate::app_message::ToastMessage::Push(
-                        nokkvi_data::types::toast::Toast::new(
-                            format!("Failed to start playback: {}", play_failure_text(&e)),
-                            nokkvi_data::types::toast::ToastLevel::Error,
-                        ),
-                    ))
-                }
-            },
-        )
+        // Stopped: the same start every control makes.
+        self.start_from_stopped()
     }
 
     /// The queue row a cold-start Play starts: the highlighted row of the
@@ -1806,36 +1824,105 @@ impl Nokkvi {
             );
         }
 
-        // Nothing loaded — cold start. Use the same path as Enter-key:
-        // play_entry_from_queue() with the highlighted (or first) queue row's
-        // per-row entry_id. Drift-immune handle keeps the click resolving
-        // to the exact row the user sees, even across optimistic mutations.
-        if let Some(entry_id) = self.cold_start_entry_id() {
-            // Optimistic UI update
-            self.playback.playing = true;
-            self.playback.paused = false;
-            self.queue_page.common.slot_list.flash_center();
-            self.suppress_next_auto_center = true;
-            return self.shell_task(
-                move |shell| async move { shell.play_entry_from_queue(entry_id).await },
-                |result| match result {
-                    Ok(()) => Message::Playback(PlaybackMessage::Tick),
-                    Err(e) => {
-                        tracing::error!(" Play button cold-start failed: {}", e);
-                        Message::Toast(crate::app_message::ToastMessage::Push(
-                            nokkvi_data::types::toast::Toast::new(
-                                format!("Failed to start playback: {}", play_failure_text(&e)),
-                                nokkvi_data::types::toast::ToastLevel::Error,
-                            ),
-                        ))
-                    }
-                },
-            );
-        }
+        // Stopped: the same start every control makes.
+        self.start_from_stopped()
+    }
 
-        // Queue is empty — toast instead of silently failing
-        self.toast_info("Queue is empty");
-        Task::none()
+    /// What a Play from stopped starts, the same for every control (the
+    /// player bar's Play, Space, the media key, MPRIS Play and PlayPause, the
+    /// `play` and `play-pause` verbs, the tray): the stopped item, and the
+    /// highlighted queue row only when nothing played this session (the
+    /// owner's call, 2026-12-12). Pure, so the rule is testable.
+    pub(crate) fn start_plan(&self) -> StartFrom {
+        if let Playing::Station(radio) = self.playing() {
+            return StartFrom::Station(radio.station.clone());
+        }
+        if self.library.queue_songs.is_empty() {
+            return StartFrom::Nothing;
+        }
+        if self.playback.engine_loaded {
+            return StartFrom::Held;
+        }
+        self.cold_start_entry_id()
+            .map_or(StartFrom::Nothing, StartFrom::Row)
+    }
+
+    /// Start playback from stopped by [`Self::start_plan`]. Until
+    /// 2026-12-12 the Play button, `nokkvi play` and MPRIS Play started the
+    /// highlighted row while Space, the tray and `play-pause` started the
+    /// stopped song again, and after a station was stopped the Play button
+    /// started a queue song with radio mode left on.
+    pub(crate) fn start_from_stopped(&mut self) -> Task<Message> {
+        let plan = self.start_plan();
+        if plan == StartFrom::Nothing {
+            self.toast_info("Queue is empty");
+            return Task::none();
+        }
+        // Not shown as playing up front: a start can come to nothing (a
+        // station's stream gone, a row since removed), and the bar flips with
+        // the tick that follows the start (I15, 6888de52).
+        match plan {
+            // Again from the top: a station has no position to resume, and
+            // its stream may be gone since the Stop.
+            StartFrom::Station(station) => self.start_station(station, "start radio station"),
+            // What the engine holds: the stopped song from its top (told to
+            // the scrobbler as a new play, `play_loaded`), or the song cued
+            // for the next Play, at its offset.
+            StartFrom::Held => self.shell_task(
+                |shell| async move { shell.play().await },
+                |result| play_start_result(result, "the held song"),
+            ),
+            // The row the user sees, by its entry id (drift-immune across
+            // optimistic queue edits), as Enter plays it.
+            StartFrom::Row(entry_id) => {
+                self.queue_page.common.slot_list.flash_center();
+                self.suppress_next_auto_center = true;
+                self.shell_task(
+                    move |shell| async move { shell.play_entry_from_queue(entry_id).await },
+                    |result| play_start_result(result, "the highlighted row"),
+                )
+            }
+            StartFrom::Nothing => Task::none(),
+        }
+    }
+
+    /// Start `station` from the top: radio mode on with no stream track yet,
+    /// its logo warmed for the mini player (a logo-less station takes its art
+    /// from the stream instead), and the engine on its stream after a
+    /// radio-switch stop (a fade out and a fade-in armed when Fade Radio
+    /// Switches is on, a plain stop otherwise). The one station start: a
+    /// station click, Next / Previous between stations, a Play after a
+    /// station was stopped.
+    pub(crate) fn start_station(
+        &mut self,
+        station: nokkvi_data::types::radio_station::RadioStation,
+        label: &'static str,
+    ) -> Task<Message> {
+        let stream_url = station.stream_url.clone();
+        self.active_playback =
+            crate::state::ActivePlayback::Radio(crate::state::RadioPlaybackState {
+                station,
+                icy_artist: None,
+                icy_title: None,
+                icy_url: None,
+            });
+        let logo_task = self.ensure_playing_radio_logo_task();
+        Task::batch([
+            logo_task,
+            self.shell_action_task(
+                move |shell| async move {
+                    let engine_arc = shell.playback().audio_engine();
+                    let mut engine = engine_arc.lock().await;
+                    engine.stop_for_radio_switch().await;
+                    // Radio: infinite stream with no ReplayGain tags.
+                    engine.load_radio_stream(&stream_url).await;
+                    engine.play().await?;
+                    Ok(())
+                },
+                Message::Playback(PlaybackMessage::Tick),
+                label,
+            ),
+        ])
     }
 
     pub(crate) fn handle_pause(&mut self) -> Task<Message> {
@@ -1874,6 +1961,8 @@ impl Nokkvi {
     }
 
     pub(crate) fn handle_next_track(&mut self) -> Task<Message> {
+        // A skip from any route shows the lifted bar, which may name no song.
+        self.stamp_lifted_bar_activity();
         if self.active_playback.is_radio() {
             return self.cycle_radio_station(true);
         }
@@ -1889,6 +1978,8 @@ impl Nokkvi {
     }
 
     pub(crate) fn handle_prev_track(&mut self) -> Task<Message> {
+        // As Next: a skip shows the lifted bar.
+        self.stamp_lifted_bar_activity();
         if self.active_playback.is_radio() {
             return self.cycle_radio_station(false);
         }
@@ -1940,17 +2031,7 @@ impl Nokkvi {
             };
 
             let next_station = self.library.radio_stations[new_idx].clone();
-
-            self.active_playback =
-                crate::state::ActivePlayback::Radio(crate::state::RadioPlaybackState {
-                    station: next_station.clone(),
-                    icy_artist: None,
-                    icy_title: None,
-                    icy_url: None,
-                });
-
-            let stream_url = next_station.stream_url;
-            let station_id = next_station.id;
+            let station_id = next_station.id.clone();
 
             // Optimistic UI toggle immediately
             self.playback.playing = true;
@@ -1959,49 +2040,42 @@ impl Nokkvi {
             let mut tasks = vec![];
 
             // Auto follow for Radios page
-            if self.current_view == crate::View::Radios && self.settings.auto_follow_playing {
+            if self.view_on_screen(crate::View::Radios) && self.settings.auto_follow_playing {
                 tasks.push(Task::done(Message::Radios(
                     crate::views::RadiosMessage::FocusCurrentPlaying(station_id),
                 )));
             }
 
-            // Load the now-playing logo station's art so the MiniPlayer shows it
-            // even if it was never prefetched into the Radios viewport.
-            tasks.push(self.ensure_playing_radio_logo_task());
-
-            tasks.push(self.shell_action_task(
-                move |shell| async move {
-                    let engine_arc = shell.playback().audio_engine();
-                    let mut engine = engine_arc.lock().await;
-                    // Radio-switch stop (M6): fades out + arms the
-                    // first-audio fade-in when "Fade Radio Switches" is on;
-                    // a plain stop otherwise.
-                    engine.stop_for_radio_switch().await;
-                    // Radio: infinite stream with no ReplayGain tags.
-                    engine.load_radio_stream(&stream_url).await;
-                    engine.play().await?;
-                    Ok(())
-                },
-                Message::Playback(PlaybackMessage::Tick),
-                "cycle radio station",
-            ));
+            tasks.push(self.start_station(next_station, "cycle radio station"));
 
             return Task::batch(tasks);
         }
         Task::none()
     }
 
+    /// Start a Shuffle / Repeat / Consume change: raise the gate that keeps the
+    /// tick from putting the old mode back until the commit lands (the
+    /// `*Toggled` handlers lower it). `false`, with nothing raised, when there
+    /// is nothing to commit to:
+    ///
+    /// - radio playback has no queue for a mode to act on (the toggle would
+    ///   silently reorder the dormant library queue);
+    /// - with nobody logged in `shell_task` drops the commit, so no result
+    ///   would come back to lower the gate, and the mode buttons would stay
+    ///   off the backend's modes for the whole next session.
+    #[must_use]
+    fn begin_mode_commit(&mut self) -> bool {
+        if self.active_playback.is_radio() || self.screen != crate::Screen::Home {
+            return false;
+        }
+        self.pending_mode_commits += 1;
+        true
+    }
+
     pub(crate) fn handle_toggle_random(&mut self) -> Task<Message> {
-        // Radio playback has no queue to shuffle — the toggle would silently
-        // reorder the dormant library queue with no audible effect. No-op
-        // BEFORE the pending_mode_commits bump so a radio press never leaks a
-        // phantom in-flight count that would wedge tick reconciliation.
-        if self.active_playback.is_radio() {
+        if !self.begin_mode_commit() {
             return Task::none();
         }
-        // Gate the tick from clobbering this optimistic flip until the commit
-        // lands (decremented in handle_random_toggled).
-        self.pending_mode_commits += 1;
         // Optimistic UI update: toggle immediately so the button doesn't flicker
         // while waiting for the async API response. The tick handler reconciles
         // with server groundtruth every cycle.
@@ -2028,12 +2102,9 @@ impl Nokkvi {
     }
 
     pub(crate) fn handle_toggle_repeat(&mut self) -> Task<Message> {
-        // Radio playback ignores repeat — no-op BEFORE the pending_mode_commits
-        // bump so a radio press cannot wedge tick reconciliation.
-        if self.active_playback.is_radio() {
+        if !self.begin_mode_commit() {
             return Task::none();
         }
-        self.pending_mode_commits += 1;
         // Optimistic UI update: cycle through repeat modes immediately so the
         // button doesn't flicker while waiting for the async API response.
         // The same `RepeatMode::next` the backend's `cycle_repeat` steps.
@@ -2053,12 +2124,9 @@ impl Nokkvi {
     /// before the shell round-trip completes; the follow-up `Tick` re-reads
     /// modes from the backend as a reconciliation step.
     pub(crate) fn handle_set_repeat_mode(&mut self, mode: RepeatMode) -> Task<Message> {
-        // Radio playback ignores repeat — no-op BEFORE the pending_mode_commits
-        // bump so a radio SetLoopStatus cannot wedge tick reconciliation.
-        if self.active_playback.is_radio() {
+        if !self.begin_mode_commit() {
             return Task::none();
         }
-        self.pending_mode_commits += 1;
         self.modes.set_repeat_mode(mode);
         self.toast_info(repeat_toast_label(mode));
 
@@ -2088,12 +2156,9 @@ impl Nokkvi {
     }
 
     pub(crate) fn handle_toggle_consume(&mut self) -> Task<Message> {
-        // Radio playback has no queue to consume — no-op BEFORE the
-        // pending_mode_commits bump so a radio press cannot wedge reconciliation.
-        if self.active_playback.is_radio() {
+        if !self.begin_mode_commit() {
             return Task::none();
         }
-        self.pending_mode_commits += 1;
         // Optimistic UI update: toggle immediately so the button doesn't flicker
         // while waiting for the async API response. The tick handler reconciles
         // with server groundtruth every cycle.
@@ -2469,10 +2534,21 @@ impl Nokkvi {
     }
 
     pub(crate) fn handle_cycle_visualization(&mut self) -> Task<Message> {
-        let prev = self.settings.visualization_mode;
-        self.settings.visualization_mode = prev.next();
+        self.set_visualization_mode(self.settings.visualization_mode.next())
+    }
 
-        let mode = self.settings.visualization_mode;
+    /// Switch the visualizer to `mode`, on this frame, and save it: the one
+    /// writer behind the player bar's button, its key and the Visualizer
+    /// pane's menu. Nothing for the mode already in force.
+    pub(crate) fn set_visualization_mode(
+        &mut self,
+        mode: nokkvi_data::types::player_settings::VisualizationMode,
+    ) -> Task<Message> {
+        let prev = self.settings.visualization_mode;
+        if prev == mode {
+            return Task::none();
+        }
+        self.settings.visualization_mode = mode;
         self.milkdrop_mode_edge(prev, mode);
         let active = self.visualizer_feed_wanted();
 
@@ -2691,6 +2767,8 @@ impl Nokkvi {
     /// The single funnel every seek producer goes through — slider, capsule,
     /// MPRIS, the IPC verb, the seek keys and Previous's rewind.
     fn dispatch_seek(&mut self, req: crate::state::SeekRequest) -> Task<Message> {
+        // Every seek producer comes through here: the lifted bar shows it.
+        self.stamp_lifted_bar_activity();
         // Without a shell `shell_task` drops the task, so no `SeekApplied`
         // would ever come back to clear the flag. Return before touching the
         // cluster rather than wedging it for the rest of the session.
@@ -2942,9 +3020,9 @@ impl Nokkvi {
     /// song's, Theater's large one). The accent, MilkDrop and the lyrics
     /// frost follow on the tick, through the new cover key.
     pub(crate) fn track_artwork_changed(&mut self) -> Task<Message> {
-        let mut tasks = vec![self.prefetch_viewport_artwork()];
+        let mut tasks = vec![self.prefetch_on_screen_artwork()];
         tasks.extend(self.now_playing_warm_task());
-        if self.theater.active {
+        if self.playing_cover_drawn_full_size() {
             tasks.extend(self.theater_large_art_task());
         }
         Task::batch(tasks)
@@ -3081,7 +3159,10 @@ impl Nokkvi {
         let previous_shelf_style = self.harbour_shelf_style();
         let previous_track_artwork = self.settings.track_artwork;
         let previous_rec_sources = self.rec_sources();
+        let previous_ui_scale = self.ui_scale();
         self.settings = settings.clone();
+        // A hand edit of `nav_hidden_items` can hide an item mid-use.
+        self.settle_hidden_nav_items();
         let rec_sources_task = self.rec_sources_changed(previous_rec_sources);
         self.artists_page
             .set_grouping(self.settings.group_artist_albums, &self.library.artists);
@@ -3161,6 +3242,7 @@ impl Nokkvi {
 
         // Apply start_view on first load (one-shot: only before first application)
         let mut start_view_task = Task::none();
+        let session_start = !self.start_view_applied;
         if !self.start_view_applied {
             self.start_view_applied = true;
             // Unknown / ineligible names fall back to Queue.
@@ -3195,7 +3277,6 @@ impl Nokkvi {
                     Task::batch([start_view_task, Task::done(Message::LoadPlaylists)]);
             }
         }
-
         // Apply settings to engines
         self.sfx_engine
             .set_enabled(self.settings.sound_effects_enabled);
@@ -3209,89 +3290,9 @@ impl Nokkvi {
         let config_light_mode = crate::theme_config::load_light_mode_from_config();
         crate::theme::set_light_mode(config_light_mode);
 
-        // Apply rounded mode from persisted settings
-        crate::theme::set_rounded_mode(settings.rounded_mode);
-
-        // Apply nav layout from persisted settings
-        crate::theme::set_nav_layout(settings.nav_layout);
-
-        // Apply nav display mode from persisted settings
-        crate::theme::set_nav_display_mode(settings.nav_display_mode);
-
-        // Apply track info display mode from persisted settings.
-        crate::theme::set_track_info_display(settings.track_info_display);
-
-        // Apply slot row height from persisted settings
-        crate::theme::set_slot_row_height(settings.slot_row_height);
-
-        // Apply opacity gradient from persisted settings
-        crate::theme::set_opacity_gradient(settings.opacity_gradient);
-
-        // Apply slot text links from persisted settings
-        crate::theme::set_slot_text_links(settings.slot_text_links);
-
-        // Apply slot-list scrollbar visibility from persisted settings
-        crate::theme::set_scrollbar_visibility(settings.scrollbar_visibility);
-
-        // Apply smooth trackpad scrolling from persisted settings
-        crate::theme::set_smooth_trackpad_scroll(settings.smooth_trackpad_scroll);
-
-        // Apply icon set from persisted settings
-        crate::theme::set_icon_set(settings.icon_set);
-
-        // Apply horizontal volume mode from persisted settings
-        crate::theme::set_horizontal_volume(settings.horizontal_volume);
-
-        // Apply view-header toolbar auto-hide mode from persisted settings
-        crate::theme::set_autohide_toolbar(settings.autohide_toolbar);
-        // Clamp on load too: a hand-edited config.toml could hold an
-        // out-of-range value that would wrap on the u8 cast (e.g. 256 → 0,
-        // an invisible/unhittable strip). The setter clamps on write; this
-        // guards the read path.
-        crate::theme::set_autohide_toolbar_height_px(settings.autohide_toolbar_height.clamp(
-            nokkvi_data::types::player_settings::AUTOHIDE_TOOLBAR_HEIGHT_MIN,
-            nokkvi_data::types::player_settings::AUTOHIDE_TOOLBAR_HEIGHT_MAX,
-        ) as u8);
-        crate::theme::set_autohide_toolbar_grip(settings.autohide_toolbar_grip);
-        crate::theme::set_autohide_collapsed_appearance(settings.autohide_collapsed_appearance);
-
-        // Apply mini-player per-control visibility from persisted settings
-        crate::theme::set_mini_player_show_volume(settings.mini_player_show_volume);
-        crate::theme::set_mini_player_show_modes(settings.mini_player_show_modes);
-        crate::theme::set_mini_player_show_artwork(settings.mini_player_show_artwork);
-
-        // Apply the two seek bar looks (normal bar, mini player)
-        crate::theme::set_seekbar_style(settings.seekbar_style);
-        crate::theme::set_mini_player_seekbar_style(settings.mini_player_seekbar_style);
-
-        // Apply font family, size and weight from persisted settings
-        crate::theme::set_font_family(settings.font_family.clone());
-        crate::theme::set_font_size_px(settings.font_size_px);
-        crate::theme::set_font_weight(settings.font_weight);
-
-        // Apply strip field visibility from persisted settings
-        crate::theme::set_strip_show_title(settings.strip_show_title);
-        crate::theme::set_strip_show_artist(settings.strip_show_artist);
-        crate::theme::set_strip_show_album(settings.strip_show_album);
-        crate::theme::set_strip_show_format_info(settings.strip_show_format_info);
-        crate::theme::set_strip_merged_mode(settings.strip_merged_mode);
-        crate::theme::set_strip_click_action(settings.strip_click_action);
-        crate::theme::set_strip_show_labels(settings.strip_show_labels);
-        crate::theme::set_strip_separator(settings.strip_separator);
-
-        // Apply per-view artwork text overlay visibility from persisted settings
-        crate::theme::set_albums_artwork_overlay(settings.albums_artwork_overlay);
-        crate::theme::set_artists_artwork_overlay(settings.artists_artwork_overlay);
-        crate::theme::set_songs_artwork_overlay(settings.songs_artwork_overlay);
-        crate::theme::set_playlists_artwork_overlay(settings.playlists_artwork_overlay);
-
-        // Apply artwork column layout settings from persisted settings
-        crate::theme::set_artwork_column_mode(settings.artwork_column_mode);
-        crate::theme::set_artwork_column_stretch_fit(settings.artwork_column_stretch_fit);
-        crate::theme::set_artwork_cover(settings.artwork_cover);
-        crate::theme::set_artwork_column_width_pct(settings.artwork_column_width_pct);
-        crate::theme::set_artwork_auto_max_pct(settings.artwork_auto_max_pct);
-        crate::theme::set_artwork_vertical_height_pct(settings.artwork_vertical_height_pct);
+        // Every look flag the settings hold (rounded corners, nav, strip,
+        // artwork column, fonts, ...), the one writer the launch uses too.
+        crate::theme::apply_settings_look(&settings);
 
         // Vertical artwork modes (and Auto's portrait fallback) stack the
         // artwork above the slot list, shrinking the available height and
@@ -3300,6 +3301,18 @@ impl Nokkvi {
         // uses a slot count that doesn't match what's visible and the
         // auto-expanded row lands above the viewport.
         self.resync_slot_counts();
+        // The pane layout, after the start view: a start view the layout pins
+        // takes the keyboard in its own pane, and the main pane shows (and
+        // loads) another. And after the look: the nav layout, the strip and
+        // rounded corners size the panes it measures. Whatever the load put
+        // on screen loads in the settle after it. Also runs on a config hot
+        // reload.
+        let pane_layout_task =
+            self.pane_layout_setting_loaded(&settings.pane_layout, session_start);
+        self.sync_main_view();
+        // The Interface Scale row or a hand edit of config.toml: the window's
+        // logical size follows the new factor (`ui_scale_changed`).
+        let zoom_task = self.ui_scale_changed(previous_ui_scale);
 
         // Sync volume to MPRIS D-Bus (prevents initial 100% jump on first playerctl command)
         if let Some(ref conn) = self.mpris_connection {
@@ -3323,12 +3336,14 @@ impl Nokkvi {
 
         Task::batch([
             start_view_task,
+            pane_layout_task,
             crossfade_task,
             active_playlist_cover_task,
             lyrics_task,
             shelf_task,
             track_artwork_task,
             rec_sources_task,
+            zoom_task,
         ])
     }
 
@@ -3342,7 +3357,7 @@ impl Nokkvi {
             debug!(" [SCROBBLE] Initializing scrobble state with song: {}", id);
             // The same song after a re-login keeps its seconds; another one
             // (an account switch) starts on its own.
-            if self.scrobble.current_song_id.as_deref() != Some(id.as_str()) {
+            if self.scrobble.tracked_song_id.as_deref() != Some(id.as_str()) {
                 self.scrobble.reset_for_new_song(Some(id), 0.0, 0);
             }
         } else {
@@ -3522,7 +3537,18 @@ impl Nokkvi {
                 // ── Waveform seek bar: envelope for the playing song ────
                 let waveform = self.waveform_tick();
 
-                Task::batch([autoscroll, milkdrop, accent, waveform, self.handle_tick()])
+                // ── The Now Playing card's ground: the playing cover's colour
+                // (a station's logo too, so not in the queue tick) ────────
+                let card = self.cover_card_tint_task().unwrap_or_else(Task::none);
+
+                Task::batch([
+                    autoscroll,
+                    milkdrop,
+                    accent,
+                    waveform,
+                    card,
+                    self.handle_tick(),
+                ])
             }
             PlaybackMessage::PlaybackStateUpdated(update) => {
                 self.handle_playback_state_updated(*update)

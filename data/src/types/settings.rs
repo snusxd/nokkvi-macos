@@ -6,13 +6,15 @@ use crate::{
         hotkey_config::HotkeyConfig,
         player_settings::{
             ArtworkColumnMode, ArtworkCover, ArtworkResolution, ArtworkStretchFit, BitPerfectMode,
-            CollapsedAppearance, CoverBeatStrength, CrossfadeCurve, EnterBehavior, FadeOnSkip,
-            FontWeight, IconSet, LibraryPageSize, LyricsAlignment, LyricsBackdropBlur, LyricsMode,
-            LyricsWordHighlight, NavDisplayMode, NavLayout, NormalizationLevel,
-            RatingReminderTrigger, RoundedMode, ScrollbarVisibility, SeekbarStyle, SlotRowHeight,
-            SongChangeNotification, StreamFormat, StreamMaxBitrate, StripClickAction,
-            StripSeparator, TheaterControls, TrackArtwork, TrackInfoDisplay, VerboseConfig,
-            VisualizationMode, VolumeNormalizationMode, deserialize_bit_perfect_with_bool_compat,
+            CollapsedAppearance, CoverBeatStrength, CoverCardPosition, CoverCardSurface,
+            CoverPaneFit, CrossfadeCurve, EnterBehavior, FadeOnSkip, FontWeight, IconSet,
+            LibraryPageSize, LyricsAlignment, LyricsBackdropBlur, LyricsMode, LyricsOtherLines,
+            LyricsWordHighlight, NavDisplayMode, NavLayout, NormalizationLevel, OverCoverStyle,
+            PlayerBarStyle, RatingReminderTrigger, RoundedMode, ScrollbarVisibility, SeekbarStyle,
+            SlotRowHeight, SongChangeNotification, StreamFormat, StreamMaxBitrate,
+            StripClickAction, StripSeparator, TheaterControls, ToolbarStyle, TrackArtwork,
+            TrackInfoDisplay, VerboseConfig, VisualizationMode, VolumeNormalizationMode,
+            deserialize_bit_perfect_with_bool_compat,
             deserialize_rounded_mode_with_bool_compat, deserialize_string_list_lenient,
             deserialize_verbose_config_with_bool_compat,
         },
@@ -151,10 +153,76 @@ crate::player_settings_schema! {
     /// unknown keys and appends any tab the list misses.
     #[serde(default, deserialize_with = "deserialize_string_list_lenient")]
     same nav_tab_order: Vec<String> = Vec::new(),
+    /// The nav items the bars leave out, as their keys: a tab's key (`queue`,
+    /// `albums`, …), `harbour` for the Harbour button, `libraries` for the
+    /// library picker. Set in Settings → Interface → Navigation or from a
+    /// tab's right-click menu. Empty = everything shows; the UI drops unknown
+    /// keys. Its own key beside `nav_tab_order`, which stays a full order, so
+    /// a hidden tab keeps its place and an older build still reads the order.
+    #[serde(default, deserialize_with = "deserialize_string_list_lenient")]
+    same nav_hidden_items: Vec<String> = Vec::new(),
+    /// The player bar's mode buttons the user keeps in the bar's overflow
+    /// menu only (mode keys: `shuffle`, `repeat`, `consume`, `autoplay`,
+    /// `crossfade`, `bit_perfect`, `eq`, `visualizer`, `sfx`, `lyrics`).
+    /// Set in Settings → Interface → Player Bar. Empty = every button shows
+    /// while the bar has room; the UI drops unknown keys.
+    #[serde(default, deserialize_with = "deserialize_string_list_lenient")]
+    same player_bar_menu_modes: Vec<String> = Vec::new(),
+    /// Whether a mode button kept in the overflow menu comes back to the
+    /// player bar while its mode is on (default: false, it stays in the
+    /// menu).
+    #[serde(default)]
+    same player_bar_show_active_modes: bool = false,
+    /// Whether the player bar leaves its dock and shows over the cover
+    /// while a cover that can host it is on screen (Over the Cover,
+    /// default: false, the bar stays docked).
+    #[serde(default)]
+    same player_bar_over_cover: bool = false,
+    /// What Over the Cover draws over the cover: a card inset over it, or
+    /// the player bar itself across its bottom (default: Card).
+    #[serde(default)]
+    same player_bar_over_cover_style: OverCoverStyle = OverCoverStyle::default(),
+    /// What the Over the Cover card is drawn on: the cover's main colour,
+    /// toned for the theme's text, or the theme's raised surface (default:
+    /// Tinted).
+    #[serde(default)]
+    same player_bar_card_surface: CoverCardSurface = CoverCardSurface::default(),
+    /// Where the Over the Cover card sits on its cover: along the top edge,
+    /// across the middle or along the bottom edge (default: Bottom).
+    #[serde(default)]
+    same player_bar_card_position: CoverCardPosition = CoverCardPosition::default(),
+    /// Whether the Over the Cover card (or bar) slides away once the pointer
+    /// rests or leaves its cover (default: true). Off, it stays up while it
+    /// sits on a cover; floating, it still slides away.
+    #[serde(default = "default_true")]
+    same player_bar_over_cover_auto_hide: bool = true,
     /// Whether the plain number keys open the tab in that place of the order
     /// shown, like workspace keys, instead of a fixed view (default: false).
     #[serde(default)]
     same number_keys_follow_tab_order: bool = false,
+    /// The window's pane layout as a spec (`row(62, main, queue)`, see
+    /// `types::pane_layout`), set by the layout editor. Empty = the default
+    /// layout, the main view alone; the UI falls back to it on a spec it
+    /// can't read.
+    #[serde(default)]
+    same pane_layout: String = String::new(),
+    /// The layouts the user saved under a name, one `"<name>: <spec>"` entry
+    /// each (`types::pane_layout::SavedLayouts`, which reads it leniently).
+    #[serde(default, deserialize_with = "deserialize_string_list_lenient")]
+    same saved_layouts: Vec<String> = Vec::new(),
+    /// Which saved layout the window's size asks for, one
+    /// `"<conditions>: <name>"` entry each, first match first
+    /// (`types::pane_layout::LayoutRules`, which reads it leniently).
+    #[serde(default, deserialize_with = "deserialize_string_list_lenient")]
+    same layout_rules: Vec<String> = Vec::new(),
+    /// Whether the gaps between a pane layout's panes resize them only while
+    /// the layout editor is open (default: false, a gap drags at any time).
+    #[serde(default)]
+    same lock_pane_sizes: bool = false,
+    /// Whether the app menu button sits at the END of the navigation (the
+    /// top bar's right, the sidebar's bottom) instead of its start.
+    #[serde(default)]
+    same nav_menu_at_end: bool = false,
     /// Whether crossfade between tracks is enabled (default: true)
     #[serde(default = "default_true")]
     same crossfade_enabled: bool = true,
@@ -178,9 +246,13 @@ crate::player_settings_schema! {
     /// Where lyric lines sit across the lyrics panel (default: Center).
     #[serde(default)]
     same lyrics_alignment: LyricsAlignment = LyricsAlignment::Center,
-    /// Lyrics text size in px (default: 16, the designed size)
-    #[serde(default = "default_lyrics_font_size_px")]
-    same lyrics_font_size_px: u32 = default_lyrics_font_size_px(),
+    /// Lyric text size as a multiplier on the panel-fit size (0.5..=2.0,
+    /// default 1.0).
+    #[serde(default = "default_lyrics_text_size")]
+    same lyrics_text_size: f32 = default_lyrics_text_size(),
+    /// How far the lyric lines around the current one fade (default: Normal).
+    #[serde(default)]
+    same lyrics_other_lines: LyricsOtherLines = LyricsOtherLines::default(),
     /// Bit-perfect output mode (Off / Strict / Relaxed): Strict and Relaxed
     /// play at each track's native sample rate with the DSP chain (EQ / software
     /// volume / limiter) bypassed, letting PipeWire switch the device clock.
@@ -294,9 +366,9 @@ crate::player_settings_schema! {
     #[serde(default)]
     same horizontal_volume: bool = false,
     /// Whether the view-header toolbar auto-hides to a thin line until hovered
-    /// or a sort/search shortcut is used (default: true)
+    /// or a sort/search shortcut is used (default: false)
     #[serde(default)]
-    same autohide_toolbar: bool = true,
+    same autohide_toolbar: bool = false,
     /// Collapsed auto-hide toolbar height in px (default: 4)
     #[serde(default = "default_autohide_toolbar_height")]
     same autohide_toolbar_height: u32 = default_autohide_toolbar_height(),
@@ -306,6 +378,9 @@ crate::player_settings_schema! {
     /// What the collapsed auto-hide toolbar shows (default: Count strip)
     #[serde(default)]
     same autohide_collapsed_appearance: CollapsedAppearance = CollapsedAppearance::CountStrip,
+    /// The view-header toolbar's size (default: Full)
+    #[serde(default)]
+    same toolbar_style: ToolbarStyle = ToolbarStyle::Full,
     /// Whether the mini-player bar shows the volume slider (default: true).
     /// Only affects `TrackInfoDisplay::MiniPlayer`.
     #[serde(default = "default_true")]
@@ -318,14 +393,19 @@ crate::player_settings_schema! {
     /// true). Only affects `TrackInfoDisplay::MiniPlayer`.
     #[serde(default = "default_true")]
     same mini_player_show_artwork: bool = true,
-    /// How the seek bar is drawn in every strip mode except MiniPlayer
+    /// The player bar's shape (default: Standard). The mini player was a
+    /// choice of `track_info_display` before; `settle_player_bar_style`
+    /// carries such a config over.
+    #[serde(default)]
+    same player_bar_style: PlayerBarStyle = PlayerBarStyle::default(),
+    /// How the seek bar is drawn in the Standard player bar
     /// (default: Classic, the handle bar).
     #[serde(default)]
     same seekbar_style: SeekbarStyle = SeekbarStyle::default(),
     /// How the mini player's seek bar is drawn (default: Capsule).
     #[serde(default = "default_mini_player_seekbar_style")]
     same mini_player_seekbar_style: SeekbarStyle = SeekbarStyle::MINI_PLAYER_DEFAULT,
-    /// Font family override (default: empty = system default sans-serif)
+    /// The UI font (default: empty = the bundled Fira Sans; `"system"` = the desktop's sans-serif)
     #[serde(default)]
     same font_family: String = String::new(),
     /// Volume normalization mode (default: Off). On-disk key is
@@ -479,6 +559,16 @@ crate::player_settings_schema! {
     /// Cover picture or black backdrop on the now-playing panels.
     #[serde(default)]
     same artwork_cover: ArtworkCover = ArtworkCover::default(),
+    /// How a pane layout's Cover and Now Playing panes size the cover.
+    #[serde(default)]
+    same cover_pane_fit: CoverPaneFit = CoverPaneFit::default(),
+    /// How Theater Mode sizes the cover (Native / Crop to Fill / Stretch).
+    #[serde(default)]
+    same theater_cover_fit: CoverPaneFit = CoverPaneFit::default(),
+    /// Whether a cover at Native Shape (a cover pane, Theater Mode) has its
+    /// outer edges stretched across the backdrop beside it (default: true).
+    #[serde(default = "default_true")]
+    same cover_extend_edges: bool = true,
     /// How Theater Mode shows the player bar (auto-hide / always / never).
     #[serde(default)]
     same theater_controls: TheaterControls = TheaterControls::default(),
@@ -502,6 +592,12 @@ crate::player_settings_schema! {
     /// AlwaysVerticalStretched resolver branches.
     #[serde(default = "default_artwork_vertical_height_pct")]
     same artwork_vertical_height_pct: f32 = default_artwork_vertical_height_pct(),
+    /// Interface Scale: the factor the whole window is drawn at, like a
+    /// browser's zoom (`UI_SCALE_MIN`..=`UI_SCALE_MAX`, default 1.0). The
+    /// derived `LivePlayerSettings::default()` leaves it 0.0, so readers go
+    /// through `settle_ui_scale`.
+    #[serde(default = "default_ui_scale")]
+    same ui_scale: f32 = default_ui_scale(),
     /// Whether to register a system tray (StatusNotifierItem) icon.
     /// Requires the compositor to host an SNI tray (e.g. waybar with the
     /// `tray` module on Hyprland; AppIndicator extension on GNOME).
@@ -551,7 +647,21 @@ impl PersistedPlayerSettings {
     /// hand-edited value never passes through a setter. Same pattern as
     /// `VisualizerConfig::validate`: NaN snaps to the low bound. The bounds are
     /// the shared constants the setters and sliders also use.
+    /// Carry a config from before the mini player became the player bar's
+    /// own style: `track_info_display = "mini_player"` reads as the Mini
+    /// Player style with no strip. Runs on every load (the saved state and
+    /// config.toml alike, and after the strip's setter), so the read-only
+    /// `TrackInfoDisplay::MiniPlayer` never reaches the app.
+    pub fn settle_player_bar_style(&mut self) {
+        if self.track_info_display == TrackInfoDisplay::MiniPlayer {
+            self.track_info_display = TrackInfoDisplay::Off;
+            self.player_bar_style = PlayerBarStyle::MiniPlayer;
+        }
+    }
+
     pub fn validate(&mut self) {
+        self.settle_player_bar_style();
+
         use crate::{
             types::player_settings::{
                 ARTWORK_AUTO_MAX_PCT_MAX, ARTWORK_AUTO_MAX_PCT_MIN, ARTWORK_COLUMN_WIDTH_PCT_MAX,
@@ -561,7 +671,7 @@ impl PersistedPlayerSettings {
                 CROSSFADE_DURATION_MIN_SECS, CROSSFADE_MIN_TRACK_MAX_SECS,
                 CROSSFADE_MIN_TRACK_MIN_SECS, CROSSFADE_OFFSET_MAX_SECS, CROSSFADE_OFFSET_MIN_SECS,
                 FADE_SKIP_SECS_MAX, FADE_SKIP_SECS_MIN, FONT_SIZE_PX_MAX, FONT_SIZE_PX_MIN,
-                LYRICS_FONT_SIZE_PX_MAX, LYRICS_FONT_SIZE_PX_MIN, RATING_REMINDER_PERCENT_MAX,
+                LYRICS_TEXT_SIZE_MAX, LYRICS_TEXT_SIZE_MIN, RATING_REMINDER_PERCENT_MAX,
                 RATING_REMINDER_PERCENT_MIN, REPLAY_GAIN_DB_MAX, REPLAY_GAIN_DB_MIN,
                 SCROBBLE_THRESHOLD_MAX, SCROBBLE_THRESHOLD_MIN, SEEK_STEP_MAX_SECS,
                 SEEK_STEP_MIN_SECS, SFX_VOLUME_MAX, SFX_VOLUME_MIN, TRANSPORT_FADE_MS_MAX,
@@ -614,11 +724,13 @@ impl PersistedPlayerSettings {
             REPLAY_GAIN_DB_MIN,
             REPLAY_GAIN_DB_MAX,
         );
+        self.lyrics_text_size = finite_clamp32(
+            self.lyrics_text_size,
+            LYRICS_TEXT_SIZE_MIN,
+            LYRICS_TEXT_SIZE_MAX,
+        );
 
         self.font_size_px = self.font_size_px.clamp(FONT_SIZE_PX_MIN, FONT_SIZE_PX_MAX);
-        self.lyrics_font_size_px = self
-            .lyrics_font_size_px
-            .clamp(LYRICS_FONT_SIZE_PX_MIN, LYRICS_FONT_SIZE_PX_MAX);
         self.autohide_toolbar_height = self
             .autohide_toolbar_height
             .clamp(AUTOHIDE_TOOLBAR_HEIGHT_MIN, AUTOHIDE_TOOLBAR_HEIGHT_MAX);
@@ -637,6 +749,7 @@ impl PersistedPlayerSettings {
             ARTWORK_VERTICAL_HEIGHT_PCT_MIN,
             ARTWORK_VERTICAL_HEIGHT_PCT_MAX,
         );
+        self.ui_scale = crate::types::player_settings::settle_ui_scale(self.ui_scale);
 
         for gain in &mut self.eq_gains {
             *gain = crate::audio::eq::clamp_gain(*gain);
@@ -650,6 +763,10 @@ impl PersistedPlayerSettings {
     }
 }
 
+fn default_lyrics_text_size() -> f32 {
+    crate::types::player_settings::LYRICS_TEXT_SIZE_DEFAULT
+}
+
 fn default_artwork_column_width_pct() -> f32 {
     crate::types::player_settings::ARTWORK_COLUMN_WIDTH_PCT_DEFAULT
 }
@@ -660,6 +777,10 @@ fn default_artwork_auto_max_pct() -> f32 {
 
 fn default_artwork_vertical_height_pct() -> f32 {
     crate::types::player_settings::ARTWORK_VERTICAL_HEIGHT_PCT_DEFAULT
+}
+
+fn default_ui_scale() -> f32 {
+    crate::types::player_settings::UI_SCALE_DEFAULT
 }
 
 fn default_eq_gains() -> [f32; EQ_BAND_COUNT] {
@@ -724,9 +845,6 @@ fn default_transport_fade_ms() -> u32 {
 }
 fn default_fade_skip_secs() -> u32 {
     crate::types::player_settings::FADE_SKIP_SECS_DEFAULT
-}
-fn default_lyrics_font_size_px() -> u32 {
-    crate::types::player_settings::LYRICS_FONT_SIZE_PX_DEFAULT
 }
 fn default_font_size_px() -> u32 {
     crate::types::player_settings::FONT_SIZE_PX_DEFAULT
@@ -933,39 +1051,5 @@ mod tests {
             }
         }
         assert_eq!(checked, 57, "expected to check all 57 column keys");
-    }
-
-    #[test]
-    fn live_first_launch_overrides_agree_with_persisted_defaults() {
-        // `Nokkvi::default()` (src/main.rs) derives `LivePlayerSettings` (all-zero)
-        // but hand-restores exactly FIVE fields to non-zero first-launch values so
-        // the pre-`PlayerSettingsLoaded` window matches the persisted shape. This
-        // pins those five values against `PersistedPlayerSettings::default()`: if a
-        // future "retune defaults" commit changes any persisted default here without
-        // updating the hand-restored block in src/main.rs, this test fails loudly.
-        //
-        // The data crate cannot reference the UI-crate `Nokkvi` type, so it asserts
-        // the persisted-side values directly; the UI-crate companion test
-        // `nokkvi_default_overrides_match_persisted_defaults` closes the loop by
-        // pinning `Nokkvi::default().settings` against these same persisted defaults.
-        let p = PersistedPlayerSettings::default();
-
-        assert!(
-            p.scrobbling_enabled,
-            "scrobbling_enabled must default to true"
-        );
-        assert!(
-            (p.scrobble_threshold - 0.50).abs() < f64::EPSILON,
-            "scrobble_threshold must default to 0.50"
-        );
-        assert_eq!(
-            p.start_view, "Harbour",
-            "start_view must default to \"Harbour\""
-        );
-        assert!(p.stable_viewport, "stable_viewport must default to true");
-        assert!(
-            p.auto_follow_playing,
-            "auto_follow_playing must default to true"
-        );
     }
 }

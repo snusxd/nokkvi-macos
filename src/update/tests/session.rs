@@ -192,7 +192,7 @@ fn reset_session_state_releases_the_scrobble_latches() {
 
     let _guard = sse_slot_guard();
     let mut app = test_app();
-    app.scrobble.current_song_id = Some("s1".into());
+    app.scrobble.tracked_song_id = Some("s1".into());
     app.scrobble.submission_in_flight = true;
     // A radio track whose submit was dispatched (the latch is set).
     let _ = app.radio_scrobble.observe("Artist", "Title", 100);
@@ -210,7 +210,7 @@ fn reset_session_state_releases_the_scrobble_latches() {
 
     let _ = app.reset_session_state(crate::update::components::SessionEnd::Ended);
 
-    assert_eq!(app.scrobble.current_song_id.as_deref(), Some("s1"));
+    assert_eq!(app.scrobble.tracked_song_id.as_deref(), Some("s1"));
     assert!(
         !app.scrobble.submission_in_flight,
         "the queue scrobble latch is released at logout"
@@ -222,6 +222,38 @@ fn reset_session_state_releases_the_scrobble_latches() {
         ),
         "the radio latch is released at logout"
     );
+}
+
+/// A saved queue that couldn't be read starts empty, and the home screen says
+/// so: the backend is built before the login is known to stand, so it can only
+/// leave word.
+#[tokio::test]
+async fn a_login_says_what_saved_state_could_not_be_read() {
+    let _guard = sse_slot_guard();
+    let (mut app, db_path) = super::library::test_app_with_shell().await;
+    let shell = app.app_service.take().expect("the shell just built");
+
+    let _ = app.handle_login_result(Ok(crate::app_message::LoginSuccess {
+        shell,
+        resolved_url: "http://localhost:1".to_owned(),
+        username: "me".to_owned(),
+        user_id: String::new(),
+        unreadable: vec!["Couldn't read the saved queue".to_owned()],
+    }));
+
+    assert!(
+        app.toast
+            .toasts
+            .iter()
+            .any(|t| t.message.contains("saved queue")
+                && t.level == nokkvi_data::types::toast::ToastLevel::Error),
+        "toasts: {:?}",
+        app.toast.toasts
+    );
+
+    crate::services::navidrome_sse::clear();
+    drop(app);
+    let _ = std::fs::remove_file(&db_path);
 }
 
 /// A resume whose session check the server refused (a changed password)

@@ -13,8 +13,8 @@ use crate::{
     Nokkvi,
     app_message::Message,
     state::{
-        AMBIENT_IDLE_AFTER, AMBIENT_INPUT_REARM, ChromeMotion, TICK_IDLE, TICK_LIVELY,
-        TICK_LIVELY_HOLD, VISUALIZER_SETTLE,
+        AMBIENT_IDLE_AFTER, AMBIENT_INPUT_REARM, TICK_IDLE, TICK_LIVELY, TICK_LIVELY_HOLD,
+        TransientChrome, VISUALIZER_SETTLE,
     },
 };
 
@@ -24,6 +24,7 @@ pub(crate) fn handle_frame_tick(app: &mut Nokkvi, now: Instant) -> Task<Message>
     app.stamp_transport(now);
     crate::update::theater::tick(app, now);
     super::cover_beat::step(app, now);
+    crate::update::bar_over_cover::tick(app, now);
     // The Harbour Trawl scene's sea is procedural (a pure function of a phase
     // this step advances), so it is independent of the visualizer mode, the
     // `lines.boat` toggle, AND the audio-pause freeze: the scene keeps
@@ -128,7 +129,8 @@ impl Nokkvi {
     /// and the transport ran within its settle window (its shaders animate on
     /// their own clock, so a paused or stopped visualizer freezes once the
     /// bars have fallen), Theater Mode's chrome slides or is due to flip, the
-    /// Harbour scene shows with the music playing or a present user (its sea
+    /// lifted player bar or Now Playing card slides or is due to flip, the
+    /// card's ground fades in, the Harbour scene shows with the music playing or a present user (its sea
     /// breathes while paused, until the window loses focus or sits a minute
     /// without input), a lyrics glide or dissolve is in flight, the lyrics
     /// column has a jump still to land (a paused seek), or a Cover Beat swell
@@ -144,8 +146,8 @@ impl Nokkvi {
 
     /// Which frame source the subscription runs (`subscription()`): the
     /// display's own frames for anything that tracks the music or the hand
-    /// (a visualizer, the lyric clock, Theater Mode, a lyrics glide, a Cover
-    /// Beat swell), or a [`AMBIENT_FRAME`] timer when the Harbour scene is
+    /// (a visualizer, the lyric clock, Theater Mode, the lifted bar or card,
+    /// a lyrics glide, a Cover Beat swell), or a [`AMBIENT_FRAME`] timer when the Harbour scene is
     /// the only thing moving. Each frame rebuilds the whole view, and the
     /// ambient sea reads the same at 60 fps on a 120 or 240 Hz display.
     pub(crate) fn frame_demand(&self) -> FrameDemand {
@@ -153,6 +155,8 @@ impl Nokkvi {
         if self.lyric_clock_running()
             || self.visualizer_settling(now)
             || self.theater_in_motion(now)
+            || self.lifted_bar_in_motion(now)
+            || self.cover_card_fading(now)
             || self.lyrics_in_motion(now)
             || self.cover_beat.in_motion(now)
         {
@@ -200,7 +204,27 @@ impl Nokkvi {
     /// included) until playback resumes, so a paused app costs no frames.
     fn visualizer_settling(&self, now: Instant) -> bool {
         self.settings.visualization_mode != VisualizationMode::Off
+            && !self.visualizer_drawn_nowhere()
             && (self.transport_running() || self.idle.transport_within(now, VISUALIZER_SETTLE))
+    }
+
+    /// With the panes up, the visualizer can be drawn nowhere: no Visualizer
+    /// pane, every cover pane leaving it off (`now-playing:cover`) and no
+    /// bottom band for its mode. Its frames would rebuild the view for
+    /// nothing then. Without the panes, or in Theater Mode, the surface on
+    /// screen decides as it always did.
+    fn visualizer_drawn_nowhere(&self) -> bool {
+        if self.theater.active || !self.layout_active() || self.over_cover_host().is_some() {
+            return false;
+        }
+        let cfg = self.visualizer_config.read();
+        crate::widgets::visualizer::resolve_placement(
+            self.settings.visualization_mode,
+            cfg.bars.placement,
+            cfg.lines.placement,
+        )
+        .bottom_band
+        .is_none()
     }
 
     /// The Harbour scene shows and someone is there to watch it: the music
@@ -245,36 +269,16 @@ impl Nokkvi {
     /// 10 Hz tick re-reads the subscription, so a hide deadline is met within
     /// a tick, and a mouse move raises its own update.
     fn theater_in_motion(&self, now: Instant) -> bool {
-        // A track change rolling the cover and the lyrics over.
-        if self.theater.roll.as_ref().is_some_and(|roll| {
-            now.saturating_duration_since(roll.since) < super::theater::ROLL_DURATION
-        }) {
-            return true;
-        }
-        // The panel's enter / leave animation, which outlives `active` on the
-        // way out.
-        if self.theater.reveal.is_some_and(|r| {
-            r.since.is_some_and(|since| {
-                now.saturating_duration_since(since) < super::theater::REVEAL_DURATION
-            })
-        }) {
-            return true;
-        }
         if !self.theater.active {
             return false;
         }
-        let chrome = self.theater.chrome;
-        let since = match chrome {
-            ChromeMotion::Shown { since, .. } | ChromeMotion::Hidden { since, .. } => since,
-        };
-        let sliding = now.saturating_duration_since(since) < super::theater::SLIDE_DURATION;
-        let flip_due = super::theater::chrome_target(
+        let target = super::theater::chrome_target(
             &self.theater,
             now,
             self.open_menu.is_some(),
             self.theater_controls(),
-        ) != chrome.is_shown();
-        sliding || flip_due
+        );
+        self.theater.in_motion(target, now)
     }
 
     /// A sheet dissolving out, a synced sheet's glide still easing toward

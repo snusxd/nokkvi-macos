@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     app_message::OpenMenu,
-    views::song_list_pane::{SongListPaneParams, SongListRowEvent, song_list_pane},
+    views::song_list_pane::{SongListPaneParams, SongListRowEvent, SongRowLink, song_list_pane},
     widgets::{
         self,
         view_header::{HeaderButton, ViewHeaderConfig},
@@ -58,6 +58,9 @@ const PLAYLIST_SEARCH_MIN_W: f32 = 180.0;
 const PLAYLIST_IDENTITY_PAD: f32 = 14.0;
 /// Width of the smart-playlist mark and its gap after the name.
 const PLAYLIST_SMART_MARK_W: f32 = 18.0;
+/// Text size of the detail block's comment. Shared by its render and its
+/// measurement in [`playlist_strip_detail`].
+const PLAYLIST_COMMENT_SIZE: f32 = 12.0;
 /// Right padding of the hover detail block.
 const PLAYLIST_STRIP_PAD_X: f32 = 16.0;
 /// Top padding of the hover detail block, below its hairline. Shared by its
@@ -108,31 +111,36 @@ fn identity_fit(room: f32, count_w: f32) -> IdentityFit {
     }
 }
 
-/// Width of the revealed toolbar's count cell showing `label`: the 12 px
-/// label (`ui_font()` is monospace, so a char-count estimate holds), the
-/// cell's 14 px side padding, and its divider.
+/// Width of the revealed toolbar's count cell showing `label`: the label as
+/// `view_header` draws it (12 px, Medium), the cell's 14 px side padding, and
+/// its divider.
 fn count_cell_width(label: &str) -> f32 {
-    const CHAR_W: f32 = 7.3;
-    label.chars().count() as f32 * CHAR_W + 28.0 + 1.0
+    use crate::widgets::text_measure::{TextFace, text_width};
+    let face = TextFace::new(
+        12.0,
+        crate::theme::weighted_ui_font(iced::font::Weight::Medium),
+    );
+    text_width(label, face) + 28.0 + 1.0
 }
 
 /// Resolve the artwork layout the queue's slot list will render for the given
 /// window — used by the playlist identity's width math.
 /// `resolve_artwork_layout` reads only the window dimensions, the
-/// show-artwork flag, and the display-mode atomics, so `slot_list_chrome` /
-/// `bleed` are irrelevant here and neutral values are fine.
+/// show-artwork flag, the pane flag and the display-mode atomics, so
+/// `slot_list_chrome` / `bleed` are irrelevant here and neutral values are
+/// fine.
 fn playlist_strip_artwork_layout(
-    window_width: f32,
-    window_height: f32,
+    inputs: &QueueChromeInputs<'_>,
 ) -> Option<crate::widgets::base_slot_list_layout::ArtworkLayout> {
     use crate::widgets::base_slot_list_layout::{BaseSlotListLayoutConfig, resolve_artwork_layout};
     resolve_artwork_layout(&BaseSlotListLayoutConfig {
-        window_width,
-        window_height,
-        show_artwork_column: true,
+        window_width: inputs.pane_width,
+        window_height: inputs.window_height,
+        show_artwork_column: inputs.show_artwork,
         slot_list_chrome: 0.0,
         header_reserve: None,
         bleed: crate::widgets::base_slot_list_layout::ArtworkBleed::NONE,
+        in_pane: inputs.in_pane,
     })
 }
 
@@ -141,13 +149,13 @@ fn playlist_strip_artwork_layout(
 /// is shown. Vertical / hidden artwork leave the strip full-width. The comment
 /// wraps within this width, so sizing the detail block to it (rather than to
 /// the full pane) is what keeps the meta row from being clipped.
-fn playlist_strip_band_width(window_width: f32, window_height: f32) -> f32 {
+fn playlist_strip_band_width(inputs: &QueueChromeInputs<'_>) -> f32 {
     use crate::widgets::base_slot_list_layout::ArtworkOrientation;
-    match playlist_strip_artwork_layout(window_width, window_height) {
+    match playlist_strip_artwork_layout(inputs) {
         Some(layout) if matches!(layout.orientation, ArtworkOrientation::Horizontal) => {
-            (window_width - layout.extent).max(120.0)
+            (inputs.pane_width - layout.extent).max(120.0)
         }
-        _ => window_width,
+        _ => inputs.pane_width,
     }
 }
 
@@ -162,14 +170,16 @@ fn playlist_strip_band_width(window_width: f32, window_height: f32) -> f32 {
 /// `clip(true)` and vanishing. Short comments still reserve no dead space, and
 /// a description-less playlist (empty or whitespace-only comment) collapses the
 /// block to the meta row alone — no reserved comment line at all.
-/// `ui_font()` is monospace, so the char-count/width estimate is reliable.
+/// The comment is measured in the face it is drawn in
+/// ([`PLAYLIST_COMMENT_SIZE`] in `ui_font()`, word-wrapped), so the cut and
+/// the height follow the user's font.
 fn playlist_strip_detail(comment: &str, content_width: f32) -> (String, f32) {
+    use crate::widgets::text_measure::{TextFace, clamp_lines};
     const LINE_H: f32 = 16.0;
-    const CHAR_W: f32 = 7.3;
     const META_ROW_H: f32 = 20.0;
     const ROW_GAP: f32 = 8.0;
     const PADS: f32 = PLAYLIST_STRIP_DETAIL_TOP_PAD + PLAYLIST_STRIP_DETAIL_BOTTOM_PAD;
-    const MAX_LINES: f32 = 5.0;
+    const MAX_LINES: usize = 5;
     // No description (empty or whitespace-only): collapse the phantom comment
     // line + its 8px gap so the meta row rides up flush under the identity row.
     // Fulfils this fn's own "reserve no dead space" contract for the one case —
@@ -179,18 +189,12 @@ fn playlist_strip_detail(comment: &str, content_width: f32) -> (String, f32) {
     if comment.trim().is_empty() {
         return (String::new(), META_ROW_H + PADS);
     }
-    let cols = (content_width / CHAR_W).floor().max(1.0);
-    let char_count = comment.chars().count();
-    let raw_lines = (char_count as f32 / cols).ceil().max(1.0);
-    let (display, lines) = if raw_lines <= MAX_LINES {
-        (comment.to_string(), raw_lines)
-    } else {
-        // Keep MAX_LINES worth of characters (less one for the ellipsis glyph)
-        // so the rendered comment occupies at most MAX_LINES lines.
-        let keep = ((MAX_LINES * cols) as usize).saturating_sub(1);
-        let truncated: String = comment.chars().take(keep).collect();
-        (format!("{}…", truncated.trim_end()), MAX_LINES)
-    };
+    let face = TextFace::new(PLAYLIST_COMMENT_SIZE, crate::theme::ui_font());
+    let (display, lines) = clamp_lines(comment, face, content_width, MAX_LINES);
+    // Each line keeps `LINE_H`, a hair over the drawn line height, so the
+    // block never clips the comment's last line.
+    #[expect(clippy::cast_precision_loss, reason = "at most MAX_LINES lines")]
+    let lines = lines as f32;
     (display, lines * LINE_H + ROW_GAP + META_ROW_H + PADS)
 }
 
@@ -198,10 +202,7 @@ fn playlist_strip_detail(comment: &str, content_width: f32) -> (String, f32) {
 /// indent and right padding. Shared by the
 /// detail block's render and its height in [`queue_chrome_height`].
 fn playlist_strip_comment_width(inputs: &QueueChromeInputs<'_>) -> f32 {
-    (playlist_strip_band_width(inputs.pane_width, inputs.window_height)
-        - PLAYLIST_DETAIL_INDENT
-        - PLAYLIST_STRIP_PAD_X)
-        .max(120.0)
+    (playlist_strip_band_width(inputs) - PLAYLIST_DETAIL_INDENT - PLAYLIST_STRIP_PAD_X).max(120.0)
 }
 
 /// Every input the queue's slot-list chrome depends on, derived once per read
@@ -230,6 +231,16 @@ pub struct QueueChromeInputs<'a> {
     pub strip_expanded: bool,
     /// Whether the multi-select column's select-all bar is showing.
     pub select_visible: bool,
+    /// Whether the queue draws its artwork panel at all
+    /// (`Nokkvi::queue_has_artwork_panel`): only where it fills the content
+    /// area. `false` in a pane beside other panes (`in_pane`), where it is
+    /// the list alone and a Now Playing, Cover, Lyrics or Visualizer panel
+    /// shows the rest.
+    pub show_artwork: bool,
+    /// Whether the queue's pane is one of a custom layout's
+    /// (`PaneBox::in_pane`): Auto's artwork column then never stacks above
+    /// the list (`BaseSlotListLayoutConfig::in_pane`).
+    pub in_pane: bool,
 }
 
 /// Band the queue's layout keeps for its header when auto-hide draws it over
@@ -293,10 +304,11 @@ pub(crate) fn queue_effective_chrome(inputs: &QueueChromeInputs<'_>) -> f32 {
     let layout = BaseSlotListLayoutConfig {
         window_width: inputs.pane_width,
         window_height: inputs.window_height,
-        show_artwork_column: true,
+        show_artwork_column: inputs.show_artwork,
         slot_list_chrome: chrome,
         header_reserve: None,
         bleed: crate::widgets::base_slot_list_layout::ArtworkBleed::NONE,
+        in_pane: inputs.in_pane,
     };
     chrome + vertical_artwork_chrome(&layout)
 }
@@ -504,8 +516,8 @@ impl QueuePage {
                 use iced::widget::svg;
 
                 use crate::widgets::view_header::{
-                    HeaderAction, HeaderIdentity, ICON_CELL_WIDTH, SORT_CELL_MIN_WIDTH,
-                    count_label, count_strip_width,
+                    COMPACT_CELL_WIDTH, HeaderAction, HeaderIdentity, ICON_CELL_WIDTH,
+                    SORT_CELL_MIN_WIDTH, count_label, count_strip_width,
                 };
 
                 let accent = crate::theme::accent();
@@ -549,13 +561,19 @@ impl QueuePage {
                     + smart_w
                     + PLAYLIST_IDENTITY_PAD
                     + 1.0;
-                let band = playlist_strip_band_width(data.chrome.pane_width, data.window_height);
+                let band = playlist_strip_band_width(&data.chrome);
                 let fit = if collapsed {
                     // The Count strip keeps its count; the name takes what the
                     // strip's own cells leave.
+                    // The Compact toolbar also carries the playlist's actions.
+                    let actions_w = if crate::theme::is_toolbar_compact() {
+                        actions.len() as f32 * COMPACT_CELL_WIDTH
+                    } else {
+                        0.0
+                    };
                     IdentityFit {
                         name_w: name_allowance(
-                            band - cell_chrome - count_strip_width(&header_config),
+                            band - cell_chrome - actions_w - count_strip_width(&header_config),
                         ),
                         show_count: true,
                     }
@@ -772,6 +790,7 @@ impl QueuePage {
                             let comment_text = iced::widget::text(playlist_comment_display)
                                 .font(crate::theme::ui_font())
                                 .size(crate::theme::fs(12))
+                                .wrapping(iced::widget::text::Wrapping::Word)
                                 .color(crate::theme::fg2());
                             column![comment_text, meta_row].spacing(8).boxed()
                         };
@@ -836,10 +855,11 @@ impl QueuePage {
         let layout_config = BaseSlotListLayoutConfig {
             window_width: data.window_width,
             window_height: data.window_height,
-            show_artwork_column: true,
+            show_artwork_column: data.chrome.show_artwork,
             slot_list_chrome: chrome_height,
             header_reserve: queue_header_reserve(&data.chrome),
             bleed: data.bleed,
+            in_pane: data.chrome.in_pane,
         };
 
         // If no songs in filtered results, show appropriate message (like albums view)
@@ -860,7 +880,6 @@ impl QueuePage {
         .with_modifiers(data.modifiers);
 
         // Capture values needed in closure
-        let _scale_factor = data.scale_factor;
         let current_playing_song_id = data.current_playing_song_id;
         let current_playing_entry_id = data.current_playing_entry_id;
         // Effective applied sort: `None` when the queue is unsorted, so the
@@ -882,7 +901,7 @@ impl QueuePage {
         let slot_list_content = song_list_pane(
             SongListPaneParams {
                 slot_list: &self.common.slot_list,
-                songs: queue_songs.as_ref(),
+                songs: &queue_songs,
                 list_config: &config,
                 drop_indicator_slot: data.drop_indicator_slot,
                 columns: column_visibility,
@@ -896,15 +915,20 @@ impl QueuePage {
             |e| match e {
                 SongListRowEvent::Slot(m) => QueueMessage::SlotList(m),
                 SongListRowEvent::Drag(d) => QueueMessage::DragReorder(d),
-                SongListRowEvent::TitleClick(i) => {
-                    QueueMessage::ContextMenuAction(i, QueueContextEntry::GetInfo)
-                }
-                SongListRowEvent::NavArtist(a) => QueueMessage::NavigateAndExpandArtist(a),
-                SongListRowEvent::NavAlbum(a) => QueueMessage::NavigateAndExpandAlbum(a),
-                SongListRowEvent::NavGenre(g) => QueueMessage::NavigateAndExpandGenre(g),
+                SongListRowEvent::TitleClick(i) => QueueMessage::ContextMenuAction(
+                    i,
+                    QueueContextEntry::Library(
+                        crate::widgets::context_menu::LibraryContextEntry::GetInfo,
+                    ),
+                ),
                 SongListRowEvent::SetRating(i, s) => QueueMessage::ClickSetRating(i, s),
                 SongListRowEvent::ToggleLove(i) => QueueMessage::ClickToggleStar(i),
             },
+            Some(|link| match link {
+                SongRowLink::Artist(id) => QueueMessage::NavigateAndExpandArtist(id),
+                SongRowLink::Album(id) => QueueMessage::NavigateAndExpandAlbum(id),
+                SongRowLink::Genre(name) => QueueMessage::NavigateAndExpandGenre(name),
+            }),
             move |slot_button, item_idx| {
                 // Wrap in the queue's row context menu (`queue_row_entries`).
                 use crate::widgets::context_menu::{context_menu, menu_button, menu_separator};
@@ -916,7 +940,7 @@ impl QueuePage {
                 context_menu(
                     slot_button,
                     entries,
-                    move |entry, _length| match entry {
+                    move |entry, length| match entry {
                         QueueContextEntry::Play => menu_button(
                             Some("assets/icons/circle-play.svg"),
                             "Play",
@@ -926,14 +950,6 @@ impl QueuePage {
                             Some("assets/icons/list-end.svg"),
                             "Play Next",
                             QueueMessage::ContextMenuAction(item_idx, QueueContextEntry::PlayNext),
-                        ),
-                        QueueContextEntry::InstantMix => menu_button(
-                            Some(crate::widgets::context_menu::INSTANT_MIX_ICON),
-                            crate::widgets::context_menu::INSTANT_MIX_LABEL,
-                            QueueMessage::ContextMenuAction(
-                                item_idx,
-                                QueueContextEntry::InstantMix,
-                            ),
                         ),
                         QueueContextEntry::RemoveFromQueue => menu_button(
                             Some("assets/icons/trash-2.svg"),
@@ -952,19 +968,6 @@ impl QueuePage {
                             ),
                         ),
                         QueueContextEntry::Separator => menu_separator(),
-                        QueueContextEntry::AddToPlaylist => menu_button(
-                            Some("assets/icons/list-music.svg"),
-                            "Add to Playlist",
-                            QueueMessage::ContextMenuAction(
-                                item_idx,
-                                QueueContextEntry::AddToPlaylist,
-                            ),
-                        ),
-                        QueueContextEntry::AddToMix => menu_button(
-                            Some("assets/icons/anchor.svg"),
-                            "Add to Mix",
-                            QueueMessage::ContextMenuAction(item_idx, QueueContextEntry::AddToMix),
-                        ),
                         QueueContextEntry::SaveAsPlaylist => menu_button(
                             Some("assets/icons/list-music.svg"),
                             "Save Queue as Playlist",
@@ -981,40 +984,18 @@ impl QueuePage {
                                 QueueContextEntry::OpenBrowsingPanel,
                             ),
                         ),
-                        QueueContextEntry::GetInfo => menu_button(
-                            Some("assets/icons/info.svg"),
-                            "Get Info",
-                            QueueMessage::ContextMenuAction(item_idx, QueueContextEntry::GetInfo),
-                        ),
-                        QueueContextEntry::ShowInFolder => menu_button(
-                            Some("assets/icons/folder-open.svg"),
-                            "Show in File Manager",
-                            QueueMessage::ContextMenuAction(
-                                item_idx,
-                                QueueContextEntry::ShowInFolder,
-                            ),
-                        ),
-                        QueueContextEntry::FindSimilar => menu_button(
-                            Some("assets/icons/radar.svg"),
-                            "Find Similar",
-                            QueueMessage::ContextMenuAction(
-                                item_idx,
-                                QueueContextEntry::FindSimilar,
-                            ),
-                        ),
-                        QueueContextEntry::TopSongs => menu_button(
-                            Some(crate::widgets::context_menu::TOP_SONGS_ICON),
-                            "Top Songs",
-                            QueueMessage::ContextMenuAction(item_idx, QueueContextEntry::TopSongs),
-                        ),
-                        QueueContextEntry::SimilarArtists => menu_button(
-                            Some("assets/icons/compass.svg"),
-                            "Similar Artists",
-                            QueueMessage::ContextMenuAction(
-                                item_idx,
-                                QueueContextEntry::SimilarArtists,
-                            ),
-                        ),
+                        QueueContextEntry::Library(entry) => {
+                            crate::widgets::context_menu::library_entry_view(
+                                entry,
+                                length,
+                                move |entry| {
+                                    QueueMessage::ContextMenuAction(
+                                        item_idx,
+                                        QueueContextEntry::Library(entry),
+                                    )
+                                },
+                            )
+                        }
                     },
                     cm_open,
                     cm_position,
@@ -1101,13 +1082,55 @@ impl QueuePage {
         panel_menu_entries.push(crate::widgets::context_menu::PanelMenuEntry::enter_theater(
             QueueMessage::EnterTheater,
         ));
-        if data.milkdrop_on {
-            panel_menu_entries.extend(crate::widgets::context_menu::milkdrop_panel_entries(
+        // Over the Cover, while this cover hosts the lifted player bar (or
+        // would with the setting on): the way to turn it off from where it
+        // shows, as the cover panes list it.
+        let bar_entries: Vec<_> = data
+            .bar_over_cover_row
+            .map(|on| {
+                let mut row = crate::widgets::context_menu::PanelMenuEntry::check(
+                    crate::update::pane_settings::PLAYER_BAR_LAYER_LABEL,
+                    on,
+                    QueueMessage::SetBarOverCover(!on),
+                );
+                row.lead = crate::widgets::context_menu::PanelMenuLead::Title(
+                    crate::update::pane_settings::OVER_THE_COVER_TITLE,
+                );
+                row
+            })
+            .into_iter()
+            .collect();
+        // Over the Cover Style, right after that row while the setting is on,
+        // then Auto-Hide.
+        let style_entries = data.bar_over_cover_style.map_or_else(Vec::new, |now| {
+            crate::update::pane_settings::bar_over_cover_style_rows(
+                now,
+                QueueMessage::SetBarOverCoverStyle,
+            )
+        });
+        let auto_hide_entries = data.bar_over_cover_auto_hide.map_or_else(Vec::new, |on| {
+            crate::update::pane_settings::bar_over_cover_auto_hide_rows(
+                on,
+                QueueMessage::SetBarOverCoverAutoHide,
+            )
+        });
+        // The MilkDrop preset rows are a group of their own, under a divider.
+        let preset_entries = if data.milkdrop_on {
+            crate::widgets::context_menu::milkdrop_panel_entries(
                 data.milkdrop_locked,
                 data.milkdrop_favorite,
                 QueueMessage::Milkdrop,
-            ));
-        }
+            )
+        } else {
+            Vec::new()
+        };
+        let panel_menu_entries = crate::widgets::context_menu::join_panel_groups(vec![
+            panel_menu_entries,
+            bar_entries,
+            style_entries,
+            auto_hide_entries,
+            preset_entries,
+        ]);
         let (artwork_menu_open, artwork_menu_position, on_artwork_menu_change) =
             crate::widgets::context_menu::artwork_panel_open_state(
                 crate::View::Queue,
@@ -1191,11 +1214,9 @@ impl QueuePage {
         let artwork_content = Some(
             iced::widget::hover(
                 panel,
-                crate::widgets::theater_corner::bottom_right(
-                    crate::widgets::theater_corner::corner_button(
-                        "assets/icons/maximize-2.svg",
-                        QueueMessage::EnterTheater,
-                    ),
+                crate::widgets::theater_corner::enter_layer(
+                    QueueMessage::EnterTheater,
+                    data.theater_corner_rise,
                 ),
             )
             .boxed(),
@@ -1216,8 +1237,8 @@ impl QueuePage {
 mod tests {
     use super::{
         IdentityFit, PLAYLIST_NAME_FLOOR_W, PLAYLIST_NAME_MAX_W, PLAYLIST_NAME_MIN_W,
-        cover_shows_now_playing, identity_fit, name_allowance, playlist_strip_band_width,
-        playlist_strip_detail,
+        QueueChromeInputs, count_cell_width, cover_shows_now_playing, identity_fit, name_allowance,
+        playlist_strip_band_width, playlist_strip_detail,
     };
 
     #[test]
@@ -1354,15 +1375,48 @@ mod tests {
     }
 
     #[test]
-    fn comment_at_the_cap_is_not_truncated() {
-        // cols = floor(555/7.3) = 76; 5 lines worth ≈ 380 chars. 300 fits.
-        let comment = "x".repeat(300);
-        let (display, _height) = playlist_strip_detail(&comment, 555.0);
+    fn a_comment_takes_a_line_per_line_break() {
+        // Three short lines: a char count read them as one.
+        let _font = crate::theme::THEME_MODE_LOCK.lock();
+        let (display, height) = playlist_strip_detail("one\ntwo\nthree", 555.0);
+        assert_eq!(display, "one\ntwo\nthree");
         assert!(
-            !display.ends_with('…'),
-            "a comment within the 5-line budget keeps its full text"
+            (height - (ONE_LINE_H + 2.0 * 16.0)).abs() < f32::EPSILON,
+            "three lines, got {height}"
         );
-        assert_eq!(display.chars().count(), 300);
+    }
+
+    #[test]
+    fn a_comment_wraps_by_its_glyphs_not_its_length() {
+        // The same number of characters: wide glyphs wrap onto more lines.
+        let _font = crate::theme::THEME_MODE_LOCK.lock();
+        let (_, narrow) = playlist_strip_detail(&"ill ".repeat(20), 200.0);
+        let (_, wide) = playlist_strip_detail(&"WMW ".repeat(20), 200.0);
+        assert!(wide > narrow, "wide {wide} vs narrow {narrow}");
+    }
+
+    #[test]
+    fn the_count_cell_fits_its_label_in_the_toolbar_face() {
+        let _font = crate::theme::THEME_MODE_LOCK.lock();
+        // Same length, different glyphs: the cell follows the label's width.
+        assert!(count_cell_width("WWWW songs") > count_cell_width("1111 songs"));
+        assert!(count_cell_width("12 of 59 songs") > count_cell_width("59 songs"));
+    }
+
+    /// The inputs of a queue filling a `width` x `height` content area, with
+    /// its artwork panel and no playlist identity.
+    fn band_inputs(width: f32, height: f32) -> QueueChromeInputs<'static> {
+        QueueChromeInputs {
+            toolbar_overlay: false,
+            pane_width: width,
+            window_height: height,
+            toolbar_collapsed: false,
+            playlist_comment: None,
+            strip_expanded: false,
+            select_visible: false,
+            show_artwork: true,
+            in_pane: false,
+        }
     }
 
     #[test]
@@ -1370,13 +1424,13 @@ mod tests {
         let _g = with_auto_artwork_mode();
         // Horizontal: the strip's content band is the pane minus the artwork
         // column, so it's narrower than the full window.
-        let horizontal = playlist_strip_band_width(1920.0, 1080.0);
+        let horizontal = playlist_strip_band_width(&band_inputs(1920.0, 1080.0));
         assert!(
             horizontal > 0.0 && horizontal < 1920.0,
             "horizontal artwork narrows the strip band, got {horizontal}"
         );
         // Vertical: artwork stacks above, leaving the strip full-width.
-        let vertical = playlist_strip_band_width(530.0, 1430.0);
+        let vertical = playlist_strip_band_width(&band_inputs(530.0, 1430.0));
         assert!(
             (vertical - 530.0).abs() < 1e-3,
             "vertical artwork leaves the strip full-width, got {vertical}"

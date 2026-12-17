@@ -13,153 +13,133 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- Private Mode in the app menu stops reporting what you play: no play counts, scrobbles, now playing, Discord status or rating reminders.
-- Private Mode is off at every launch.
-- A song heard in Private Mode stays unreported to its end, even after you turn it off.
-- Turning Private Mode on takes the current song off Navidrome's now-playing list (Navidrome 0.62 or newer).
-- Ctrl+P, the tray menu and `nokkvi private` toggle Private Mode.
-- `nokkvi status` reports whether Private Mode is on as `private`.
-- The app menu's button shows a hat and glasses while Private Mode is on.
-- Settings → Playback → Song Change Notification shows a desktop notification with the cover when a new song plays, off by default.
-- Set to When Unfocused, the song change notification stays silent while nokkvi's window has the focus.
-- Skipping through songs shows one song change notification, for the song you end on.
-- On a radio station, the song change notification follows the titles the stream sends and names the station under them.
-- Song change notifications are marked transient, which keeps them out of the history of desktops that honour it.
-- Private Mode shows no song change notifications.
-- `nokkvi now-playing` shows what's playing as a desktop notification, with every notification setting off and in Private Mode too.
-- Instant Mix in the right-click menus builds up to 50 songs like the row, replaces the queue with them and plays.
-- Song, album, artist, genre and playlist rows, an artist's section headers, Similar results, queue rows and the now-playing strip all offer Instant Mix.
-- Instant Mix on one song plays that song first, then the songs like it.
-- Instant Mix on the song that is playing keeps it playing and replaces the rest of the queue.
-- Instant Mix on a paused song resumes it where it was, with the mix queued behind it.
-- An Instant Mix that gets no answer from the server within a minute is given up.
-- Instant Mix on a multi-selection builds one mix like up to five of the selected rows.
-- Album rows offer Find Similar in their right-click menu.
-- Ctrl+M plays an Instant Mix like the focused row, or like the ticked rows as one mix.
-- `nokkvi instant-mix` plays an Instant Mix like the focused row from the command line.
-
 ### Changed
-- Harbour's Instant Mix leaves the queue, the Playing From header and a playing station alone until the mix is ready to play.
-- A toast says an Instant Mix is being built until it plays.
-- An Instant Mix that is ready after you started something else is dropped, where it replaced what you had just played.
-- The right-click menus are grouped by dividers: what plays now, what adds, what opens a panel, then what is about the row.
-- Delete Playlist and Delete Station sit last in their menus, under a divider of their own.
-- Top Songs shows a star in the library menus, as in the queue's menu.
 
 ### Fixed
-
-- Pausing and resuming a radio station no longer tells Navidrome that your last queue song is playing.
-- With Repeat One on, every lap of a song is scrobbled, where every second lap went uncounted.
-- With Repeat One on, a song no longer stops and reloads at the end of every second lap.
-- A play the server had not accepted by the song's end is no longer sometimes counted for the next song.
-- A song played again from its start (its row clicked again, or Stop then Play) counts as its own play.
-- A song played again from its start is announced to Navidrome as playing again.
-- The song restored at launch is announced to Navidrome as playing when you first press Play.
-- A song stopped or paused in its first two seconds is announced to Navidrome only once it plays again.
-- Resuming a paused song with the player bar's Play button announces it to Navidrome as playing again, as the play/pause hotkey already did.
-- A scrobble the server answers after the next song has started no longer leaves that song uncounted.
-- With Consume and Repeat both on, Autoplay adds songs as the queue empties, where the music stopped.
-- Rating and favorite notifications show `&`, `<` and `>` in song names as they are where the notification service renders markup.
-- After the desktop's notification service restarts, a rating reminder no longer takes over another application's notification.
-- Sorting or shuffling the queue stays on the playing row when the same song is queued twice.
-- Starting a library play from a radio station no longer tells Navidrome your last queue song is playing while the station still sounds.
-- While a library play started from a radio station loads, the player bar and MPRIS name the station, not your last queue song.
-- Switching from a radio station back to the queue no longer resets the queue song's listening time, which could lose its scrobble.
-- With Auto-Follow Playing off, sorting the queue centres the playing row when the same song is queued twice.
-- An Instant Mix that finds nothing no longer clears the Playing From header or stops a running queue load.
-- Instant Mix says when the server failed its requests, where it reported that no similar songs were found.
-- Add to Mix on a multi-selection in the Songs view adds every selected song, where it added only the clicked one.
 
 ### Removed
 
-## v0.33.1 — 2026-11-30
-
-### Added
-
-- Settings → Interface → Number Keys Follow Tab Order makes 1 to 7 open the first to seventh tab, wherever you dragged them.
-- With number keys following the tab order, a tab on any other key keeps its view.
-- With number keys following the tab order, a number bound to something other than a tab keeps it.
-- With number keys following the tab order, each tab's row in Settings → Hotkeys says which number opens it.
-
-### Changed
-
-- Monstercat smoothing in the Bars visualizer uses far less CPU on wide windows.
-- Bars and lines in the visualizer fall more slowly, at cava's own speed.
+## v0.36.1 — 2026-12-16
 
 ### Fixed
 
-- Saving smart playlist rules no longer warns that the playlist changed when the server had only re-evaluated it.
-- Saving smart playlist rules now warns when the playlist was made public or private elsewhere meanwhile, instead of reverting that.
-- In the smart playlist rules editor, Ctrl+Enter now previews while a text field has focus.
-- The Bars and Lines visualizers no longer draw stereo music an octave too low.
-- The visualizer's Lower and Upper Cutoff Freq now cut at the frequencies they name on stereo music, instead of an octave above.
-- Bars and Lines no longer understate bass and mids that are out of phase between the left and right channels.
-- Raising the visualizer's Upper Cutoff Freq past about 11 kHz shows treble, not a mirror image of the stereo difference.
-- Bars, Lines and Scope update 60 times a second on mono files, up from 30.
-- Bars and Lines no longer flicker on frequencies the music does not contain, from small gaps in the audio they analysed.
-- Bars and Lines no longer show the wrong frequencies on streams whose sample rate is below twice the Upper Cutoff Freq.
-- Bars and Lines no longer show the wrong frequencies on files above 384 kHz.
-- MilkDrop presets no longer read a mono file as separate left and right channels.
-- The visualizers read the front left and right channels of surround files, instead of mixing up all channels.
+- After a song change, Theater Mode, Now Playing and Browsing Art could keep the new song's blurry thumbnail instead of its full-size cover.
+- With Auto-Follow Playing Track off, the Queue's cover could stay a blurry thumbnail after a song change.
 
-## v0.33.0 — 2026-11-28
+## v0.36.0 — 2026-12-16
 
 ### Added
 
-- The equalizer has a Parametric view beside the ten sliders: up to 32 bands of peak, shelf and pass filters.
-- Parametric bands are points on a response curve that can be dragged, with the wheel setting a band's width.
-- Every parametric band value can be typed, with Tab and Shift+Tab moving between the fields.
-- The Parametric view imports and exports Equalizer APO and AutoEq ParametricEQ.txt profiles.
-- Parametric band lists can be saved as named profiles and switched from the equalizer's header.
-- The Parametric view has an AutoEq search that finds your headphones and loads their profile.
-- The AutoEq headphone list is downloaded from GitHub only when you open that search.
-- An imported profile file or an AutoEq headphone is added to the saved profiles under its own name.
-- Every server and user you log in to is saved as an account, without its password.
-- Switch Account in the app menu moves to another saved account with no password while its session is still good.
-- Shift+U opens the account switcher.
-- The login screen lists your saved accounts.
-- Clicking a saved account on the login screen logs in to it while its session is still good.
-- A saved account whose session has ended is marked password needed.
-- Picking an account marked password needed opens the login form with its server and username filled in.
-- Saved accounts can be removed from the login screen and from the account switcher.
-- The `nokkvi accounts` command lists the saved accounts and the one in use.
-- The `nokkvi switch-account user@server` command switches to a saved account.
-- `nokkvi status` reports the account in use.
-- The app menu has Close to Tray above Quit while the tray icon is on.
-- Drag a tab along the top bar or sidebar to move it.
-- The tab order is kept across restarts.
-- Escape while dragging a tab puts it back where it was.
-- Settings → Interface → Reset Tab Order puts the tabs back in their original order.
+- Over the Cover, a new Player Bar setting, takes the player bar out of its dock and shows the controls over a cover on screen.
+- By default the controls are a Now Playing card with the song, a seek bar and its times, the transport and the volume.
+- The Now Playing card has a heart that stars the playing song.
+- The card's ⋯ button opens a menu of every playback mode the card has no button for, such as Consume, Crossfade and the Equalizer.
+- With no navigation bar or Navigation pane on screen, the card has a ≡ button for the app menu.
+- On a cover under 440 pixels wide the card leaves out the album name.
+- On a cover under 440 pixels wide the card's volume is an icon alone.
+- The scroll wheel anywhere on the card sets the volume, as on the player bar.
+- On a cover under 360 pixels wide, shuffle and repeat move from the card into its ⋯ menu.
+- The card fits on covers too narrow for the player bar.
+- Over the Cover Style, under Over the Cover in Settings, switches between the Now Playing card and the full player bar.
+- Card Surface draws the card in a shade of the playing cover's main color (Tinted, the default) or on the theme's own surface (Theme).
+- When a song with another cover starts, the card's color fades in from the theme's surface.
+- Over a Browsing Art pane following a library view, the card takes the theme's surface whatever Card Surface says.
+- Card Position, under Card Surface in Settings, puts the card along the top of its cover, across its middle, or along the bottom (the default).
+- A card in the middle of its cover rises into place from just below it.
+- Changing Card Position brings the card up where it now sits.
+- Where no cover has room for the card, it waits below the bottom edge whatever Card Position says.
+- The card or bar can sit over the Queue's cover or over a Now Playing, Browsing Art, Visualizer or Lyrics pane.
+- With Over the Cover on, the card or bar slides over the cover when you point at it or press a playback key.
+- By default the card or bar over a cover slides away once the pointer rests on the cover or leaves it.
+- Turning off Auto-Hide, under Over the Cover in Settings, keeps the card or bar up over its cover, even in a background window.
+- With Auto-Hide off, a card or bar waiting below the bottom edge still slides away.
+- A song that starts by itself brings the card up.
+- Pressing on the card keeps it up until you let go.
+- Where no cover on screen has room, the card or bar waits below the bottom edge and comes up when you point there.
+- Over a Browsing Art pane following a library view, the bar, and a card set to Bottom, come down from the top edge.
+- A Standard bar over a cover shows the metadata strip above its controls unless a Metadata Strip pane or the top bar does.
+- A Player Bar pane gives its room to its neighbours while the card or bar is over a cover.
+- Where the card or bar would cover the Theater Mode icon, the icon rides above it and hides while it's down.
+- The player bar's right-click menu has a row to turn Over the Cover on or off.
+- The cover the card or bar sits on, or would sit on, lists the same row in its right-click menu.
+- With Over the Cover on, both menus also list Over the Cover Style and Auto-Hide.
+- Right-clicking the Now Playing card opens its own menu, with Over the Cover, its style, Card Surface, Card Position, Auto-Hide and the seek bar style.
+- At the top of its cover, the card's ⋯ menu opens below the button.
+- The card menu's Reset to Defaults resets only what that menu lists, Over the Cover included.
+- Right-clicking the song's title or artist on the card opens the song's menu, as on the metadata strip.
+- `nokkvi status` reports where the player bar is: docked, over a cover, or at the bottom edge.
+- Extend Cover Edges, on by default, stretches a cover's outer edges across the empty space beside it at Native Shape, fading into the background.
+- Extend Cover Edges works in the Now Playing and Browsing Art panes and in Theater Mode.
+- Turning off Extend Cover Edges, under Cover Pane Fit in Settings, leaves the plain background beside the cover.
+- At Native Shape, the cover's right-click menu and Theater Mode's list Extend Cover Edges after Cover Fit.
 
 ### Changed
 
-- A paused or stopped visualizer now holds still once its bars have fallen, so an idle nokkvi uses almost no CPU.
-- The Harbour sea pauses while nothing plays and the window is unfocused or untouched for a minute.
-- A paused Harbour sea resumes where it stopped.
-- While paused, long now-playing titles rest at their start instead of scrolling.
-- Hovering a resting now-playing title scrolls it.
-- Playing music now uses a fraction of the CPU it did.
-- The Harbour scene animates at 60 fps on high-refresh displays, which cuts its CPU use while music plays.
-- A boosting equalizer curve now lowers the overall level by its largest boost, so presets like Bass Boost play about 5 dB quieter.
-- Changing the equalizer while music plays now fades to the new curve over 20 ms instead of switching at once.
-- The app menu keeps Settings and About in a group of their own, between dividers.
-- A tab in the top bar or sidebar opens when the mouse button is released instead of when it is pressed.
+- Holding a key acts once, except list movement, seeking, rating, zoom, moving a track and the Settings arrows, which keep repeating.
+- Keys in config.toml that nokkvi doesn't know, such as a newer version's settings, stay there when it saves.
+- A search left in a large queue no longer slows the window while a visualizer or timed lyrics play.
+- Changes to a large queue, such as a Play All filling it page by page or a track ending, take less CPU.
+- The queue is saved at most once a second, instead of rewritten whole for every page a Play All adds, every scrobble and every rating.
+- Playing or adding an artist asks the server for its songs in batches of albums instead of one album at a time.
+- A selection of albums, artists, genres or playlists, or a Trawl mix, loads four items at a time instead of one by one.
+- Genres and Playlists show each row's cover grid as soon as it is found, rows on screen first, not after the last one.
+- Searching or reloading Genres and Playlists no longer asks the server again for every row's cover grid.
+- LED Segment Height is a percentage of the bar height, so LED bars keep their look when the window is resized or fullscreened.
+- A custom LED Segment Height set in pixels goes back to the 2% default.
 
 ### Fixed
 
-- A count of one reads singular, like 1 song, 1 album or 1 play, instead of 1 songs.
-- Harbour's Most Played genres read 1 of your top tracks instead of 1 of your top track.
-- Leaving the Harbour view with the visualizer off now stops the background audio analysis it had started.
-- Equalizer boosts no longer distort loud music.
-- An equalizer setting that fails to save now says Failed to save once, not twice.
-- Dragging an equalizer slider no longer shows an empty notification box above the player bar.
-- Text typed into a search box after clearing it with its X button keeps the app's font.
-- Logging in to another server now follows that server's library updates instead of the previous server's.
-- Quit in the app menu and the tray now waits briefly for unfinished background work, as the window's X does.
-- With the nav bar hidden, the app menu opens above its button, so clicking the button again closes it.
-- A wrongly typed value under `[settings]` in config.toml no longer makes nokkvi ignore and delete the settings beside it at startup.
-- A wrongly typed value under `[settings]`, `[hotkeys]` or `[views]` in config.toml keeps the value already in use.
-- When config.toml reloads, a warning names any value under those three sections that couldn't be read.
+- The player bar menu's Reset to Defaults moves every mode button back onto the bar, even with Show Active Mode Buttons also changed.
+- From the Mini Player, the player bar menu's Reset to Defaults also resets the Standard bar's seek bar style.
+- A right-click menu taller than the window fits inside it and scrolls.
+- In Theater Mode, the seek bar's time tooltip shows when the bar slides up under a pointer that isn't moving.
+- Restore Defaults on the Visualizer tab resets the bars, lines, scope and MilkDrop settings too, not only the general ones.
+- A saved queue nokkvi can't read is kept in `app.redb` and a message says so, instead of an empty queue being saved over it.
+- One saved setting nokkvi doesn't recognize no longer resets the volume and the default playlist.
+- Shuffle, Repeat or Consume changed from a script or desktop widget on the login screen no longer leaves their buttons stuck after logging in.
+- `nokkvi love` and `nokkvi rate` report an error while logged out instead of claiming they worked.
+- The sort keys (Shift+Left and Shift+Right) no longer re-sort the queue while a tab of the library browser beside it has the keyboard.
+- Shift+C centers the playing song in the focused library browser tab instead of the queue, and keeps ticked rows when it isn't listed.
+- Get Info, Find Similar and other single-song menu entries in Songs no longer clear the rows you ticked.
+- Clicking an artist, album or genre in the playlist editor selects the row instead of opening Get Info for the first song.
+- Albums with more than 500 tracks, such as Navidrome's [Unknown Album], open, play and queue in full.
+- A redirect from Last.fm or ListenBrainz can no longer send your radio scrobbling session key to another host.
+- Under Append & Play, Enter on a track under an album or playlist adds that track and plays it instead of replacing the queue.
+- Under Append & Play, Enter on an album under an artist or genre adds that album and starts it.
+- Under Append & Play, Enter on ticked rows or an artist's release-type header adds them and plays the first.
+- Under Append & Play, Enter on a Harbour item, shelf or Random pick adds it and plays it.
+- An Append & Play that fails while a station plays gives the station's controls back, as a failed Play All does.
+- Find Similar (Shift+S) while a station plays says it isn't available instead of finding songs like the last queue song.
+- Top Songs (Shift+T) while a station plays opens the top songs of the artist the stream names, instead of saying there is none.
+- Copy Track Info on a station copies the stream's artist and title, or the station's name, instead of a dash and the name.
+- `nokkvi status` on a station reports the stream's title and artist, as MPRIS does, instead of the station's name and a blank artist.
+- `nokkvi status` names the playing station in a new `station` field.
+- Shift+C in the queue centers the row that plays when its song is queued twice, not the first copy.
+- Shift+C in Radios centers the playing station when the queue is empty, instead of saying nothing is playing.
+- Shift+C in Albums, Artists, Genres or Songs while a station plays leaves the list alone instead of jumping to the last queue song.
+- Shift+C in Artists finds the playing song's artist when the song credits several artists, without reloading the list from the top.
+- Shift+C in Artists tells two artists with the same name apart.
+- Every `nokkvi` command that needs a signed-in session reports an error on the login screen instead of claiming it worked.
+- Media controls from a desktop widget or the tray do nothing on the login screen, where they showed "Queue is empty" or moved the volume.
+- Holding Space or Shift+L acts once instead of flipping play and pause, or the star, back and forth until you let go.
+- After Stop, the Play button, `nokkvi play` and MPRIS Play start the stopped song again instead of the highlighted queue row.
+- Before anything has played, Space, the tray and `nokkvi play-pause` start the highlighted queue row, as the Play button does.
+- Play after stopping a station starts the station again, instead of a queue song under the station's name.
+- Space after stopping a station with an empty queue starts the station again instead of saying the queue is empty.
+- Reset to Default on Row Density, Merged Mode and Suppress Library Refresh Toasts gives the value a fresh install starts with.
+- The login screen at launch draws your rounded corners, row density and the rest of your look instead of square corners.
+- Saving a setting keeps your comments in config.toml's `[settings]`, `[hotkeys]` and `[views]` sections.
+- Turning Verbose Config on keeps your comments and old color palettes in config.toml's `[visualizer]` section.
+- A track under a playlist offers Find Similar, Top Songs and Show in File Manager, like the same song under an album.
+- Show in File Manager on a Similar or Top Songs result opens the song's real folder, not one guessed from its album artist and album.
+- A pinned pane that a settings change gives room to, such as dropping the top bar, loads its list instead of staying empty.
+- Opening the layout editor in a window too small for the panes loads the pinned views it shows.
+- Opening the library browser over a narrow queue pane fetches the playing song's lyrics and full-size cover.
+- Playing or adding an artist reports an error when the server fails one of its albums, instead of silently leaving that album out.
+- Playing an artist with two albums of the same name plays each album through instead of alternating their tracks.
+- An output chosen for nokkvi in pavucontrol stays after a restart or a bit-perfect rate change instead of falling back to the default.
+- Mixers such as pavucontrol list nokkvi by name with its icon, instead of only the playing song's title.
+- Settings rows with half-percent steps, such as Scope's Line Thickness, show 1.5% instead of rounding to a whole percent.
 
 ### Removed
 
@@ -254,6 +234,9 @@ All notable changes to this project will be documented in this file.
 
 ## Older releases
 
+- **v0.35.x** (2026-12-08 → 2026-12-12, v0.35.0–v0.35.1): [CHANGELOG-0.35.md](./changelog-archive/CHANGELOG-0.35.md)
+- **v0.34.x** (2026-12-05 → 2026-12-06, v0.34.0–v0.34.1): [CHANGELOG-0.34.md](./changelog-archive/CHANGELOG-0.34.md)
+- **v0.33.x** (2026-11-28 → 2026-11-30, v0.33.0–v0.33.1): [CHANGELOG-0.33.md](./changelog-archive/CHANGELOG-0.33.md)
 - **v0.32.x** (2026-11-22 → 2026-11-23, v0.32.0–v0.32.1): [CHANGELOG-0.32.md](./changelog-archive/CHANGELOG-0.32.md)
 - **v0.31.x** (2026-11-18, v0.31.0): [CHANGELOG-0.31.md](./changelog-archive/CHANGELOG-0.31.md)
 - **v0.30.x** (2026-11-12 → 2026-11-13, v0.30.0–v0.30.1): [CHANGELOG-0.30.md](./changelog-archive/CHANGELOG-0.30.md)

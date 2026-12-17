@@ -4,15 +4,17 @@ use crate::{
     services::{
         state_storage::StateStorage,
         toml_settings_io::{
-            write_all_toml_sections, write_toml_hotkeys, write_toml_settings, write_toml_views,
+            AllSections, SectionImages, write_all_toml_sections, write_toml_hotkeys,
+            write_toml_settings, write_toml_views, write_toml_visualizer,
         },
     },
     types::{
         hotkey_config::{HotkeyAction, HotkeyConfig, KeyCombo},
         player_settings::{
             ArtworkColumnMode, ArtworkCover, ArtworkResolution, ArtworkStretchFit, BitPerfectMode,
-            CoverBeatStrength, EnterBehavior, LyricsAlignment, LyricsBackdropBlur, LyricsMode,
-            LyricsWordHighlight, NavDisplayMode, NavLayout, NormalizationLevel,
+            CoverBeatStrength, CoverPaneFit, EnterBehavior, LyricsAlignment, LyricsBackdropBlur,
+            LyricsMode, LyricsOtherLines, LyricsWordHighlight, NavDisplayMode, NavLayout,
+            NormalizationLevel,
             RatingReminderTrigger, RoundedMode, SlotRowHeight, SongChangeNotification,
             StreamFormat, StreamMaxBitrate, StripClickAction, TheaterControls, TrackArtwork,
             TrackInfoDisplay, VolumeNormalizationMode,
@@ -50,6 +52,14 @@ pub struct SettingsManager {
     /// exercising setters that go through `save()`. Production paths always
     /// take the default `false`.
     skip_toml_writes: bool,
+    /// `[settings]`, `[hotkeys]` and `[views]` as memory held them when it last
+    /// matched config.toml (a load, or the last write of each). A write over
+    /// a file edited from outside since writes only the keys that differ from
+    /// these, so the edit is not put back to what memory still holds for it.
+    loaded: parking_lot::Mutex<SectionImages>,
+    /// The file the sections are written to: `None` is the app's
+    /// config.toml; a test points it at a file of its own.
+    toml_path: Option<std::path::PathBuf>,
 }
 
 impl std::fmt::Debug for SettingsManager {
@@ -73,26 +83,17 @@ fn needs_migration(sections: &Result<crate::services::toml_settings_io::TomlSect
 impl SettingsManager {
     pub fn new(storage: StateStorage) -> Result<Self> {
         // Phase 1: redb (always needed for volume, playlist IDs, etc.)
-        let redb_settings =
-            match storage.load::<UserSettings>(crate::services::storage_keys::USER_SETTINGS) {
-                Ok(Some(s)) => s,
-                Ok(None) => UserSettings::default(),
-                Err(e) => {
-                    tracing::warn!("Settings deserialization failed, resetting to defaults: {e}");
-                    let defaults = UserSettings::default();
-                    if let Err(e) =
-                        storage.save(crate::services::storage_keys::USER_SETTINGS, &defaults)
-                    {
-                        tracing::warn!("Saving the reset settings failed: {e}");
-                    }
-                    defaults
-                }
-            };
+        let redb_settings = Self::load_saved(&storage);
+        let mut redb_settings = redb_settings;
+        // Saved state from before the mini player was the bar's own style.
+        redb_settings.player.settle_player_bar_style();
         let mut manager = Self {
             settings: redb_settings,
             visualizer: crate::types::visualizer_config::VisualizerConfig::default(),
             storage,
             skip_toml_writes: false,
+            loaded: parking_lot::Mutex::default(),
+            toml_path: None,
         };
 
         // Phase 2: config.toml, the source of truth for user-facing settings
@@ -144,12 +145,72 @@ impl SettingsManager {
         // Phase 3b: Migration — if config.toml had no [settings], export redb values
         if migrate {
             tracing::info!("No [settings] section in config.toml — migrating from redb");
-            if let Err(e) = manager.write_all_toml() {
+            if let Err(e) = manager.write_all_toml(false) {
                 tracing::error!("Failed to migrate settings to config.toml: {e}");
             }
         }
 
+        manager.note_loaded();
         Ok(manager)
+    }
+
+    /// The settings redb holds, value by value when the blob doesn't read
+    /// whole: one written by a newer nokkvi can name a mode, a sort or a
+    /// hotkey this build lacks, and the volume and the default playlist are
+    /// stored nowhere else. The original is kept before what could be read
+    /// replaces it ([`unreadable`](crate::services::unreadable)).
+    fn load_saved(storage: &StateStorage) -> UserSettings {
+        use crate::services::{
+            storage_keys::{USER_SETTINGS, USER_SETTINGS_UNREADABLE},
+            unreadable,
+        };
+
+        let whole = match storage.load::<UserSettings>(USER_SETTINGS) {
+            Ok(saved) => return saved.unwrap_or_default(),
+            Err(e) => e,
+        };
+        tracing::warn!("The saved settings don't read whole, trying value by value: {whole:#}");
+
+        let mut rejected = Vec::new();
+        let read = storage
+            .load::<serde_json::Value>(USER_SETTINGS)
+            .ok()
+            .flatten()
+            .and_then(|value| {
+                unreadable::readable_part(
+                    value,
+                    "",
+                    &|v| serde_json::from_value::<UserSettings>(v).is_ok(),
+                    &mut rejected,
+                )
+            })
+            .and_then(|value| serde_json::from_value::<UserSettings>(value).ok());
+        let notice = match &read {
+            Some(_) => {
+                tracing::warn!(
+                    "Saved settings left at their defaults: {}",
+                    rejected.join(", ")
+                );
+                None
+            }
+            None => Some(
+                "Couldn't read the saved volume and default playlist, so they are back to their \
+                 defaults. The old data is kept in app.redb."
+                    .to_owned(),
+            ),
+        };
+        let settings = read.unwrap_or_default();
+
+        let replaced = unreadable::set_aside(
+            storage,
+            &[(USER_SETTINGS, USER_SETTINGS_UNREADABLE)],
+            notice,
+        )
+        .and_then(|()| storage.save(USER_SETTINGS, &settings));
+        if let Err(e) = replaced {
+            tracing::warn!("Could not keep a copy of the unreadable settings: {e:#}");
+        }
+        settings
     }
 
     /// Read config.toml over the settings now in effect.
@@ -176,6 +237,8 @@ impl SettingsManager {
             visualizer: crate::types::visualizer_config::VisualizerConfig::default(),
             storage,
             skip_toml_writes: true,
+            loaded: parking_lot::Mutex::default(),
+            toml_path: None,
         }
     }
 
@@ -195,6 +258,8 @@ impl SettingsManager {
             visualizer: crate::types::visualizer_config::VisualizerConfig::default(),
             storage,
             skip_toml_writes: true,
+            loaded: parking_lot::Mutex::default(),
+            toml_path: None,
         }
     }
 
@@ -218,33 +283,128 @@ impl SettingsManager {
         Ok(())
     }
 
+    /// Where `[settings]`, `[hotkeys]` and `[views]` are written.
+    fn toml_path(&self) -> Result<std::path::PathBuf> {
+        match &self.toml_path {
+            Some(path) => Ok(path.clone()),
+            None => crate::utils::paths::get_config_path(),
+        }
+    }
+
+    /// The four sections as memory holds them now.
+    fn section_images(&self) -> SectionImages {
+        SectionImages::of(
+            &TomlSettings::from_player_settings(&self.get_player_settings()),
+            &self.settings.hotkeys,
+            &TomlViewPreferences::from_all_view_prefs(&self.get_view_preferences()),
+            &self.visualizer,
+        )
+    }
+
+    /// Memory has just been loaded from config.toml: what it holds now is
+    /// what later writes are compared against.
+    fn note_loaded(&self) {
+        *self.loaded.lock() = self.section_images();
+    }
+
     /// Write [settings] section to config.toml from current internal state.
     fn write_settings_toml(&self) -> Result<()> {
         let ts = TomlSettings::from_player_settings(&self.get_player_settings());
-        write_toml_settings(&ts, self.is_verbose_config())
+        let mut loaded = self.loaded.lock();
+        loaded.settings = Some(write_toml_settings(
+            &self.toml_path()?,
+            &ts,
+            self.is_verbose_config(),
+            loaded.settings.as_ref(),
+        )?);
+        Ok(())
     }
 
     /// Write [hotkeys] section to config.toml from current internal state.
     fn write_hotkeys_toml(&self) -> Result<()> {
-        write_toml_hotkeys(&self.settings.hotkeys, self.is_verbose_config())
+        let mut loaded = self.loaded.lock();
+        loaded.hotkeys = Some(write_toml_hotkeys(
+            &self.toml_path()?,
+            &self.settings.hotkeys,
+            self.is_verbose_config(),
+            loaded.hotkeys.as_ref(),
+        )?);
+        Ok(())
     }
 
     /// Write [views] section to config.toml from current internal state.
     fn write_views_toml(&self) -> Result<()> {
         let tv = TomlViewPreferences::from_all_view_prefs(&self.get_view_preferences());
-        write_toml_views(&tv, self.is_verbose_config())
+        let mut loaded = self.loaded.lock();
+        loaded.views = Some(write_toml_views(
+            &self.toml_path()?,
+            &tv,
+            self.is_verbose_config(),
+            loaded.views.as_ref(),
+        )?);
+        Ok(())
     }
 
-    /// Write all three TOML sections at once (used during migration).
-    fn write_all_toml(&self) -> Result<()> {
+    /// Write `[visualizer]` to config.toml from memory. `describe` puts a
+    /// `# description` above one key (its dotted path inside the section)
+    /// when this write adds it.
+    pub fn write_visualizer_toml(&self, describe: Option<(&str, &str)>) -> Result<()> {
+        if self.skip_toml_writes {
+            return Ok(());
+        }
+        let mut loaded = self.loaded.lock();
+        loaded.visualizer = Some(write_toml_visualizer(
+            &self.toml_path()?,
+            &self.visualizer,
+            self.is_verbose_config(),
+            loaded.visualizer.as_ref(),
+            describe,
+        )?);
+        Ok(())
+    }
+
+    /// Restore Defaults on the Visualizer tab: every visualizer setting back
+    /// to its default, in memory and in config.toml. What nokkvi doesn't model
+    /// in `[visualizer]` (the old color palettes) and the comments stay.
+    /// A write that fails changes nothing, memory included, so a reload
+    /// can't put the old values back behind a reset the user saw land.
+    pub fn reset_visualizer(&mut self) -> Result<()> {
+        let previous = std::mem::take(&mut self.visualizer);
+        let written = self.write_visualizer_toml(None);
+        if written.is_err() {
+            self.visualizer = previous;
+        }
+        written
+    }
+
+    /// Write `[settings]`, `[hotkeys]` and `[views]` at once, and
+    /// `[visualizer]` too when `visualizer` (the startup migration leaves it
+    /// as the file has it). Under `Clean` a written `[visualizer]` loses its
+    /// comments.
+    fn write_all_toml(&self, visualizer: bool) -> Result<()> {
         let ts = TomlSettings::from_player_settings(&self.get_player_settings());
         let tv = TomlViewPreferences::from_all_view_prefs(&self.get_view_preferences());
-        write_all_toml_sections(&ts, &self.settings.hotkeys, &tv, self.is_verbose_config())
+        let mut loaded = self.loaded.lock();
+        *loaded = write_all_toml_sections(
+            &self.toml_path()?,
+            AllSections {
+                settings: &ts,
+                hotkeys: &self.settings.hotkeys,
+                views: &tv,
+                visualizer: visualizer.then_some(&self.visualizer),
+                verbose: self.is_verbose_config(),
+                clear_visualizer_comments: !self.settings.player.verbose_config.writes_comments(),
+            },
+            &loaded,
+        )?;
+        Ok(())
     }
 
-    /// Public entry point for writing all TOML sections (used by verbose_config toggle).
+    /// Rewrite config.toml for the `verbose_config` mode now in effect: `On`
+    /// writes every key with its default, `Off` and `Clean` drop the defaults,
+    /// and `Clean` also clears the comments inside `[visualizer]`.
     pub fn write_all_toml_public(&self) -> Result<()> {
-        self.write_all_toml()
+        self.write_all_toml(true)
     }
 
     /// Read access to the in-memory visualizer config (config.toml
@@ -256,8 +416,9 @@ impl SettingsManager {
     /// Mutate the in-memory visualizer config under the standard contract:
     /// apply the closure, then re-validate (the same range clamps the legacy
     /// hot-reload applied on read-back). Every Visualizer-table setter routes
-    /// through here. Deliberately NO redb write — `[visualizer]` persists in
-    /// config.toml only, via the UI's surgical writer.
+    /// through here. Deliberately NO redb write, and no config.toml write
+    /// either: the caller writes `[visualizer]` once its change has landed
+    /// ([`Self::write_visualizer_toml`]).
     pub fn with_visualizer(
         &mut self,
         f: impl FnOnce(&mut crate::types::visualizer_config::VisualizerConfig),
@@ -265,18 +426,6 @@ impl SettingsManager {
         f(&mut self.visualizer);
         self.visualizer.validate();
         Ok(())
-    }
-
-    /// Re-read ONLY the `[visualizer]` section from config.toml into the
-    /// in-memory field (absent section resets to defaults, matching
-    /// `reload_from_toml`). Used by the reset-defaults flow, whose scope is
-    /// the visualizer alone — a full `reload_from_toml` would re-apply every
-    /// section and roll back concurrently in-flight, not-yet-flushed
-    /// settings.
-    pub fn reload_visualizer_from_toml(&mut self) {
-        self.visualizer = crate::services::toml_settings_io::read_toml_visualizer()
-            .unwrap_or(None)
-            .unwrap_or_default();
     }
 
     /// Hot-reload settings from config.toml and update the in-memory state.
@@ -327,6 +476,7 @@ impl SettingsManager {
         {
             self.visualizer = sections.visualizer.unwrap_or_default();
         }
+        self.note_loaded();
         tracing::debug!(" [SETTINGS] Manager state hot-reloaded from config.toml");
         Ok(problems)
     }
@@ -452,6 +602,8 @@ impl SettingsManager {
 
     pub fn set_track_info_display(&mut self, mode: TrackInfoDisplay) -> Result<()> {
         self.settings.player.track_info_display = mode;
+        // The mini player is the bar's own style, never a place for the strip.
+        self.settings.player.settle_player_bar_style();
         self.save()
     }
 
@@ -759,6 +911,14 @@ impl SettingsManager {
         self.save()
     }
 
+    pub fn set_toolbar_style(
+        &mut self,
+        style: crate::types::player_settings::ToolbarStyle,
+    ) -> Result<()> {
+        self.settings.player.toolbar_style = style;
+        self.save()
+    }
+
     pub fn set_scrollbar_visibility(
         &mut self,
         mode: crate::types::player_settings::ScrollbarVisibility,
@@ -800,6 +960,81 @@ impl SettingsManager {
         self.settings.player.font_weight = weight;
         self.save()
     }
+
+    pub fn set_nav_hidden_items(&mut self, hidden: Vec<String>) -> Result<()> {
+        self.settings.player.nav_hidden_items = hidden;
+        self.save()
+    }
+
+    pub fn set_player_bar_menu_modes(&mut self, modes: Vec<String>) -> Result<()> {
+        self.settings.player.player_bar_menu_modes = modes;
+        self.save()
+    }
+
+    pub fn set_pane_layout(&mut self, spec: String) -> Result<()> {
+        self.settings.player.pane_layout = spec;
+        self.save()
+    }
+
+    pub fn set_saved_layouts(&mut self, entries: Vec<String>) -> Result<()> {
+        self.settings.player.saved_layouts = entries;
+        self.save()
+    }
+
+    pub fn set_layout_rules(&mut self, entries: Vec<String>) -> Result<()> {
+        self.settings.player.layout_rules = entries;
+        self.save()
+    }
+
+    pub fn set_player_bar_show_active_modes(&mut self, enabled: bool) -> Result<()> {
+        self.settings.player.player_bar_show_active_modes = enabled;
+        self.save()
+    }
+
+    pub fn set_player_bar_over_cover(&mut self, enabled: bool) -> Result<()> {
+        self.settings.player.player_bar_over_cover = enabled;
+        self.save()
+    }
+
+    pub fn set_player_bar_over_cover_style(
+        &mut self,
+        style: crate::types::player_settings::OverCoverStyle,
+    ) -> Result<()> {
+        self.settings.player.player_bar_over_cover_style = style;
+        self.save()
+    }
+
+    pub fn set_player_bar_card_surface(
+        &mut self,
+        surface: crate::types::player_settings::CoverCardSurface,
+    ) -> Result<()> {
+        self.settings.player.player_bar_card_surface = surface;
+        self.save()
+    }
+
+    pub fn set_player_bar_card_position(
+        &mut self,
+        position: crate::types::player_settings::CoverCardPosition,
+    ) -> Result<()> {
+        self.settings.player.player_bar_card_position = position;
+        self.save()
+    }
+
+    pub fn set_player_bar_over_cover_auto_hide(&mut self, enabled: bool) -> Result<()> {
+        self.settings.player.player_bar_over_cover_auto_hide = enabled;
+        self.save()
+    }
+
+    pub fn set_lock_pane_sizes(&mut self, enabled: bool) -> Result<()> {
+        self.settings.player.lock_pane_sizes = enabled;
+        self.save()
+    }
+
+    pub fn set_nav_menu_at_end(&mut self, at_end: bool) -> Result<()> {
+        self.settings.player.nav_menu_at_end = at_end;
+        self.save()
+    }
+
     pub fn set_mini_player_show_volume(&mut self, enabled: bool) -> Result<()> {
         self.settings.player.mini_player_show_volume = enabled;
         self.save()
@@ -812,6 +1047,14 @@ impl SettingsManager {
 
     pub fn set_mini_player_show_artwork(&mut self, enabled: bool) -> Result<()> {
         self.settings.player.mini_player_show_artwork = enabled;
+        self.save()
+    }
+
+    pub fn set_player_bar_style(
+        &mut self,
+        style: crate::types::player_settings::PlayerBarStyle,
+    ) -> Result<()> {
+        self.settings.player.player_bar_style = style;
         self.save()
     }
 
@@ -945,6 +1188,21 @@ impl SettingsManager {
         self.save()
     }
 
+    pub fn set_cover_pane_fit(&mut self, fit: CoverPaneFit) -> Result<()> {
+        self.settings.player.cover_pane_fit = fit;
+        self.save()
+    }
+
+    pub fn set_theater_cover_fit(&mut self, fit: CoverPaneFit) -> Result<()> {
+        self.settings.player.theater_cover_fit = fit;
+        self.save()
+    }
+
+    pub fn set_cover_extend_edges(&mut self, enabled: bool) -> Result<()> {
+        self.settings.player.cover_extend_edges = enabled;
+        self.save()
+    }
+
     pub fn set_artwork_column_width_pct(&mut self, pct: f32) -> Result<()> {
         use crate::types::player_settings::{
             ARTWORK_COLUMN_WIDTH_PCT_MAX, ARTWORK_COLUMN_WIDTH_PCT_MIN,
@@ -958,6 +1216,13 @@ impl SettingsManager {
         use crate::types::player_settings::{ARTWORK_AUTO_MAX_PCT_MAX, ARTWORK_AUTO_MAX_PCT_MIN};
         self.settings.player.artwork_auto_max_pct =
             pct.clamp(ARTWORK_AUTO_MAX_PCT_MIN, ARTWORK_AUTO_MAX_PCT_MAX);
+        self.save()
+    }
+
+    /// Set the Interface Scale (clamped and rounded to a whole percent by
+    /// `settle_ui_scale`).
+    pub fn set_ui_scale(&mut self, factor: f32) -> Result<()> {
+        self.settings.player.ui_scale = crate::types::player_settings::settle_ui_scale(factor);
         self.save()
     }
 
@@ -1421,15 +1686,23 @@ impl SettingsManager {
         self.save()
     }
 
-    pub fn set_lyrics_font_size_px(&mut self, px: u32) -> Result<()> {
-        use crate::types::player_settings::{LYRICS_FONT_SIZE_PX_MAX, LYRICS_FONT_SIZE_PX_MIN};
-        self.settings.player.lyrics_font_size_px =
-            px.clamp(LYRICS_FONT_SIZE_PX_MIN, LYRICS_FONT_SIZE_PX_MAX);
+    pub fn set_lyrics_alignment(&mut self, align: LyricsAlignment) -> Result<()> {
+        self.settings.player.lyrics_alignment = align;
         self.save()
     }
 
-    pub fn set_lyrics_alignment(&mut self, align: LyricsAlignment) -> Result<()> {
-        self.settings.player.lyrics_alignment = align;
+    pub fn set_lyrics_text_size(&mut self, size: f32) -> Result<()> {
+        use crate::{
+            types::player_settings::{LYRICS_TEXT_SIZE_MAX, LYRICS_TEXT_SIZE_MIN},
+            utils::clamp::finite_clamp32,
+        };
+        self.settings.player.lyrics_text_size =
+            finite_clamp32(size, LYRICS_TEXT_SIZE_MIN, LYRICS_TEXT_SIZE_MAX);
+        self.save()
+    }
+
+    pub fn set_lyrics_other_lines(&mut self, fade: LyricsOtherLines) -> Result<()> {
+        self.settings.player.lyrics_other_lines = fade;
         self.save()
     }
 
@@ -1530,48 +1803,13 @@ impl SettingsManager {
     // Getters
     // -------------------------------------------------------------------------
 
-    /// Get player settings for Message::PlayerSettingsLoaded.
-    ///
-    /// Composition: start from default UI-facing `LivePlayerSettings`,
-    /// populate the runtime-only fields (volume, playlist IDs that don't
-    /// round-trip through `config.toml`), then run the 3 per-tab dumpers
-    /// (whose `read:`/copy-only closures cover every user-facing field)
-    /// plus the consolidated view-columns dumper.
+    /// Get player settings for Message::PlayerSettingsLoaded
+    /// ([`live_from_persisted`](crate::services::settings_tables::live_from_persisted)).
     pub fn get_player_settings(&self) -> crate::types::player_settings::LivePlayerSettings {
-        let p = &self.settings.player;
-        let mut out = crate::types::player_settings::LivePlayerSettings {
-            // Runtime-only fields — these live in redb only and never
-            // round-trip through config.toml. The dumpers below intentionally
-            // do NOT touch these.
-            volume: p.volume as f32,
-            default_playlist_id: p.default_playlist_id.clone(),
-            default_playlist_name: p.default_playlist_name.clone(),
-            active_playlist_id: p.active_playlist_id.clone(),
-            active_playlist_name: p.active_playlist_name.clone(),
-            active_playlist_comment: p.active_playlist_comment.clone(),
-            active_playlist_duration: p.active_playlist_duration,
-            active_playlist_updated: p.active_playlist_updated.clone(),
-            active_playlist_public: p.active_playlist_public,
-            active_playlist_song_count: p.active_playlist_song_count,
-
-            // In-memory visualizer config (config.toml `[visualizer]`-only;
-            // never redb) — mirrored wholesale, not via a dumper.
-            visualizer: self.visualizer.clone(),
-
-            ..Default::default()
-        };
-
-        // Per-tab macro-emitted dumpers (define_settings! `read:` closures).
-        crate::services::settings_tables::dump_general_tab_player_settings(p, &mut out);
-        crate::services::settings_tables::dump_interface_tab_player_settings(p, &mut out);
-        crate::services::settings_tables::dump_playback_tab_player_settings(p, &mut out);
-
-        // Consolidated view-column dumper (define_settings! `view_columns:`
-        // clause) — all 57 column booleans across the 7 slot-list views + the
-        // rules preview.
-        crate::services::settings_tables::dump_columns_tab_player_settings(p, &mut out);
-
-        out
+        crate::services::settings_tables::live_from_persisted(
+            &self.settings.player,
+            &self.visualizer,
+        )
     }
 
     /// Get all view preferences
@@ -1603,6 +1841,23 @@ impl SettingsManager {
 /// consolidated `apply_toml_columns_tab` covers every column-toggle bool —
 /// including `queue_show_genre` and `songs_show_genre` that the pre-macro
 /// hand-written body silently dropped.
+/// The settings a launch knows before any session: config.toml's
+/// `[settings]` (`config`, when it read) over what a fresh install has,
+/// clamped as a load clamps them. The UI draws its first frames, and the login
+/// screen, with the look these name; redb's copy waits for the login.
+pub fn startup_live_settings(
+    config: Option<&TomlSettings>,
+) -> crate::types::player_settings::LivePlayerSettings {
+    let mut p = crate::types::settings::PersistedPlayerSettings::default();
+    if let Some(ts) = config {
+        apply_toml_settings_to_internal(ts, &mut p);
+    }
+    crate::services::settings_tables::live_from_persisted(
+        &p,
+        &crate::types::visualizer_config::VisualizerConfig::default(),
+    )
+}
+
 fn apply_toml_settings_to_internal(
     ts: &TomlSettings,
     p: &mut crate::types::settings::PersistedPlayerSettings,
@@ -1760,7 +2015,20 @@ mod sentinel_roundtrip_tests {
             font_weight: crate::types::player_settings::FontWeight::Bold, // default Regular
             now_playing_sidebar: true,                                // default false
             nav_tab_order: vec!["radio".to_string(), "queue".to_string()], // default empty
-            number_keys_follow_tab_order: true,                       // default false
+            nav_hidden_items: vec!["genres".to_string(), "harbour".to_string()], // default empty
+            player_bar_menu_modes: vec!["lyrics".to_string(), "sfx".to_string()], // default empty
+            player_bar_show_active_modes: true,                       // default false
+            player_bar_over_cover: true,                              // default false
+            player_bar_over_cover_style: crate::types::player_settings::OverCoverStyle::Bar, // default Card
+            player_bar_card_surface: crate::types::player_settings::CoverCardSurface::Theme, // default Tinted
+            player_bar_card_position: crate::types::player_settings::CoverCardPosition::Top, // default Bottom
+            player_bar_over_cover_auto_hide: false, // default true
+            number_keys_follow_tab_order: true,     // default false
+            pane_layout: "row(62, main, queue)".to_string(), // default empty
+            saved_layouts: vec!["Desk: row(62, main, queue)".to_string()], // default empty
+            layout_rules: vec!["w<=900: Desk".to_string()], // default empty
+            lock_pane_sizes: true,                  // default false
+            nav_menu_at_end: true,                  // default false
 
             // Playback / crossfade
             crossfade_enabled: true,                          // default false
@@ -1769,7 +2037,8 @@ mod sentinel_roundtrip_tests {
             lyrics_backdrop_blur: LyricsBackdropBlur::Light,  // default Off
             lyrics_word_highlight: LyricsWordHighlight::Word, // default Sweep
             lyrics_alignment: LyricsAlignment::Right,         // default Center
-            lyrics_font_size_px: 28,                          // default 16
+            lyrics_text_size: 1.35,                           // default 1.0
+            lyrics_other_lines: LyricsOtherLines::Faint,      // default Normal
             bit_perfect: BitPerfectMode::Strict,              // default Off
             seek_step_secs: 17,                               // default 5
             crossfade_duration_secs: 9,                       // default 5
@@ -1796,14 +2065,16 @@ mod sentinel_roundtrip_tests {
             quick_add_to_playlist: true,       // default false
             queue_show_default_playlist: true, // default false
             horizontal_volume: true,           // default false
-            autohide_toolbar: false,           // default true
+            autohide_toolbar: true,            // default false
             autohide_toolbar_height: 12,       // default 4
             autohide_toolbar_grip: false,      // default true
             autohide_collapsed_appearance:
                 crate::types::player_settings::CollapsedAppearance::Hidden, // default Count strip
+            toolbar_style: crate::types::player_settings::ToolbarStyle::Compact, // default Full
             mini_player_show_volume: false,    // default true
             mini_player_show_modes: false,     // default true
             mini_player_show_artwork: false,   // default true
+            player_bar_style: crate::types::player_settings::PlayerBarStyle::MiniPlayer, // default Standard
             seekbar_style: crate::types::player_settings::SeekbarStyle::Cells, // default Classic
             mini_player_seekbar_style: crate::types::player_settings::SeekbarStyle::Line, // default Capsule
             font_family: "Sentinel Mono".to_string(),
@@ -1944,12 +2215,16 @@ mod sentinel_roundtrip_tests {
             artwork_column_mode: ArtworkColumnMode::AlwaysStretched, // default Auto
             artwork_column_stretch_fit: ArtworkStretchFit::Fill,     // default Cover
             artwork_cover: ArtworkCover::HideEverywhere,             // default Show
+            cover_pane_fit: CoverPaneFit::Stretch,                   // default Native
+            theater_cover_fit: CoverPaneFit::Crop,                   // default Native
+            cover_extend_edges: false,                               // default true
             theater_controls: TheaterControls::AlwaysHidden,         // default AutoHide
             theater_window_fullscreen: true,                         // default false
             cover_beat_strength: CoverBeatStrength::Punchy,          // default Subtle
             artwork_column_width_pct: 0.6543,
             artwork_auto_max_pct: 0.5234,
             artwork_vertical_height_pct: 0.6789,
+            ui_scale: 1.35, // default 1.0
 
             // System tray
             show_tray_icon: true, // default false
@@ -2126,6 +2401,7 @@ mod sentinel_roundtrip_tests {
             ui_ps1.autohide_collapsed_appearance,
             ui_ps2.autohide_collapsed_appearance
         );
+        assert_eq!(ui_ps1.toolbar_style, ui_ps2.toolbar_style);
         assert_eq!(
             ui_ps1.mini_player_show_volume,
             ui_ps2.mini_player_show_volume
@@ -2139,6 +2415,22 @@ mod sentinel_roundtrip_tests {
         assert_eq!(
             ui_ps1.mini_player_seekbar_style,
             ui_ps2.mini_player_seekbar_style
+        );
+        assert_eq!(
+            ui_ps1.player_bar_over_cover_style,
+            ui_ps2.player_bar_over_cover_style
+        );
+        assert_eq!(
+            ui_ps1.player_bar_card_surface,
+            ui_ps2.player_bar_card_surface
+        );
+        assert_eq!(
+            ui_ps1.player_bar_card_position,
+            ui_ps2.player_bar_card_position
+        );
+        assert_eq!(
+            ui_ps1.player_bar_over_cover_auto_hide,
+            ui_ps2.player_bar_over_cover_auto_hide
         );
         assert_eq!(ui_ps1.font_family, ui_ps2.font_family);
 
@@ -2495,6 +2787,7 @@ mod sentinel_roundtrip_tests {
             (ui_ps1.artwork_vertical_height_pct - ui_ps2.artwork_vertical_height_pct).abs() < 1e-4,
             "artwork_vertical_height_pct"
         );
+        assert!((ui_ps1.ui_scale - ui_ps2.ui_scale).abs() < 1e-4, "ui_scale");
 
         // System tray
         assert_eq!(ui_ps1.show_tray_icon, ui_ps2.show_tray_icon);
@@ -2728,6 +3021,119 @@ name = "sentinel preset"
     /// `save_binary` (bincode-next) instead of `save` (serde_json), bincode
     /// IS sensitive to struct names — this test will then need to be paired
     /// with a migration. Today the path is JSON, so the rename is safe.
+    /// A settings blob as a newer nokkvi would leave it: `edit` changes the
+    /// JSON of settings whose volume and default playlist are the user's.
+    fn saved_settings_with(
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> (StateStorage, Vec<u8>, tempfile::TempDir) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage = StateStorage::new(temp.path().join("settings.redb")).expect("redb");
+        let mut user = UserSettings::default();
+        user.player.volume = 0.31;
+        user.player.default_playlist_id = Some("pl-1".to_owned());
+        user.player.default_playlist_name = "Evening".to_owned();
+        user.views.albums = SortPreferences::new(SortMode::Name, true);
+        user.hotkeys.set_binding(
+            HotkeyAction::ToggleRandom,
+            KeyCombo::key(crate::types::hotkey_config::KeyCode::Char('q')),
+        );
+        let mut json = serde_json::to_value(&user).expect("to json");
+        edit(&mut json);
+        storage
+            .save(crate::services::storage_keys::USER_SETTINGS, &json)
+            .expect("save");
+        let raw = storage
+            .load_raw(crate::services::storage_keys::USER_SETTINGS)
+            .expect("read")
+            .expect("blob");
+        (storage, raw, temp)
+    }
+
+    fn kept_settings(storage: &StateStorage) -> Option<Vec<u8>> {
+        storage
+            .load_raw(crate::services::storage_keys::USER_SETTINGS_UNREADABLE)
+            .expect("read")
+    }
+
+    /// The bug: one value this build doesn't know (a visualizer mode, a sort
+    /// or a hotkey added by a newer nokkvi) reset every saved setting, and
+    /// the volume and the default playlist are saved nowhere else.
+    #[test]
+    fn a_saved_value_that_cant_be_read_costs_that_value_only() {
+        let (storage, raw, _temp) = saved_settings_with(|json| {
+            json["player"]["visualization_mode"] = "hologram".into();
+            json["views"]["songs"]["sort_mode"] = "by_smell".into();
+            json["hotkeys"]["bindings"]["BrewCoffee"] =
+                json["hotkeys"]["bindings"]["ToggleRandom"].clone();
+        });
+
+        let loaded = SettingsManager::load_saved(&storage);
+
+        let defaults = UserSettings::default();
+        assert_eq!(loaded.player.volume, 0.31);
+        assert_eq!(loaded.player.default_playlist_id.as_deref(), Some("pl-1"));
+        assert_eq!(loaded.player.default_playlist_name, "Evening");
+        assert_eq!(
+            loaded.player.visualization_mode,
+            defaults.player.visualization_mode
+        );
+        assert_eq!(loaded.views.albums.sort_mode, SortMode::Name);
+        assert_eq!(loaded.views.songs.sort_mode, defaults.views.songs.sort_mode);
+        assert_eq!(
+            loaded.hotkeys.get_binding(&HotkeyAction::ToggleRandom),
+            KeyCombo::key(crate::types::hotkey_config::KeyCode::Char('q'))
+        );
+        assert_eq!(kept_settings(&storage), Some(raw), "the original is kept");
+        assert!(
+            crate::services::unreadable::take_notices(&storage).is_empty(),
+            "nothing the user would miss"
+        );
+        let saved: UserSettings = storage
+            .load(crate::services::storage_keys::USER_SETTINGS)
+            .expect("reads whole from now on")
+            .expect("saved");
+        assert_eq!(saved.player.volume, 0.31);
+    }
+
+    #[test]
+    fn a_settings_blob_that_is_no_settings_is_kept_and_the_user_is_told() {
+        let (storage, raw, _temp) = saved_settings_with(|json| *json = "gibberish".into());
+
+        let loaded = SettingsManager::load_saved(&storage);
+
+        assert_eq!(loaded.player.volume, UserSettings::default().player.volume);
+        assert_eq!(kept_settings(&storage), Some(raw));
+        let notices = crate::services::unreadable::take_notices(&storage);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("volume"), "{notices:?}");
+    }
+
+    #[test]
+    fn unreadable_settings_that_could_not_be_copied_are_left_alone() {
+        let (storage, raw, _temp) = saved_settings_with(|json| *json = "gibberish".into());
+        let save = storage.session_view();
+        save.retire();
+
+        // A retired view reads and refuses to write, like a full disk.
+        let _ = SettingsManager::load_saved(&save);
+
+        assert_eq!(
+            storage
+                .load_raw(crate::services::storage_keys::USER_SETTINGS)
+                .expect("read"),
+            Some(raw)
+        );
+    }
+
+    #[test]
+    fn readable_settings_are_not_copied() {
+        let (storage, _raw, _temp) = saved_settings_with(|_| {});
+
+        assert_eq!(SettingsManager::load_saved(&storage).player.volume, 0.31);
+
+        assert_eq!(kept_settings(&storage), None);
+    }
+
     #[test]
     fn persisted_player_settings_redb_roundtrip() {
         use crate::types::settings::UserSettings;
@@ -3238,6 +3644,11 @@ q = 2
             "interface.font_family",
             "interface.artwork_column_width_pct",
             "interface.nav_tab_order",
+            "interface.nav_hidden_items",
+            "interface.player_bar_menu_modes",
+            "interface.pane_layout",
+            "interface.saved_layouts",
+            "interface.layout_rules",
             "playback.visualization_mode",
             "playback.sound_effects_enabled",
             "playback.sfx_volume",
@@ -3316,6 +3727,25 @@ q = 2
             out.nav_tab_order, src.nav_tab_order,
             "nav_tab_order residual"
         );
+        // nav_hidden_items (Vec<String>, Interface).
+        assert_eq!(
+            out.nav_hidden_items, src.nav_hidden_items,
+            "nav_hidden_items residual"
+        );
+        // player_bar_menu_modes (Vec<String>, Interface).
+        assert_eq!(
+            out.player_bar_menu_modes, src.player_bar_menu_modes,
+            "player_bar_menu_modes residual"
+        );
+        // pane_layout (String, Interface).
+        assert_eq!(out.pane_layout, src.pane_layout, "pane_layout residual");
+        // saved_layouts (Vec<String>, Interface).
+        assert_eq!(
+            out.saved_layouts, src.saved_layouts,
+            "saved_layouts residual"
+        );
+        // layout_rules (Vec<String>, Interface).
+        assert_eq!(out.layout_rules, src.layout_rules, "layout_rules residual");
         // 3. visualization_mode (Copy enum, Playback).
         assert_eq!(
             out.visualization_mode, src.visualization_mode,
@@ -3567,11 +3997,11 @@ mod load_clamp_tests {
             AUTOHIDE_TOOLBAR_HEIGHT_MIN, CROSSFADE_DURATION_MAX_SECS, CROSSFADE_DURATION_MIN_SECS,
             CROSSFADE_MIN_TRACK_MAX_SECS, CROSSFADE_MIN_TRACK_MIN_SECS, CROSSFADE_OFFSET_MAX_SECS,
             CROSSFADE_OFFSET_MIN_SECS, FADE_SKIP_SECS_MAX, FADE_SKIP_SECS_MIN, FONT_SIZE_PX_MAX,
-            FONT_SIZE_PX_MIN, LYRICS_FONT_SIZE_PX_MAX, LYRICS_FONT_SIZE_PX_MIN,
+            FONT_SIZE_PX_MIN, LYRICS_TEXT_SIZE_MAX, LYRICS_TEXT_SIZE_MIN,
             RATING_REMINDER_PERCENT_MAX, RATING_REMINDER_PERCENT_MIN, REPLAY_GAIN_DB_MAX,
             REPLAY_GAIN_DB_MIN, SCROBBLE_THRESHOLD_MAX, SCROBBLE_THRESHOLD_MIN, SEEK_STEP_MAX_SECS,
             SEEK_STEP_MIN_SECS, SFX_VOLUME_MAX, SFX_VOLUME_MIN, StreamMaxBitrate,
-            TRANSPORT_FADE_MS_MAX, TRANSPORT_FADE_MS_MIN,
+            TRANSPORT_FADE_MS_MAX, TRANSPORT_FADE_MS_MIN, UI_SCALE_MAX, UI_SCALE_MIN,
         },
         settings::{
             PersistedPlayerSettings, RADIO_SCROBBLE_THRESHOLD_MAX, RADIO_SCROBBLE_THRESHOLD_MIN,
@@ -3629,9 +4059,9 @@ mod load_clamp_tests {
                 CROSSFADE_OFFSET_MAX_SECS.into(),
             ),
             (
-                "lyrics_font_size_px",
-                LYRICS_FONT_SIZE_PX_MIN.into(),
-                LYRICS_FONT_SIZE_PX_MAX.into(),
+                "lyrics_text_size",
+                LYRICS_TEXT_SIZE_MIN.into(),
+                LYRICS_TEXT_SIZE_MAX.into(),
             ),
             (
                 "font_size_px",
@@ -3668,10 +4098,16 @@ mod load_clamp_tests {
                 ARTWORK_VERTICAL_HEIGHT_PCT_MIN.into(),
                 ARTWORK_VERTICAL_HEIGHT_PCT_MAX.into(),
             ),
+            ("ui_scale", UI_SCALE_MIN.into(), UI_SCALE_MAX.into()),
             (
                 "rating_reminder_percent",
                 RATING_REMINDER_PERCENT_MIN.into(),
                 RATING_REMINDER_PERCENT_MAX.into(),
+            ),
+            (
+                "lyrics_text_size",
+                LYRICS_TEXT_SIZE_MIN.into(),
+                LYRICS_TEXT_SIZE_MAX.into(),
             ),
             // Snapped to a listed rate as it deserializes
             // (`StreamMaxBitrate::at_most`), not in `validate`.
@@ -4102,5 +4538,187 @@ mod reload_tests {
             *mgr.visualizer(),
             crate::types::visualizer_config::VisualizerConfig::default()
         );
+    }
+
+    /// What a reload put in memory is what the next write is compared against
+    /// (`loaded`): a key the reload brought in must not read as one the app
+    /// changed, or a write over a later outside edit would put it back.
+    #[test]
+    fn a_reload_is_what_later_writes_are_compared_against() {
+        let (mut mgr, _tmp) = manager();
+        let before = mgr.loaded.lock().clone();
+        assert_eq!(before.settings, None, "nothing loaded yet");
+
+        mgr.apply_reloaded_sections(Ok(TomlSections {
+            settings: Some(crate::types::toml_settings::TomlSettings {
+                start_view: "Albums".to_string(),
+                ..Default::default()
+            }),
+            ..TomlSections::default()
+        }))
+        .expect("the file parsed");
+
+        let loaded = mgr.loaded.lock().clone();
+        assert_eq!(loaded, mgr.section_images());
+        assert_eq!(
+            loaded
+                .settings
+                .as_ref()
+                .and_then(|s| s.get("start_view"))
+                .and_then(toml::Value::as_str),
+            Some("Albums")
+        );
+
+        // A failed reload changes nothing, the images included.
+        mgr.settings.player.seek_step_secs = 17;
+        assert!(
+            mgr.apply_reloaded_sections(Err(anyhow::anyhow!("parse error")))
+                .is_err()
+        );
+        assert_eq!(*mgr.loaded.lock(), loaded);
+    }
+
+    /// After each write the manager keeps the section as it wrote it, so a
+    /// key it wrote and someone then edited by hand is not "changed here" at
+    /// the next write before the reload. Without that, the second write put
+    /// the old value back over the hand edit (the bug the images exist for).
+    #[test]
+    fn a_write_keeps_its_image_so_a_later_hand_edit_of_that_key_stands() {
+        use crate::types::{hotkey_config::HotkeyAction, sort_mode::SortMode};
+
+        fn writing_manager(seed: &str) -> (SettingsManager, std::path::PathBuf, tempfile::TempDir) {
+            let (mut mgr, tmp) = manager();
+            let path = tmp.path().join("config.toml");
+            std::fs::write(&path, seed).expect("seed");
+            crate::utils::paths::record_loaded(&path, seed);
+            mgr.skip_toml_writes = false;
+            mgr.toml_path = Some(path.clone());
+            mgr.note_loaded();
+            (mgr, path, tmp)
+        }
+        fn hand_edit(path: &std::path::Path, from: &str, to: &str) {
+            let text = std::fs::read_to_string(path).expect("read");
+            assert!(text.contains(from), "{from:?} not in:\n{text}");
+            std::fs::write(path, text.replace(from, to)).expect("hand edit");
+        }
+        let on_file = |path: &std::path::Path| std::fs::read_to_string(path).expect("read");
+        let seed = "[settings]\nverbose_config = \"clean\"\n";
+
+        // [settings]
+        let (mut mgr, path, _tmp) = writing_manager(seed);
+        mgr.set_pane_layout("row(50, main, queue)".to_string())
+            .expect("write");
+        hand_edit(&path, "row(50, main, queue)", "row(30, main, queue)");
+        mgr.set_start_view("Albums").expect("write");
+        let text = on_file(&path);
+        assert!(
+            text.contains("pane_layout = \"row(30, main, queue)\""),
+            "{text}"
+        );
+        assert!(text.contains("start_view = \"Albums\""), "{text}");
+
+        // [hotkeys]
+        let (mut mgr, path, _tmp) = writing_manager(seed);
+        let [first, second] = [HotkeyAction::ALL[0], HotkeyAction::ALL[1]];
+        let combo =
+            |text: &str| -> crate::types::hotkey_config::KeyCombo { text.parse().expect("combo") };
+        let [written, by_hand, other] =
+            ["Ctrl+Alt+F9", "Ctrl+Alt+F10", "Ctrl+Alt+F11"].map(|text| combo(text).to_string());
+        mgr.set_hotkey_binding(first, combo("Ctrl+Alt+F9"))
+            .expect("write");
+        hand_edit(&path, &written, &by_hand);
+        mgr.set_hotkey_binding(second, combo("Ctrl+Alt+F11"))
+            .expect("write");
+        let text = on_file(&path);
+        assert!(
+            text.contains(&format!("{} = \"{by_hand}\"", first.to_toml_key())),
+            "{text}"
+        );
+        assert!(text.contains(&other), "{text}");
+
+        // [views]
+        let (mut mgr, path, _tmp) = writing_manager(seed);
+        mgr.set_albums_prefs(SortMode::Name, true).expect("write");
+        hand_edit(&path, "albums_sort = \"name\"", "albums_sort = \"random\"");
+        mgr.set_songs_prefs(SortMode::Name, true).expect("write");
+        let text = on_file(&path);
+        assert!(text.contains("albums_sort = \"random\""), "{text}");
+        assert!(text.contains("songs_sort = \"name\""), "{text}");
+
+        // All three at once (the verbose_config toggle's flush).
+        let (mut mgr, path, _tmp) = writing_manager(seed);
+        mgr.settings.player.start_view = "Songs".to_string();
+        mgr.write_all_toml_public().expect("write");
+        hand_edit(&path, "start_view = \"Songs\"", "start_view = \"Artists\"");
+        mgr.set_pane_layout("row(50, main, queue)".to_string())
+            .expect("write");
+        let text = on_file(&path);
+        assert!(text.contains("start_view = \"Artists\""), "{text}");
+        assert!(
+            text.contains("pane_layout = \"row(50, main, queue)\""),
+            "{text}"
+        );
+
+        // [visualizer]
+        let (mut mgr, path, _tmp) = writing_manager(seed);
+        mgr.with_visualizer(|v| v.opacity = 0.5).expect("set");
+        mgr.write_visualizer_toml(None).expect("write");
+        hand_edit(&path, "opacity = 0.5", "opacity = 0.25");
+        mgr.with_visualizer(|v| v.bars.bar_spacing = 7.0)
+            .expect("set");
+        mgr.write_visualizer_toml(None).expect("write");
+        let text = on_file(&path);
+        assert!(text.contains("opacity = 0.25"), "{text}");
+        assert!(text.contains("bar_spacing = 7"), "{text}");
+    }
+
+    /// One visualizer save writes every key the setter changed: Monstercat
+    /// turns Waves off, and config.toml must say both, since it wins on
+    /// reload.
+    #[test]
+    fn a_visualizer_save_writes_the_exclusive_partner_too() {
+        use crate::{
+            services::settings_tables::dispatch_visualizer_tab_setting,
+            types::{setting_value::SettingValue, visualizer_config::keys},
+        };
+        let (mut mgr, tmp) = manager();
+        let path = tmp.path().join("config.toml");
+        let seed = "[visualizer]\nwaves = true\n";
+        std::fs::write(&path, seed).expect("seed");
+        crate::utils::paths::record_loaded(&path, seed);
+        mgr.skip_toml_writes = false;
+        mgr.toml_path = Some(path.clone());
+        mgr.with_visualizer(|v| v.waves = true).expect("set");
+        mgr.note_loaded();
+
+        let monstercat = SettingValue::Float {
+            val: 2.0,
+            min: 0.0,
+            max: 10.0,
+            step: 0.1,
+            unit: "",
+        };
+        dispatch_visualizer_tab_setting(keys::MONSTERCAT, monstercat, &mut mgr)
+            .expect("claimed")
+            .expect("set");
+        mgr.write_visualizer_toml(None).expect("write");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.contains("monstercat = 2.0"), "{text}");
+        assert!(!text.contains("waves = true"), "{text}");
+    }
+
+    /// A reset whose write fails changes nothing, memory included, so a
+    /// reload can't bring the old values back behind a reset that seemed to
+    /// land.
+    #[test]
+    fn a_reset_that_cannot_be_written_changes_nothing() {
+        let (mut mgr, tmp) = manager();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "[visualizer\nbroken").expect("seed");
+        mgr.skip_toml_writes = false;
+        mgr.toml_path = Some(path);
+        mgr.with_visualizer(|v| v.opacity = 0.5).expect("set");
+        assert!(mgr.reset_visualizer().is_err());
+        assert!((mgr.visualizer().opacity - 0.5).abs() < f32::EPSILON);
     }
 }

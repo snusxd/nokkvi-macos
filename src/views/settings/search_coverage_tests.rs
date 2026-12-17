@@ -49,7 +49,11 @@ fn all_variants() -> Vec<SettingsViewData> {
     let expanded_interface = || InterfaceSettingsData {
         autohide_toolbar: true,
         autohide_collapsed_appearance: "Hairline".into(),
-        track_info_display: "Mini Player".into(),
+        player_bar_style: "Mini Player".into(),
+        // Over the Cover on in its Card style: its style, Card Surface and
+        // Auto-Hide rows show.
+        player_bar_over_cover: true,
+        player_bar_over_cover_style: "Card".into(),
         artwork_column_mode: "Always (Stretched)".into(),
         ..Default::default()
     };

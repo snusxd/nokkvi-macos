@@ -5,10 +5,18 @@
 //! View rendering lives in `view.rs`; types live in `mod.rs`.
 
 use iced::Task;
-use nokkvi_data::backend::songs::SongUIViewData;
+use nokkvi_data::{backend::songs::SongUIViewData, types::batch::BatchItem};
 
-use super::{SongsAction, SongsMessage, SongsPage};
-use crate::widgets::{SlotListPageAction, view_header::SortMode};
+use super::{
+    super::{
+        CommonViewAction,
+        row_menu::{MenuRow, RowAction, SongRow, row_action},
+    },
+    SongsAction, SongsMessage, SongsPage,
+};
+use crate::widgets::{
+    SlotListPageAction, context_menu::LibraryContextEntry, view_header::SortMode,
+};
 
 impl SongsPage {
     /// Update internal state and return actions for root
@@ -34,7 +42,6 @@ impl SongsPage {
                 match self.common.handle(msg, total_items) {
                     SlotListPageAction::ActivateCenter(force) => {
                         if let Some(selected) = self.common.activation_batch() {
-                            use nokkvi_data::types::batch::BatchItem;
                             let payload = selected
                                 .into_iter()
                                 .filter_map(|index| songs.get(index))
@@ -54,8 +61,6 @@ impl SongsPage {
                         }
                     }
                     SlotListPageAction::AddCenterToQueue => {
-                        use nokkvi_data::types::batch::BatchItem;
-
                         let target_indices = self.common.get_queue_target_indices(total_items);
 
                         if target_indices.is_empty() {
@@ -70,23 +75,31 @@ impl SongsPage {
                                 })
                             });
 
-                        (Task::none(), SongsAction::AddBatchToQueue(payload))
+                        (
+                            Task::none(),
+                            SongsAction::Row(RowAction::AddToQueue(payload)),
+                        )
                     }
-                    SlotListPageAction::SearchChanged(q) => {
-                        (Task::none(), SongsAction::SearchChanged(q))
-                    }
-                    SlotListPageAction::SortModeChanged(m) => {
-                        (Task::none(), SongsAction::SortModeChanged(m))
-                    }
-                    SlotListPageAction::SortOrderChanged(b) => {
-                        (Task::none(), SongsAction::SortOrderChanged(b))
-                    }
-                    SlotListPageAction::RefreshViewData => {
-                        (Task::none(), SongsAction::RefreshViewData)
-                    }
-                    SlotListPageAction::CenterOnPlaying => {
-                        (Task::none(), SongsAction::CenterOnPlaying)
-                    }
+                    SlotListPageAction::SearchChanged(_) => (
+                        Task::none(),
+                        SongsAction::Common(CommonViewAction::SearchChanged),
+                    ),
+                    SlotListPageAction::SortModeChanged(m) => (
+                        Task::none(),
+                        SongsAction::Common(CommonViewAction::SortModeChanged(m)),
+                    ),
+                    SlotListPageAction::SortOrderChanged(b) => (
+                        Task::none(),
+                        SongsAction::Common(CommonViewAction::SortOrderChanged(b)),
+                    ),
+                    SlotListPageAction::RefreshViewData => (
+                        Task::none(),
+                        SongsAction::Common(CommonViewAction::RefreshViewData),
+                    ),
+                    SlotListPageAction::CenterOnPlaying => (
+                        Task::none(),
+                        SongsAction::Common(CommonViewAction::CenterOnPlaying),
+                    ),
                     SlotListPageAction::None => {
                         // For navigation/set-offset actions, trigger artwork load for the
                         // new center item if one is now in focus.
@@ -124,97 +137,10 @@ impl SongsPage {
                 }
                 (Task::none(), SongsAction::None)
             }
-            SongsMessage::ContextMenuAction(clicked_idx, entry) => {
-                use nokkvi_data::types::batch::BatchItem;
-
-                use crate::widgets::context_menu::LibraryContextEntry;
-
-                // Resolved once: the call clears the selection, so a second
-                // one sees only the clicked row.
-                let target_indices = self.common.get_batch_target_indices(clicked_idx);
-
-                let payload =
-                    super::super::expansion::build_batch_payload(target_indices.clone(), |i| {
-                        songs.get(i).map(|s| {
-                            let item: nokkvi_data::types::song::Song = s.clone().into();
-                            BatchItem::Song(Box::new(item))
-                        })
-                    });
-                // The same rows with their names, for the crate's chips and
-                // an Instant Mix's toast.
-                let seeds = || {
-                    super::super::expansion::build_trawl_seeds(target_indices.clone(), |i| {
-                        songs.get(i).map(|s| {
-                            nokkvi_data::types::trawl::TrawlSeed::from_song(s.clone().into())
-                        })
-                    })
-                };
-
-                if let Some(song) = songs.get(clicked_idx) {
-                    match entry {
-                        LibraryContextEntry::ShufflePlay => {
-                            (Task::none(), SongsAction::PlayBatch(payload, true))
-                        }
-                        LibraryContextEntry::AddToQueue => {
-                            (Task::none(), SongsAction::AddBatchToQueue(payload))
-                        }
-                        LibraryContextEntry::AddToPlaylist => {
-                            // AddToPlaylist backend takes a Vec<String> of song IDs, or a batch?
-                            // We will emit AddBatchToPlaylist but for now, if Batch doesn't fit AddToPlaylist perfectly,
-                            // we can map payload -> IDs. Let's just pass payload.
-                            (Task::none(), SongsAction::AddBatchToPlaylist(payload))
-                        }
-                        LibraryContextEntry::GetInfo => {
-                            use nokkvi_data::types::info_modal::InfoModalItem;
-                            let item = InfoModalItem::from_song_view_data(song);
-                            (Task::none(), SongsAction::ShowInfo(Box::new(item)))
-                        }
-                        LibraryContextEntry::ShowInFolder => {
-                            (Task::none(), SongsAction::ShowInFolder(song.path.clone()))
-                        }
-                        LibraryContextEntry::FindSimilar => (
-                            Task::none(),
-                            SongsAction::FindSimilar(song.id.clone(), song.title.clone()),
-                        ),
-                        LibraryContextEntry::TopSongs => {
-                            let artist = &song.artist;
-                            if !artist.is_empty() {
-                                (
-                                    Task::none(),
-                                    SongsAction::TopSongs(artist.clone(), song.artist_id.clone()),
-                                )
-                            } else {
-                                (Task::none(), SongsAction::None)
-                            }
-                        }
-                        LibraryContextEntry::SimilarArtists => (
-                            Task::none(),
-                            SongsAction::SimilarArtists(crate::views::ArtistRef::of_song(
-                                song.artist_id.as_ref(),
-                                &song.artist,
-                            )),
-                        ),
-                        LibraryContextEntry::AddToMix => {
-                            (Task::none(), SongsAction::AddBatchToMix(seeds()))
-                        }
-                        LibraryContextEntry::InstantMix => (
-                            Task::none(),
-                            crate::app_message::MixRequest::from_seeds(seeds())
-                                .map_or(SongsAction::None, SongsAction::InstantMix),
-                        ),
-                        LibraryContextEntry::Separator
-                        | LibraryContextEntry::ReplaceQueueWithAllFound
-                        | LibraryContextEntry::AddAllFoundToQueue
-                        | LibraryContextEntry::AddAllFoundToPlaylist
-                        // Playlist-child-only entry — never emitted here.
-                        | LibraryContextEntry::RemoveFromPlaylist => {
-                            (Task::none(), SongsAction::None)
-                        }
-                    }
-                } else {
-                    (Task::none(), SongsAction::None)
-                }
-            }
+            SongsMessage::ContextMenuAction(clicked_idx, entry) => (
+                Task::none(),
+                self.context_menu_action(clicked_idx, entry, songs),
+            ),
 
             // Routed up to root in `handle_songs` before this match runs;
             // arm exists only for exhaustiveness.
@@ -225,19 +151,21 @@ impl SongsPage {
             SongsMessage::RefreshArtwork(album_id) => {
                 (Task::none(), SongsAction::RefreshArtwork(album_id))
             }
-            SongsMessage::NavigateAndFilter(view, filter) => {
-                (Task::none(), SongsAction::NavigateAndFilter(view, filter))
-            }
-            SongsMessage::NavigateAndExpandAlbum(album_id) => {
-                (Task::none(), SongsAction::NavigateAndExpandAlbum(album_id))
-            }
+            SongsMessage::NavigateAndFilter(view, filter) => (
+                Task::none(),
+                SongsAction::Common(CommonViewAction::NavigateAndFilter(view, filter)),
+            ),
+            SongsMessage::NavigateAndExpandAlbum(album_id) => (
+                Task::none(),
+                SongsAction::Common(CommonViewAction::NavigateAndExpandAlbum(album_id)),
+            ),
             SongsMessage::NavigateAndExpandArtist(artist_id) => (
                 Task::none(),
-                SongsAction::NavigateAndExpandArtist(artist_id),
+                SongsAction::Common(CommonViewAction::NavigateAndExpandArtist(artist_id)),
             ),
             SongsMessage::NavigateAndExpandGenre(genre_name) => (
                 Task::none(),
-                SongsAction::NavigateAndExpandGenre(genre_name),
+                SongsAction::Common(CommonViewAction::NavigateAndExpandGenre(genre_name)),
             ),
             SongsMessage::ToggleColumnVisible(col) => {
                 let new_value = self.column_visibility.toggle(col);
@@ -247,6 +175,26 @@ impl SongsPage {
                 )
             }
         }
+    }
+
+    /// Resolve a row-menu click on row `clicked_idx` (`views::row_menu`).
+    fn context_menu_action(
+        &mut self,
+        clicked_idx: usize,
+        entry: LibraryContextEntry,
+        songs: &[SongUIViewData],
+    ) -> SongsAction {
+        let targets = self.common.menu_targets(clicked_idx, entry);
+        let Some(song) = songs.get(clicked_idx) else {
+            return SongsAction::None;
+        };
+        let targets: Vec<MenuRow<'_>> = targets
+            .into_iter()
+            .filter_map(|i| songs.get(i))
+            .map(|song| MenuRow::Song(SongRow::Library(song)))
+            .collect();
+        row_action(entry, MenuRow::Song(SongRow::Library(song)), &targets)
+            .map_or(SongsAction::None, SongsAction::Row)
     }
 
     /// Convert SortMode to API string for ViewModel.
@@ -299,7 +247,70 @@ mod tests {
         assert_eq!(page.common.current_sort_mode, SortMode::MostPlayed);
         assert!(matches!(
             action,
-            SongsAction::SortModeChanged(SortMode::MostPlayed)
+            SongsAction::Common(CommonViewAction::SortModeChanged(SortMode::MostPlayed))
         ));
+    }
+
+    /// Five songs with rows 1 and 3 ticked.
+    fn page_with_ticks() -> (SongsPage, Vec<SongUIViewData>) {
+        let mut page = SongsPage::default();
+        let songs: Vec<SongUIViewData> = (0..5)
+            .map(|i| crate::test_helpers::make_song(&format!("s{i}"), &format!("Song {i}"), "A"))
+            .collect();
+        page.common.handle_selection_toggle(1, songs.len());
+        page.common.handle_selection_toggle(3, songs.len());
+        (page, songs)
+    }
+
+    /// Get Info and its like act on the clicked row alone, so they have no
+    /// use for the ticks and leave them, on a ticked row or beside them.
+    #[test]
+    fn a_single_row_menu_entry_keeps_the_ticked_rows() {
+        use crate::widgets::context_menu::LibraryContextEntry as Entry;
+        for clicked in [1, 2] {
+            for entry in [
+                Entry::GetInfo,
+                Entry::ShowInFolder,
+                Entry::FindSimilar,
+                Entry::TopSongs,
+                Entry::SimilarArtists,
+            ] {
+                let (mut page, songs) = page_with_ticks();
+
+                let (_t, action) =
+                    page.update(SongsMessage::ContextMenuAction(clicked, entry), &songs);
+
+                assert!(!matches!(action, SongsAction::None), "{entry:?}");
+                assert_eq!(
+                    page.common.activation_batch(),
+                    Some(vec![1, 3]),
+                    "{entry:?} on row {clicked}"
+                );
+            }
+        }
+    }
+
+    /// A batch entry on a ticked row takes every ticked row, and the
+    /// selection is spent.
+    #[test]
+    fn a_batch_menu_entry_acts_on_the_ticked_rows() {
+        use crate::widgets::context_menu::LibraryContextEntry as Entry;
+        let (mut page, songs) = page_with_ticks();
+        let (_t, action) = page.update(
+            SongsMessage::ContextMenuAction(3, Entry::AddToQueue),
+            &songs,
+        );
+        let SongsAction::Row(RowAction::AddToQueue(payload)) = action else {
+            panic!("Add to Queue adds");
+        };
+        assert_eq!(payload.items.len(), 2);
+        assert_eq!(page.common.activation_batch(), None);
+
+        let (mut page, songs) = page_with_ticks();
+        let (_t, action) = page.update(SongsMessage::ContextMenuAction(3, Entry::AddToMix), &songs);
+        let SongsAction::Row(RowAction::AddToMix(seeds)) = action else {
+            panic!("Add to Mix adds");
+        };
+        assert_eq!(seeds.len(), 2);
     }
 }

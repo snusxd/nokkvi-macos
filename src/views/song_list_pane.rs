@@ -21,7 +21,10 @@ use iced::{
     Alignment, Element, Length, Widget as _,
     widget::{Row, column, container},
 };
-use nokkvi_data::{backend::queue::QueueSongUIViewData, utils::noun::Noun};
+use nokkvi_data::{
+    backend::queue::QueueSongUIViewData,
+    utils::{noun::Noun, search::ShownRows},
+};
 
 use super::queue::{QueueColumnVisibility, QueueSortMode};
 use crate::widgets::{
@@ -102,16 +105,20 @@ pub(crate) enum SongListRowEvent {
     Drag(DragEvent),
     /// Title click — `item_index`. (Queue maps to its GetInfo context action.)
     TitleClick(usize),
-    /// Navigate to + expand the row's artist.
-    NavArtist(String),
-    /// Navigate to + expand the row's album.
-    NavAlbum(String),
-    /// Navigate to + expand the row's genre.
-    NavGenre(String),
     /// Set the row's rating — `(item_index, star)`.
     SetRating(usize, usize),
     /// Toggle the row's love (heart) — `item_index`.
     ToggleLove(usize),
+}
+
+/// A row's clickable texts: each opens what it names (navigate to + expand).
+pub(crate) enum SongRowLink {
+    /// The artist's id.
+    Artist(String),
+    /// The album's id.
+    Album(String),
+    /// The genre's name.
+    Genre(String),
 }
 
 /// Borrowed inputs + per-row config for [`song_list_pane`]. Mirrors the values
@@ -128,7 +135,8 @@ pub(crate) enum SongListRowEvent {
 /// `'a` borrow from `QueueViewData<'a>`, so this is the existing contract.
 pub(crate) struct SongListPaneParams<'a, 'b> {
     pub slot_list: &'b SlotListView,
-    pub songs: &'b [QueueSongUIViewData],
+    /// The rows the list shows (a client-side search's matches, borrowed).
+    pub songs: &'b ShownRows<'b, QueueSongUIViewData>,
     pub list_config: &'b SlotListConfig,
     pub drop_indicator_slot: Option<usize>,
     pub columns: QueueColumnVisibility,
@@ -148,11 +156,14 @@ pub(crate) struct SongListPaneParams<'a, 'b> {
 /// the queue column layout, wrapped in the standard slot-list background.
 ///
 /// `on_event` maps each neutral [`SongListRowEvent`] to the caller's `Message`.
+/// `on_link` is where a row's links lead; with `None` they are plain text, and
+/// a click on one is a click on the row.
 /// `build_context_menu` wraps a row's slot-button element in the caller's own
 /// context-menu chrome (`(slot_button, item_index) -> Element`).
 pub(crate) fn song_list_pane<'a, 'b, M, F, G>(
     params: SongListPaneParams<'a, 'b>,
     on_event: F,
+    on_link: Option<fn(SongRowLink) -> M>,
     build_context_menu: G,
 ) -> Element<'a, M>
 where
@@ -304,7 +315,7 @@ where
                         title_on_press: title_click,
                         title_size,
                         subtitle: artist,
-                        subtitle_on_press: Some(on_event(SongListRowEvent::NavArtist(artist_id))),
+                        subtitle_on_press: on_link.map(|open| open(SongRowLink::Artist(artist_id))),
                         subtitle_size,
                         is_bold: ctx.is_center || is_current,
                     },
@@ -320,22 +331,23 @@ where
             if show_album_column || show_genre_column {
                 content_row = content_row.push(
                     (container({
-                        let links_enabled = crate::theme::is_slot_text_links();
-                        let click_album = on_event(SongListRowEvent::NavAlbum(album_id));
-                        let click_genre = on_event(SongListRowEvent::NavGenre(genre.clone()));
+                        let on_link = on_link.filter(|_| crate::theme::is_slot_text_links());
+                        let click_album = on_link.map(|open| open(SongRowLink::Album(album_id)));
+                        let click_genre =
+                            on_link.map(|open| open(SongRowLink::Genre(genre.clone())));
                         let genre_label = if genre.is_empty() {
                             "Unknown".to_string()
                         } else {
                             genre
                         };
                         let make_link =
-                            |label: String, font_size: f32, click: M| -> Element<'_, M> {
+                            |label: String, font_size: f32, click: Option<M>| -> Element<'_, M> {
                                 crate::widgets::link_text::LinkText::new(label)
                                     .size(crate::theme::fs(font_size))
                                     .color(style.subtext_color)
                                     .hover_color(style.hover_text_color)
                                     .font(crate::theme::ui_font())
-                                    .on_press(if links_enabled { Some(click) } else { None })
+                                    .on_press(click)
                                     .boxed()
                             };
                         // Metadata size, matching the same column in the Songs

@@ -130,7 +130,7 @@ fn queue_menu_instant_mix_asks_for_the_row() {
 
     let _ = app.handle_queue(crate::views::QueueMessage::ContextMenuAction(
         0,
-        QueueContextEntry::InstantMix,
+        QueueContextEntry::Library(LibraryContextEntry::InstantMix),
     ));
 
     assert_eq!(building(&app).as_deref(), Some("'Nightcrawler'"));
@@ -139,7 +139,7 @@ fn queue_menu_instant_mix_asks_for_the_row() {
 #[test]
 fn strip_menu_instant_mix_asks_for_the_playing_song() {
     let mut app = test_app();
-    app.scrobble.current_song_id = Some("q1".into());
+    app.scrobble.tracked_song_id = Some("q1".into());
     app.playback.title = "Nightcrawler".into();
 
     let _ = app.update(Message::StripContextAction(StripContextEntry::InstantMix));
@@ -207,7 +207,7 @@ fn a_queue_selection_is_one_mix() {
 
     let _ = app.handle_queue(crate::views::QueueMessage::ContextMenuAction(
         1,
-        QueueContextEntry::InstantMix,
+        QueueContextEntry::Library(LibraryContextEntry::InstantMix),
     ));
 
     assert_eq!(building(&app).as_deref(), Some("2 songs"));
@@ -291,6 +291,63 @@ fn every_menu_divider_separates_two_groups() {
             "radio ({flag}): {radio:?}"
         );
     }
+
+    // The panel menus draw a divider as the lead of a group's first row: a
+    // row is `[divider] row` here, `true` standing for the divider.
+    use nokkvi_data::types::pane_layout::PanelKind;
+
+    use crate::{
+        update::layout::PlayingSurface,
+        widgets::context_menu::{PanelMenuEntry, PanelMenuLead, StripMenuRow, strip_menu_rows},
+    };
+    fn panel_row(entry: &PanelMenuEntry<Message>) -> Vec<bool> {
+        match entry.lead {
+            PanelMenuLead::Divider | PanelMenuLead::Title(_) => vec![true, false],
+            PanelMenuLead::None | PanelMenuLead::Heading(_) | PanelMenuLead::MenuTitle(_) => {
+                vec![false]
+            }
+            PanelMenuLead::Headings(..) => vec![false, true, false],
+        }
+    }
+    let mut app = test_app();
+    for mode in nokkvi_data::types::player_settings::VisualizationMode::ALL {
+        app.settings.visualization_mode = mode;
+        for surface in [
+            PlayingSurface::Theater,
+            PlayingSurface::NowPlaying,
+            PlayingSurface::Visualizer,
+            PlayingSurface::Lyrics,
+        ] {
+            let rows: Vec<bool> = app
+                .playing_panel_menu(surface, true)
+                .iter()
+                .flat_map(panel_row)
+                .collect();
+            assert!(
+                dividers_are_clean(&rows, |divider| *divider),
+                "{surface:?} panel in {mode:?}: {rows:?}"
+            );
+        }
+    }
+    // The Metadata Strip pane: the strip's song actions, then its settings.
+    for (is_radio, has_local_path) in [(false, false), (false, true), (true, false)] {
+        let rows: Vec<bool> = strip_menu_rows(
+            is_radio,
+            has_local_path,
+            app.pane_setting_menu(PanelKind::MetadataStrip),
+        )
+        .iter()
+        .flat_map(|row| match row {
+            StripMenuRow::Action(StripContextEntry::Separator) => vec![true],
+            StripMenuRow::Action(_) => vec![false],
+            StripMenuRow::Setting(entry) => panel_row(entry),
+        })
+        .collect();
+        assert!(
+            rows.len() > 10 && dividers_are_clean(&rows, |divider| *divider),
+            "metadata strip pane (radio {is_radio}): {rows:?}"
+        );
+    }
 }
 
 #[test]
@@ -341,7 +398,7 @@ fn playlist_queue_and_strip_menus_offer_instant_mix() {
             [
                 QueueContextEntry::Play,
                 QueueContextEntry::PlayNext,
-                QueueContextEntry::InstantMix,
+                QueueContextEntry::Library(LibraryContextEntry::InstantMix),
                 QueueContextEntry::Separator
             ]
         ),
@@ -628,7 +685,7 @@ fn the_verb_reports_whether_a_build_started() {
 
     use super::ipc::drive_on;
 
-    let mut app = test_app();
+    let mut app = crate::test_helpers::home_app();
     app.current_view = crate::View::Albums;
     crate::test_helpers::seed_albums(&mut app, vec![make_album("al1", "Loveless", "MBV")]);
     let resp = drive_on(&mut app, "instant-mix");
@@ -640,7 +697,7 @@ fn the_verb_reports_whether_a_build_started() {
     assert_eq!(resp.data, Some(json!({ "building": false })));
 
     // Nothing focused.
-    let mut app = test_app();
+    let mut app = crate::test_helpers::home_app();
     let resp = drive_on(&mut app, "instant-mix");
     assert_eq!(resp.data, Some(json!({ "building": false })));
 }

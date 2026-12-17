@@ -93,7 +93,7 @@ match_same_arms = "warn"
 
 [package]
 name = "nokkvi"
-version = "0.33.1"
+version = "0.36.1"
 edition = "2024"
 description = "A fast and beautiful Rust/Iced desktop client for Navidrome"
 readme = "README.md"
@@ -114,9 +114,17 @@ bytemuck = { version = "1.25", features = ["derive"] }
 # Pinned to iced-rs/iced master @ a8231fd9 (2026-10-07), on the 0.15 widget API
 # (generic `impl Widget` content, layout kept in the widget tree, self-laid-out
 # overlays) and wgpu 30.
-iced = { git = "https://github.com/iced-rs/iced.git", rev = "a8231fd9ddf3570f95affba2d45a9be092007f71", features = ["tokio", "image", "svg", "advanced", "canvas", "wgpu", "sipper", "fira-sans"] }
+iced = { git = "https://github.com/iced-rs/iced.git", rev = "a8231fd9ddf3570f95affba2d45a9be092007f71", features = ["tokio", "image-without-codecs", "svg", "advanced", "canvas", "wgpu", "sipper", "fira-sans", "advanced-shaping"] }
 lru = "0.18"
-image = "0.25.10"
+# Every default format except `avif` (the rav1e AVIF *encoder*; decoding AVIF is
+# the separate `avif-native`) and `exr` (OpenEXR HDR): nokkvi only decodes cover
+# art, and those two compiled ~35 unused crates into the Linux build (`rav1e`,
+# `exr`, unmaintained `paste`). iced's `image` feature would turn the defaults
+# back on, so iced takes `image-without-codecs` and the codecs are chosen here.
+# Cargo.lock still lists them (arboard's macOS `image` dependency keeps the
+# defaults, and the lockfile spans every platform), so `cargo audit` still
+# reports `paste`.
+image = { version = "0.25.10", default-features = false, features = ["rayon", "bmp", "dds", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
 # Capped below 0.13.5 with data/Cargo.toml (the reason is there).
 reqwest = { version = ">=0.13.2, <0.13.5", features = ["json", "blocking", "stream"] }
 serde = { version = "1.0.228", features = ["derive"] }
@@ -171,3 +179,16 @@ nokkvi-data = { path = "data", features = ["hermetic-test-dirs"] }
 # Test builds only: `cargo build --release` never enables it. The extra feature
 # means test builds compile tokio and its dependents apart from `cargo build`.
 tokio = { version = "1.53.3", features = ["test-util"] }
+
+# wgpu-core 30.0.1 with one fix, from the project's fork of gfx-rs/wgpu (branch
+# nokkvi-v30-configure: the `wgpu-core-v30.0.1` tag plus two commits). Reconfiguring the window's
+# surface (a resize, fullscreen) while another thread submits GPU work (a MilkDrop preset build,
+# iced's image uploads) was a panic ("Failed to wait for GPU to come idle before reconfiguring the
+# Surface") or a hang inside the driver. The fork keeps other threads from submitting until the
+# surface is configured, with the lock `Queue::present` already takes for that. Only this crate is
+# replaced: the fork's wgpu-core carries the manifest crates.io serves, so naga, wgpu-hal and
+# wgpu-types still come from crates.io and there is still one of each. wgpu 31 no longer raises the
+# error; when iced moves to it and the iced pin follows, run the forced-submit repro
+# (.claude/rules/dependencies.md) on the new stack before dropping this section.
+[patch.crates-io]
+wgpu-core = { git = "https://github.com/f-o-o-g-s/wgpu", rev = "229d9f43fca72c2782d4d926d17e140ff794b0ad" }

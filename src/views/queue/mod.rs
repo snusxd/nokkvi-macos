@@ -4,7 +4,7 @@
 //! Uses message bubbling pattern to communicate global actions to root.
 //!
 //! Queue is the outlier in the slot-list family: it uses its own
-//! `QueueSortMode` enum (not `SortMode`), doesn't implement `HasCommonAction`,
+//! `QueueSortMode` enum (not `SortMode`), carries no `CommonViewAction`,
 //! and carries playlist-edit / quick-save / drag-reorder behaviors that
 //! aren't shared with the library views.
 //!
@@ -110,7 +110,7 @@ super::define_view_columns! {
 
 /// View data passed from root (read-only)
 pub struct QueueViewData<'a> {
-    pub queue_songs: std::borrow::Cow<'a, [QueueSongUIViewData]>,
+    pub queue_songs: nokkvi_data::utils::search::ShownRows<'a, QueueSongUIViewData>,
     pub album_art: &'a std::collections::HashMap<String, iced::widget::image::Handle>,
     /// Blurred stand-ins for album covers on their way, wherever nokkvi holds
     /// the album's row (`ArtworkState::placeholders`).
@@ -128,7 +128,6 @@ pub struct QueueViewData<'a> {
     /// `window_width` / `window_height` above carry the same pane width and
     /// height.
     pub chrome: view::QueueChromeInputs<'a>,
-    pub scale_factor: f32,
     pub modifiers: iced::keyboard::Modifiers,
     pub current_playing_song_id: Option<String>,
     /// Per-row `entry_id` of the playing row. Drift-immune handle used
@@ -140,6 +139,22 @@ pub struct QueueViewData<'a> {
     /// the sheet's cover for the centered row's). Otherwise it follows the
     /// centered row.
     pub cover_locks_to_playing: bool,
+    /// Where Theater Mode's corner icon sits (`Nokkvi::theater_corner_rise`):
+    /// that far above the cover's corner, riding above the player bar lifted
+    /// over this cover (Over the Cover), or `None` while that bar is down
+    /// (the icon goes with it).
+    pub theater_corner_rise: Option<f32>,
+    /// The Over the Cover setting while this cover hosts the lifted player
+    /// bar or would with it on (`Nokkvi::bar_would_host`): the cover's menu
+    /// lists it as its Over the Cover row. `None`: no row.
+    pub bar_over_cover_row: Option<bool>,
+    /// The Over the Cover Style in force (its label) while the menu lists the
+    /// Over the Cover row with the setting on: the style group follows that
+    /// row, as on the cover panes. `None`: no group.
+    pub bar_over_cover_style: Option<&'static str>,
+    /// Over the Cover's Auto-Hide while the style group is listed: its row
+    /// follows that group. `None`: no row.
+    pub bar_over_cover_auto_hide: Option<bool>,
     /// MilkDrop is the over-cover mode: the cover menu gains the preset rows.
     pub milkdrop_on: bool,
     pub milkdrop_locked: bool,
@@ -246,25 +261,16 @@ pub struct QueueViewData<'a> {
 pub enum QueueContextEntry {
     Play,
     PlayNext,
-    /// A mix like this row's song (or the selection, as one mix) replaces
-    /// the queue: `update/instant_mix.rs`.
-    InstantMix,
     Separator,
     RemoveFromQueue,
     /// Remove every later copy of a song from the whole queue (or, in the
     /// playlist editor, the whole buffer), whatever row was clicked.
     RemoveDuplicates,
-    AddToPlaylist,
-    /// Add the selection to the Trawl crate as song seeds.
-    AddToMix,
     SaveAsPlaylist,
     OpenBrowsingPanel,
-    GetInfo,
-    ShowInFolder,
-    FindSimilar,
-    TopSongs,
-    /// The row's artist's similar artists (ListenBrainz), in a modal.
-    SimilarArtists,
+    /// An entry every library row menu shares (Instant Mix, the adds, the
+    /// panels, Get Info): drawn and resolved as there (`views::row_menu`).
+    Library(crate::widgets::context_menu::LibraryContextEntry),
 }
 
 /// A queue row's menu, grouped like the library row menus: what plays now,
@@ -272,28 +278,31 @@ pub enum QueueContextEntry {
 /// last the Library Browser, which is about the view. Remove Duplicates and
 /// Save Queue as Playlist act on the whole queue, not the row.
 pub(crate) fn queue_row_entries() -> Vec<QueueContextEntry> {
+    use QueueContextEntry::Library;
+
+    use crate::widgets::context_menu::LibraryContextEntry as Entry;
     crate::widgets::context_menu::join_groups(
         &[
             &[
                 QueueContextEntry::Play,
                 QueueContextEntry::PlayNext,
-                QueueContextEntry::InstantMix,
+                Library(Entry::InstantMix),
             ],
             &[
                 QueueContextEntry::RemoveFromQueue,
                 QueueContextEntry::RemoveDuplicates,
             ],
             &[
-                QueueContextEntry::AddToPlaylist,
-                QueueContextEntry::AddToMix,
+                Library(Entry::AddToPlaylist),
+                Library(Entry::AddToMix),
                 QueueContextEntry::SaveAsPlaylist,
             ],
             &[
-                QueueContextEntry::FindSimilar,
-                QueueContextEntry::TopSongs,
-                QueueContextEntry::SimilarArtists,
+                Library(Entry::FindSimilar),
+                Library(Entry::TopSongs),
+                Library(Entry::SimilarArtists),
             ],
-            &[QueueContextEntry::GetInfo, QueueContextEntry::ShowInFolder],
+            &[Library(Entry::GetInfo), Library(Entry::ShowInFolder)],
             &[QueueContextEntry::OpenBrowsingPanel],
         ],
         &QueueContextEntry::Separator,
@@ -343,6 +352,13 @@ pub enum QueueMessage {
     RefreshArtwork(String),
     /// Enter Theater Mode (the cover's corner icon and its menu row).
     EnterTheater,
+    /// The cover menu's Over the Cover row: turn the setting on or off.
+    SetBarOverCover(bool),
+    /// The cover menu's Over the Cover Style row: the style, by its label.
+    SetBarOverCoverStyle(&'static str),
+    /// The cover menu's Auto-Hide row: turn Over the Cover's Auto-Hide on
+    /// or off.
+    SetBarOverCoverAutoHide(bool),
     /// A MilkDrop preset control from the cover's menu (bubbled to the root).
     Milkdrop(crate::app_message::MilkdropControl),
     /// Navigate to a view and apply an ID filter
@@ -425,23 +441,18 @@ pub enum QueueAction {
     /// referenced by per-row `entry_id` so a single duplicate row can be
     /// promoted without dragging the other duplicate with it.
     PlayNext(Vec<u64>),
-    ShowToast(String),          // informational toast (e.g. drag disabled reason)
-    SaveAsPlaylist,             // open dialog to save queue as new playlist
-    OpenBrowsingPanel,          // toggle the library browser panel
-    AddToPlaylist(Vec<String>), // song_ids - add to playlist dialog
-    /// Add the resolved selection to the Trawl crate as labeled song seeds.
-    AddToMix(Vec<nokkvi_data::types::trawl::TrawlSeed>),
-    EditPlaylist,           // enter edit mode from playlist context bar
-    ShowInfo(usize),        // Open info modal (queue index for full Song lookup)
-    ShowInFolder(usize),    // Open containing folder (queue index, path fetched via API)
-    RefreshArtwork(String), // album_id - refresh artwork from server
-    EnterTheater,           // enter Theater Mode from the now-playing cover
+    ShowToast(String), // informational toast (e.g. drag disabled reason)
+    SaveAsPlaylist,    // open dialog to save queue as new playlist
+    OpenBrowsingPanel, // toggle the library browser panel
+    /// A row menu's shared entry (`views::row_menu`).
+    Row(crate::views::RowAction),
+    EditPlaylist,                       // enter edit mode from playlist context bar
+    RefreshArtwork(String),             // album_id - refresh artwork from server
+    EnterTheater,                       // enter Theater Mode from the now-playing cover
+    SetBarOverCover(bool),              // the cover menu's Over the Cover row
+    SetBarOverCoverStyle(&'static str), // the cover menu's Over the Cover Style row (its label)
+    SetBarOverCoverAutoHide(bool),      // the cover menu's Auto-Hide row
     Milkdrop(crate::app_message::MilkdropControl), // a MilkDrop preset control
-    FindSimilar(usize),     // Open Find Similar panel for queue index
-    TopSongs(usize),        // Open Top Songs panel for queue index
-    SimilarArtists(usize),  // Open the Similar Artists modal for the row's artist
-    /// A mix like the rows the menu's Instant Mix resolved.
-    InstantMix(crate::app_message::MixRequest),
     NavigateAndFilter(crate::View, nokkvi_data::types::filter::LibraryFilter), // Navigate to target view and filter
     NavigateAndExpandAlbum(String), // album_id - navigate to Albums and auto-expand
     NavigateAndExpandArtist(String), // artist_id - navigate to Artists and auto-expand

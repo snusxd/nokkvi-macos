@@ -1,21 +1,19 @@
 //! Queue data loading and component message handlers
 
-use std::{borrow::Cow, collections::HashSet};
+use std::collections::HashSet;
 
 use iced::Task;
 use nokkvi_data::{
     backend::queue::QueueSongUIViewData,
     types::{ItemKind, queue::MoveBatchTarget, queue_sort_mode::QueueSortMode, song::SongCover},
-    utils::{noun::Noun, reorder::move_block_before},
+    utils::{noun::Noun, reorder::move_block_before, search::ShownRows},
 };
 use tracing::{debug, error, trace};
 
 use super::components::{ArtworkGate, duplicates_removed_text, queue_row_artwork_tasks};
 use crate::{
     Nokkvi, View,
-    app_message::{
-        ArtworkMessage, FindMessage, Message, NavigationMessage, PlaybackMessage, SplitViewMessage,
-    },
+    app_message::{ArtworkMessage, Message, NavigationMessage, PlaybackMessage, SplitViewMessage},
     views::{self, QueueAction, QueueMessage},
     widgets::{SlotListPageMessage, drag_column::DragEvent},
 };
@@ -33,13 +31,11 @@ impl Nokkvi {
             .position(|s| s.entry_id == entry_id)
     }
 
+    /// Load the queue's rows: the one place they are built
+    /// (`QueueService::rows`), as the queue is when the load runs.
     pub(crate) fn handle_load_queue(&self) -> Task<Message> {
         self.shell_task(
-            |shell| async move {
-                let queue_vm = shell.queue().clone();
-                queue_vm.refresh_from_queue().await;
-                Ok(queue_vm.get_songs())
-            },
+            |shell| async move { Ok(shell.queue().rows().await) },
             |result| Message::QueueLoader(crate::app_message::QueueLoaderMessage::Loaded(result)),
         )
     }
@@ -170,7 +166,7 @@ impl Nokkvi {
                 // lock, so it identifies the right duplicate even across the
                 // post-reload re-stamp.
                 if self.settings.auto_follow_playing
-                    && self.current_view == View::Queue
+                    && self.view_on_screen(View::Queue)
                     && let Some(entry_id) = self.queue_current.entry_id
                 {
                     tasks.push(Task::done(Message::Queue(
@@ -338,6 +334,9 @@ impl Nokkvi {
             | QueueMessage::QuickSavePlaylist
             | QueueMessage::RefreshArtwork(_)
             | QueueMessage::EnterTheater
+            | QueueMessage::SetBarOverCover(_)
+            | QueueMessage::SetBarOverCoverStyle(_)
+            | QueueMessage::SetBarOverCoverAutoHide(_)
             | QueueMessage::Milkdrop(_)
             | QueueMessage::NavigateAndFilter(..)
             | QueueMessage::NavigateAndExpandAlbum(_)
@@ -355,21 +354,20 @@ impl Nokkvi {
             | QueueMessage::PlaylistStripHoverSettled(_) => {}
         }
 
-        // Slot indices are relative to the rows the view shows: the filtered
-        // list while a search is active, the full queue otherwise. Only a
-        // search produces an owned list (`filtered_owned`); with no search,
-        // every read borrows `library.queue_songs` through the field path,
-        // which stays disjoint from `&mut self.queue_page` and the other
-        // fields the arms write, so a message costs O(viewport), not a queue
-        // clone. Derive `rows` where it is read: a `&mut self` call ends the
+        // Slot indices are relative to the rows the view shows: a search's
+        // matches while one is active, the full queue otherwise. Every read
+        // borrows `library.queue_songs` through the field path, which stays
+        // disjoint from `&mut self.queue_page` and the other fields the arms
+        // write; a search keeps only its matches' positions
+        // (`shown_at`), so a message never copies a row. Derive `rows` where
+        // it is read (`ShownRows::at_positions`): a `&mut self` call ends the
         // borrow. The arms that change the search, the order, or (under a
-        // search) the rows refresh `filtered_owned` before the tail reads it;
-        // drags are blocked under a search, so the reorder arms always borrow.
-        let mut filtered_owned = self.owned_filtered_queue();
-        let rows = filtered_owned
-            .as_deref()
-            .unwrap_or(&self.library.queue_songs);
-        let (cmd, action) = self.queue_page.update(msg, rows);
+        // search) the rows refresh `shown_at` before the tail reads it; drags
+        // are blocked under a search, so the reorder arms always see every
+        // row.
+        let mut shown_at = self.queue_search_positions();
+        let rows = ShownRows::at_positions(&self.library.queue_songs, shown_at.as_deref());
+        let (cmd, action) = self.queue_page.update(msg, &rows);
 
         match action {
             QueueAction::PlaySong(index) => {
@@ -380,9 +378,7 @@ impl Nokkvi {
                 self.guard_play_action();
 
                 // Look up from FILTERED list since the slot list index is relative to filtered results
-                let rows = filtered_owned
-                    .as_deref()
-                    .unwrap_or(&self.library.queue_songs);
+                let rows = ShownRows::at_positions(&self.library.queue_songs, shown_at.as_deref());
                 if let Some(song) = rows.get(index) {
                     debug!(
                         "🎵 Playing song from queue: {} - {} (filtered index: {})",
@@ -417,7 +413,7 @@ impl Nokkvi {
                 }
                 let ascending = self.queue_page.common.sort_ascending;
                 self.apply_queue_sort(sort_mode, ascending);
-                filtered_owned = self.owned_filtered_queue();
+                shown_at = self.queue_search_positions();
             }
             QueueAction::SortOrderChanged(ascending) => {
                 debug!(
@@ -431,16 +427,14 @@ impl Nokkvi {
                     return self.dispatch_random_queue_shuffle();
                 }
                 self.apply_queue_sort(sort_mode, ascending);
-                filtered_owned = self.owned_filtered_queue();
+                shown_at = self.queue_search_positions();
             }
             QueueAction::SearchChanged(_query) => {
                 // NOTE: Don't set search_input_focused or refocus here - text_input manages its own focus.
                 // Setting flag causes race conditions with Escape (text_input captures it, flag stays stale)
                 // Re-filter with updated search query for artwork prefetching
-                filtered_owned = self.owned_filtered_queue();
-                let rows = filtered_owned
-                    .as_deref()
-                    .unwrap_or(&self.library.queue_songs);
+                shown_at = self.queue_search_positions();
+                let rows = ShownRows::at_positions(&self.library.queue_songs, shown_at.as_deref());
                 // Reset slot list offset to 0 for the new filtered count
                 self.queue_page.common.slot_list.set_offset(0, rows.len());
             }
@@ -449,9 +443,7 @@ impl Nokkvi {
                 // drift-immune across the optimistic-mutation window where
                 // `track_number` would still carry stale stamps from the
                 // pre-mutation projection.
-                let rows = filtered_owned
-                    .as_deref()
-                    .unwrap_or(&self.library.queue_songs);
+                let rows = ShownRows::at_positions(&self.library.queue_songs, shown_at.as_deref());
                 if let Some(idx) = rows.iter().position(|s| s.entry_id == entry_id) {
                     trace!(
                         " [FOCUS] Found entry_id {} at filtered index {}",
@@ -469,11 +461,14 @@ impl Nokkvi {
                 }
             }
             QueueAction::SetRating(song_id, new_rating) => {
-                let rows = filtered_owned
-                    .as_deref()
-                    .unwrap_or(&self.library.queue_songs);
-                let current =
-                    Self::find_current_rating(rows, &song_id, |s| s.id.as_str(), |s| s.rating);
+                // A song's rating is the same on every row that holds it, so
+                // the whole queue answers for the rows a search shows.
+                let current = Self::find_current_rating(
+                    &self.library.queue_songs,
+                    &song_id,
+                    |s| s.id.as_str(),
+                    |s| s.rating,
+                );
                 return self.set_item_rating_task(song_id, ItemKind::Song, new_rating, current);
             }
             QueueAction::ToggleStar(song_id, star) => {
@@ -551,11 +546,10 @@ impl Nokkvi {
 
                 // Target — either a row's entry_id, or "end of queue" if the
                 // user dropped past the last row (`target == filtered len`).
-                let target_entry_id = filtered_owned
-                    .as_deref()
-                    .unwrap_or(&self.library.queue_songs)
-                    .get(target)
-                    .map(|s| s.entry_id);
+                let target_entry_id =
+                    ShownRows::at_positions(&self.library.queue_songs, shown_at.as_deref())
+                        .get(target)
+                        .map(|s| s.entry_id);
                 let target_for_backend =
                     target_entry_id.map_or(MoveBatchTarget::End, MoveBatchTarget::AboveEntry);
 
@@ -620,7 +614,7 @@ impl Nokkvi {
                     Noun::SONG.count(entry_ids.len())
                 };
                 // Optimistic: the backend removes exactly these rows.
-                filtered_owned = self.drop_queue_rows(&id_set);
+                shown_at = self.drop_queue_rows(&id_set);
                 self.toast_info(format!("Removed {title_text} from queue"));
 
                 // Goes through `AppService::remove_queue_entries` so the
@@ -695,12 +689,7 @@ impl Nokkvi {
             QueueAction::ShowToast(msg) => {
                 self.toast_info(msg);
             }
-            QueueAction::AddToMix(seeds) => {
-                return self.add_seeds_to_mix(seeds);
-            }
-            QueueAction::AddToPlaylist(song_ids) => {
-                return self.fetch_playlists_for_add_to_playlist(song_ids);
-            }
+            QueueAction::Row(action) => return self.handle_row_action(action),
             QueueAction::SaveAsPlaylist => {
                 if self.library.queue_songs.is_empty() {
                     self.toast_warn("Queue is empty");
@@ -790,64 +779,35 @@ impl Nokkvi {
             QueueAction::OpenBrowsingPanel => {
                 return Task::done(Message::SplitView(SplitViewMessage::ToggleBrowsingPanel));
             }
-            QueueAction::ShowInfo(index) => {
-                // Fresh-fetch by id (shared helper): QueueManager may hold
-                // stale Song structs persisted before newer fields existed.
-                let rows = filtered_owned
-                    .as_deref()
-                    .unwrap_or(&self.library.queue_songs);
-                if let Some(song_id) = rows.get(index).map(|s| s.id.clone()) {
-                    return self.song_info_fetch_task(song_id);
-                }
-            }
-            QueueAction::ShowInFolder(index) => {
-                let rows = filtered_owned
-                    .as_deref()
-                    .unwrap_or(&self.library.queue_songs);
-                if let Some(song_id) = rows.get(index).map(|s| s.id.clone()) {
-                    return self.show_song_in_folder_task(song_id);
-                }
-            }
-            QueueAction::FindSimilar(index) => {
-                let rows = filtered_owned
-                    .as_deref()
-                    .unwrap_or(&self.library.queue_songs);
-                if let Some(song) = rows.get(index) {
-                    return Task::done(Message::Find(FindMessage::Similar {
-                        id: song.id.clone(),
-                        seed_name: song.title.clone(),
-                    }));
-                }
-            }
-            QueueAction::InstantMix(request) => {
-                return self.start_instant_mix(request);
-            }
-            QueueAction::SimilarArtists(index) => {
-                let rows = filtered_owned
-                    .as_deref()
-                    .unwrap_or(&self.library.queue_songs);
-                let artist = rows
-                    .get(index)
-                    .map(|song| (song.artist_id.clone(), song.artist.clone()));
-                if let Some((artist_id, artist_name)) = artist {
-                    return self.open_similar_artists_modal(artist_id, artist_name);
-                }
-            }
-            QueueAction::TopSongs(index) => {
-                let rows = filtered_owned
-                    .as_deref()
-                    .unwrap_or(&self.library.queue_songs);
-                if let Some(song) = rows.get(index)
-                    && !song.artist.is_empty()
-                {
-                    return Task::done(Message::Find(FindMessage::TopSongs {
-                        artist_name: song.artist.clone(),
-                        artist_id: Some(song.artist_id.clone()),
-                    }));
-                }
-            }
             QueueAction::EnterTheater => {
                 return Task::batch([cmd.map(Message::Queue), self.enter_theater()]);
+            }
+            QueueAction::SetBarOverCover(on) => {
+                return Task::batch([
+                    cmd.map(Message::Queue),
+                    self.handle_set_pane_setting(
+                        crate::update::pane_settings::PaneSetting::BarOverCover,
+                        crate::update::pane_settings::PaneSettingValue::Toggle(on),
+                    ),
+                ]);
+            }
+            QueueAction::SetBarOverCoverStyle(style) => {
+                return Task::batch([
+                    cmd.map(Message::Queue),
+                    self.handle_set_pane_setting(
+                        crate::update::pane_settings::PaneSetting::BarOverCoverStyle,
+                        crate::update::pane_settings::PaneSettingValue::Choice(style),
+                    ),
+                ]);
+            }
+            QueueAction::SetBarOverCoverAutoHide(on) => {
+                return Task::batch([
+                    cmd.map(Message::Queue),
+                    self.handle_set_pane_setting(
+                        crate::update::pane_settings::PaneSetting::BarOverCoverAutoHide,
+                        crate::update::pane_settings::PaneSettingValue::Toggle(on),
+                    ),
+                ]);
             }
             QueueAction::Milkdrop(control) => {
                 return Task::batch([
@@ -923,10 +883,8 @@ impl Nokkvi {
         // Load artwork from network for visible queue slots after any slot list
         // change, from the rows the view shows (re-derived: the arms above may
         // have reordered, removed, or re-filtered them).
-        let rows = filtered_owned
-            .as_deref()
-            .unwrap_or(&self.library.queue_songs);
-        let (queued, tasks) = self.queue_viewport_artwork_tasks(rows);
+        let rows = ShownRows::at_positions(&self.library.queue_songs, shown_at.as_deref());
+        let (queued, tasks) = self.queue_viewport_artwork_tasks(&rows);
         self.claim_minis(queued);
 
         // Execute artwork loading tasks in parallel with the command
@@ -942,18 +900,18 @@ impl Nokkvi {
     /// then settle the slot list. Nothing reloads the queue after a
     /// user-driven removal, and a large one could otherwise leave the
     /// viewport, or the click-to-focus marker the next scroll snaps to, past
-    /// the end, where every slot renders empty. Returns the refreshed owned
-    /// search list for the `handle_queue` tail (`None` without a search).
-    fn drop_queue_rows(&mut self, entry_ids: &HashSet<u64>) -> Option<Vec<QueueSongUIViewData>> {
+    /// the end, where every slot renders empty. Returns the refreshed search
+    /// positions for the `handle_queue` tail (`None` without a search).
+    fn drop_queue_rows(&mut self, entry_ids: &HashSet<u64>) -> Option<Vec<usize>> {
         self.library
             .queue_songs
             .retain(|s| !entry_ids.contains(&s.entry_id));
-        let filtered_owned = self.owned_filtered_queue();
-        let shown = filtered_owned
+        let shown_at = self.queue_search_positions();
+        let shown = shown_at
             .as_ref()
             .map_or(self.library.queue_songs.len(), Vec::len);
         self.queue_page.common.settle_after_shrink(shown);
-        filtered_owned
+        shown_at
     }
 
     /// Mirror a finished Remove Duplicates: drop the rows the backend
@@ -964,24 +922,20 @@ impl Nokkvi {
             self.toast_info("No duplicates found");
             return Task::none();
         }
-        let filtered_owned = self.drop_queue_rows(&dropped.iter().copied().collect());
+        let shown_at = self.drop_queue_rows(&dropped.iter().copied().collect());
         self.toast_info(duplicates_removed_text(dropped.len()));
-        let rows = filtered_owned
-            .as_deref()
-            .unwrap_or(&self.library.queue_songs);
-        let (queued, tasks) = self.queue_viewport_artwork_tasks(rows);
+        let rows = ShownRows::at_positions(&self.library.queue_songs, shown_at.as_deref());
+        let (queued, tasks) = self.queue_viewport_artwork_tasks(&rows);
         self.claim_minis(queued);
         Task::batch(tasks)
     }
 
-    /// The owned row list an active search produced, or `None` when no search
-    /// is active and callers borrow `library.queue_songs` directly. Returns an
-    /// owned value so no borrow of `self` outlives the call.
-    fn owned_filtered_queue(&self) -> Option<Vec<QueueSongUIViewData>> {
-        match self.filter_queue_songs() {
-            Cow::Owned(rows) => Some(rows),
-            Cow::Borrowed(_) => None,
-        }
+    /// The positions in `library.queue_songs` of the rows an active search
+    /// shows, or `None` when no search is active (every row shows). Owned, so
+    /// no borrow of `self` outlives the call; `ShownRows::at_positions`
+    /// rebuilds the rows from them.
+    fn queue_search_positions(&self) -> Option<Vec<usize>> {
+        self.filter_queue_songs().into_positions()
     }
 
     /// Mini-artwork prefetch for the queue viewport plus a large-artwork load
@@ -992,7 +946,7 @@ impl Nokkvi {
     /// claims the ids in `album_art_pending` once that borrow ends.
     fn queue_viewport_artwork_tasks(
         &self,
-        rows: &[QueueSongUIViewData],
+        rows: &ShownRows<'_, QueueSongUIViewData>,
     ) -> (Vec<String>, Vec<Task<Message>>) {
         let total = rows.len();
         let mut queued_ids: Vec<String> = Vec::new();
@@ -1013,8 +967,12 @@ impl Nokkvi {
             queued_ids = queued;
             tasks.extend(prefetch);
 
-            // Load large artwork for center song
-            if let Some(center_idx) = self.queue_page.common.get_center_item_index(total)
+            // Load large artwork for center song, where the queue has a
+            // panel to show it in: a queue that is the list alone (in a pane
+            // beside other panes) would fetch a full-size cover per step for
+            // nothing.
+            if self.queue_has_artwork_panel()
+                && let Some(center_idx) = self.queue_page.common.get_center_item_index(total)
                 && let Some(key) = rows.get(center_idx).and_then(|song| song.cover_key(mode))
             {
                 // A step: through the big panel's gate, cached rows included,
@@ -1063,16 +1021,9 @@ impl Nokkvi {
         // the rows the view shows (borrowed when no search is active).
         let (playing_idx, len) = {
             let rows = self.filter_queue_songs();
-            // The row that plays, by its entry id (the song can be queued
-            // twice); by its song where no tick has named a row yet.
-            let playing_idx = self
-                .queue_current
-                .entry_id
-                .and_then(|entry_id| rows.iter().position(|s| s.entry_id == entry_id))
-                .or_else(|| {
-                    let song_id = self.scrobble.current_song_id.as_ref()?;
-                    rows.iter().position(|s| &s.id == song_id)
-                });
+            // The queue's playing row (`PlayingSong::position_in`: the song
+            // can be queued twice).
+            let playing_idx = self.queue_song().and_then(|song| song.position_in(&rows));
             (playing_idx, rows.len())
         };
         if let Some(idx) = playing_idx {
@@ -1113,7 +1064,7 @@ impl Nokkvi {
         self.shell_task(
             |shell| async move {
                 shell.shuffle_queue_randomly().await;
-                shell.queue().get_songs()
+                shell.queue().rows().await
             },
             |songs| Message::QueueLoader(crate::app_message::QueueLoaderMessage::Loaded(Ok(songs))),
         )

@@ -22,6 +22,21 @@ use iced::{
 
 use crate::widgets::slider_drag::{self, Axis, SliderDragState};
 
+/// Volume change per wheel line (a mouse wheel notch): 1 %.
+const WHEEL_STEP_LINES: f32 = 0.01;
+/// Volume change per wheel pixel (a touchpad's smooth scroll): finer.
+const WHEEL_STEP_PIXELS: f32 = 0.001;
+
+/// The volume change one wheel event asks for: the one conversion for the
+/// slider, the player bar's body and the Now Playing card, so the wheel
+/// moves the volume by the same step wherever it lands.
+pub(crate) fn wheel_step(delta: mouse::ScrollDelta) -> f32 {
+    match delta {
+        mouse::ScrollDelta::Lines { y, .. } => y * WHEEL_STEP_LINES,
+        mouse::ScrollDelta::Pixels { y, .. } => y * WHEEL_STEP_PIXELS,
+    }
+}
+
 // ───────────────────────── dimensions ─────────────────────────
 // Vertical: single 8 px bar, 44 px tall (matches mode-button height). The
 // player bar renders music + sfx volume as two side-by-side sliders, each
@@ -76,6 +91,8 @@ pub(crate) struct VolumeSlider<'a, Message> {
     height: f32,
     variant: SliderVariant,
     horizontal: bool,
+    /// The unfilled track's colour; `None` is `theme::bg0()`.
+    track: Option<Color>,
 }
 
 impl<'a, Message> VolumeSlider<'a, Message> {
@@ -92,6 +109,7 @@ impl<'a, Message> VolumeSlider<'a, Message> {
             height: VERTICAL_HEIGHT,
             variant: SliderVariant::default(),
             horizontal: false,
+            track: None,
         }
     }
 
@@ -138,6 +156,25 @@ impl<'a, Message> VolumeSlider<'a, Message> {
             self.width = HORIZONTAL_LENGTH;
             self.height = VERTICAL_WIDTH;
         }
+        self
+    }
+
+    /// Override the length along the drag axis (width when horizontal,
+    /// height when vertical): the Now Playing card's longer slider.
+    pub(crate) fn length(mut self, length: f32) -> Self {
+        if self.horizontal {
+            self.width = length;
+        } else {
+            self.height = length;
+        }
+        self
+    }
+
+    /// The unfilled track's colour, for a slider over a ground that is not
+    /// the theme's chrome (the Now Playing card over a cover), where
+    /// `theme::bg0()` all but vanishes.
+    pub(crate) fn track_color(mut self, color: Color) -> Self {
+        self.track = Some(color);
         self
     }
 
@@ -279,11 +316,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for VolumeSlider<'_,
                 // (no `on_change` / `on_release` fallback that could
                 // reintroduce the stale-base bug).
                 if let Some(ref on_scroll) = self.on_scroll {
-                    let scroll_delta = match delta {
-                        mouse::ScrollDelta::Lines { y, .. } => y * 0.01, // 1% per line
-                        mouse::ScrollDelta::Pixels { y, .. } => y * 0.001, // Finer control for pixels
-                    };
-                    shell.publish(on_scroll(scroll_delta));
+                    shell.publish(on_scroll(wheel_step(*delta)));
                     shell.capture_event();
                     shell.request_redraw();
                 }
@@ -311,7 +344,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for VolumeSlider<'_,
 
         let accent = self.variant.accent_color();
         let border = crate::theme::border();
-        let track_bg = crate::theme::bg0();
+        let track_bg = self.track.unwrap_or_else(crate::theme::bg0);
 
         if self.horizontal {
             Self::draw_horizontal(renderer, bounds, volume, accent, border, track_bg);
@@ -494,4 +527,20 @@ pub(crate) fn volume_slider<'a, Message: Clone + 'a>(
     on_change: impl Fn(f32) -> Message + 'a,
 ) -> VolumeSlider<'a, Message> {
     VolumeSlider::new(volume, on_change)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mouse, wheel_step};
+
+    /// A wheel notch is 1 % and a touchpad pixel a tenth of that, wherever
+    /// the wheel lands (the slider, the bar's body, the card). The card's
+    /// own tests read their step from this function, so this pins the step.
+    #[test]
+    fn a_notch_is_one_percent_and_a_pixel_a_tenth_of_that() {
+        let step = |delta| wheel_step(delta);
+        assert!((step(mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 }) - 0.01).abs() < 1e-6);
+        assert!((step(mouse::ScrollDelta::Lines { x: 0.0, y: -2.0 }) + 0.02).abs() < 1e-6);
+        assert!((step(mouse::ScrollDelta::Pixels { x: 0.0, y: 1.0 }) - 0.001).abs() < 1e-6);
+    }
 }

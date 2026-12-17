@@ -102,6 +102,7 @@ const NAME_MAP: &[(&str, &str)] = &[
     ("hat-glasses", "assets/icons-phosphor/detective-regular.svg"),
     ("heart", "assets/icons-phosphor/heart-regular.svg"),
     ("heart-filled", "assets/icons-phosphor/heart-fill.svg"),
+    ("image", "assets/icons-phosphor/image-regular.svg"),
     ("infinity", "assets/icons-phosphor/infinity-regular.svg"),
     ("info", "assets/icons-phosphor/info-regular.svg"),
     ("keyboard", "assets/icons-phosphor/keyboard-regular.svg"),
@@ -162,6 +163,10 @@ const NAME_MAP: &[(&str, &str)] = &[
     ("pin", "assets/icons-phosphor/push-pin-regular.svg"),
     ("play", "assets/icons-phosphor/play-fill.svg"),
     ("plus", "assets/icons-phosphor/plus-regular.svg"),
+    (
+        "proportions",
+        "assets/icons-phosphor/frame-corners-regular.svg",
+    ),
     ("radar", "assets/icons-phosphor/target-regular.svg"),
     (
         "radio-tower",
@@ -198,6 +203,7 @@ const NAME_MAP: &[(&str, &str)] = &[
         "assets/icons-phosphor/faders-regular.svg",
     ),
     ("sparkles", "assets/icons-phosphor/sparkle-regular.svg"),
+    ("square", "assets/icons-phosphor/square-regular.svg"),
     (
         "squares-unite",
         "assets/icons-phosphor/unite-square-regular.svg",
@@ -214,6 +220,7 @@ const NAME_MAP: &[(&str, &str)] = &[
         "assets/icons-phosphor/arrows-out-line-vertical-regular.svg",
     ),
     ("user-round", "assets/icons-phosphor/user-regular.svg"),
+    ("volume-2", "assets/icons-phosphor/speaker-high-regular.svg"),
     ("x", "assets/icons-phosphor/x-regular.svg"),
 ];
 

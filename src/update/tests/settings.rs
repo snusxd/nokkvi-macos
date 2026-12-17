@@ -132,76 +132,35 @@ fn side_effect_set_light_mode_atomic_does_not_push_a_toast() {
     let _ = app.dispatch_settings_side_effect(SettingsSideEffect::SetLightModeAtomic(prior_state));
 }
 
+/// A change of `verbose_config` rewrites config.toml and says how it went:
+/// one message per mode, a warning naming the error when the write failed.
 #[test]
-fn side_effect_write_verbose_config_on_emits_success_toast() {
-    // `WriteVerboseConfig { mode: On }` writes the [visualizer]
-    // section to `config.toml`. In a unit test the working directory points
-    // at the repo, so the write may fail (file permissions / not present);
-    // either way one toast (success or warn) MUST be pushed so the user
-    // gets feedback.
-    let mut app = test_app();
+fn a_verbose_config_rewrite_tells_how_it_went() {
+    use crate::update::settings::verbose_rewrite_toast;
+    for mode in [VerboseConfig::On, VerboseConfig::Off, VerboseConfig::Clean] {
+        let ok = verbose_rewrite_toast(mode, &Ok(())).expect("a success");
+        assert!(ok.starts_with("Config "), "{mode:?}: {ok}");
+        let failed =
+            verbose_rewrite_toast(mode, &Err(anyhow::anyhow!("disk full"))).expect_err("a warning");
+        assert!(failed.contains("disk full"), "{mode:?}: {failed}");
+    }
+    let messages: std::collections::HashSet<String> =
+        [VerboseConfig::On, VerboseConfig::Off, VerboseConfig::Clean]
+            .into_iter()
+            .filter_map(|mode| verbose_rewrite_toast(mode, &Ok(())).ok())
+            .collect();
+    assert_eq!(messages.len(), 3, "each mode says what it did");
+}
 
+/// Logged out there is no manager to write through, and nothing is said.
+#[test]
+fn a_verbose_config_change_without_a_session_writes_and_says_nothing() {
+    let mut app = test_app();
     let _task = app.dispatch_settings_side_effect(SettingsSideEffect::WriteVerboseConfig {
         mode: VerboseConfig::On,
     });
-
-    assert_eq!(
-        app.toast.toasts.len(),
-        1,
-        "verbose_config toggle must push exactly one toast (success or warn)"
-    );
-    let level = app.toast.toasts[0].level;
-    assert!(
-        matches!(level, ToastLevel::Success | ToastLevel::Warning),
-        "expected Success or Warning, got {level:?}"
-    );
+    assert!(app.toast.toasts.is_empty());
 }
-
-#[test]
-fn side_effect_write_verbose_config_off_emits_success_toast() {
-    let mut app = test_app();
-
-    let _task = app.dispatch_settings_side_effect(SettingsSideEffect::WriteVerboseConfig {
-        mode: VerboseConfig::Off,
-    });
-
-    assert_eq!(
-        app.toast.toasts.len(),
-        1,
-        "verbose_config toggle must push exactly one toast (success or warn)"
-    );
-    let level = app.toast.toasts[0].level;
-    assert!(
-        matches!(level, ToastLevel::Success | ToastLevel::Warning),
-        "expected Success or Warning, got {level:?}"
-    );
-}
-
-#[test]
-fn side_effect_write_verbose_config_clean_emits_success_toast() {
-    // `Clean` strips defaults AND the auto-added comments. Like the other two,
-    // exactly one feedback toast must surface regardless of write success.
-    let mut app = test_app();
-
-    let _task = app.dispatch_settings_side_effect(SettingsSideEffect::WriteVerboseConfig {
-        mode: VerboseConfig::Clean,
-    });
-
-    assert_eq!(
-        app.toast.toasts.len(),
-        1,
-        "verbose_config toggle must push exactly one toast (success or warn)"
-    );
-    let level = app.toast.toasts[0].level;
-    assert!(
-        matches!(level, ToastLevel::Success | ToastLevel::Warning),
-        "expected Success or Warning, got {level:?}"
-    );
-}
-
-// ============================================================================
-// Artwork overlay theme-atomic tests (B5)
-// ============================================================================
 
 #[test]
 fn player_settings_loaded_albums_artwork_overlay_false_clears_atomic() {
@@ -353,6 +312,9 @@ fn player_settings_loaded_mirrors_all_theme_atomics() {
     let prior_artwork_column_mode = crate::theme::artwork_column_mode();
     let prior_artwork_column_stretch_fit = crate::theme::artwork_column_stretch_fit();
     let prior_artwork_cover = crate::theme::artwork_cover();
+    let prior_cover_pane_fit = crate::theme::cover_pane_fit();
+    let prior_theater_cover_fit = crate::theme::theater_cover_fit();
+    let prior_cover_extend_edges = crate::theme::cover_extend_edges();
     let prior_artwork_column_width_pct = crate::theme::artwork_column_width_pct();
     let prior_artwork_auto_max_pct = crate::theme::artwork_auto_max_pct();
     let prior_artwork_vertical_height_pct = crate::theme::artwork_vertical_height_pct();
@@ -364,7 +326,7 @@ fn player_settings_loaded_mirrors_all_theme_atomics() {
     crate::theme::set_rounded_mode(RoundedMode::On);
     crate::theme::set_nav_layout(NavLayout::Top);
     crate::theme::set_nav_display_mode(NavDisplayMode::TextOnly);
-    crate::theme::set_track_info_display(TrackInfoDisplay::Off);
+    crate::theme::set_strip_or_mini(TrackInfoDisplay::Off);
     crate::theme::set_slot_row_height(SlotRowHeight::Default);
     crate::theme::set_opacity_gradient(false);
     crate::theme::set_slot_text_links(false);
@@ -386,6 +348,9 @@ fn player_settings_loaded_mirrors_all_theme_atomics() {
     crate::theme::set_artwork_column_mode(ArtworkColumnMode::Auto);
     crate::theme::set_artwork_column_stretch_fit(ArtworkStretchFit::Cover);
     crate::theme::set_artwork_cover(nokkvi_data::types::player_settings::ArtworkCover::Show);
+    crate::theme::set_cover_pane_fit(nokkvi_data::types::player_settings::CoverPaneFit::Native);
+    crate::theme::set_theater_cover_fit(nokkvi_data::types::player_settings::CoverPaneFit::Native);
+    crate::theme::set_cover_extend_edges(false);
     crate::theme::set_artwork_column_width_pct(0.99);
     crate::theme::set_artwork_auto_max_pct(0.99);
     crate::theme::set_artwork_vertical_height_pct(0.99);
@@ -418,6 +383,9 @@ fn player_settings_loaded_mirrors_all_theme_atomics() {
         artwork_column_mode: ArtworkColumnMode::AlwaysVerticalStretched,
         artwork_column_stretch_fit: ArtworkStretchFit::Fill,
         artwork_cover: nokkvi_data::types::player_settings::ArtworkCover::HideEverywhere,
+        cover_pane_fit: nokkvi_data::types::player_settings::CoverPaneFit::Stretch,
+        theater_cover_fit: nokkvi_data::types::player_settings::CoverPaneFit::Crop,
+        cover_extend_edges: true,
         artwork_column_width_pct: 0.37,
         artwork_auto_max_pct: 0.55,
         artwork_vertical_height_pct: 0.42,
@@ -448,7 +416,7 @@ fn player_settings_loaded_mirrors_all_theme_atomics() {
     assert_eq!(
         crate::theme::track_info_display(),
         settings.track_info_display,
-        "track_info_display not mirrored (missing set_track_info_display)"
+        "track_info_display not mirrored (missing set_strip_or_mini)"
     );
     assert_eq!(
         crate::theme::slot_row_height_variant(),
@@ -556,6 +524,21 @@ fn player_settings_loaded_mirrors_all_theme_atomics() {
         "artwork_cover not mirrored (missing set_artwork_cover)"
     );
     assert_eq!(
+        crate::theme::cover_pane_fit(),
+        settings.cover_pane_fit,
+        "cover_pane_fit not mirrored (missing set_cover_pane_fit)"
+    );
+    assert_eq!(
+        crate::theme::theater_cover_fit(),
+        settings.theater_cover_fit,
+        "theater_cover_fit not mirrored (missing set_theater_cover_fit)"
+    );
+    assert_eq!(
+        crate::theme::cover_extend_edges(),
+        settings.cover_extend_edges,
+        "cover_extend_edges not mirrored (missing set_cover_extend_edges)"
+    );
+    assert_eq!(
         crate::theme::artwork_column_width_pct(),
         settings.artwork_column_width_pct,
         "artwork_column_width_pct not mirrored (missing set_artwork_column_width_pct)"
@@ -575,7 +558,7 @@ fn player_settings_loaded_mirrors_all_theme_atomics() {
     crate::theme::set_rounded_mode(prior_rounded_mode);
     crate::theme::set_nav_layout(prior_nav_layout);
     crate::theme::set_nav_display_mode(prior_nav_display_mode);
-    crate::theme::set_track_info_display(prior_track_info_display);
+    crate::theme::set_strip_or_mini(prior_track_info_display);
     crate::theme::set_slot_row_height(prior_slot_row_height);
     crate::theme::set_opacity_gradient(prior_opacity_gradient);
     crate::theme::set_slot_text_links(prior_slot_text_links);
@@ -597,6 +580,9 @@ fn player_settings_loaded_mirrors_all_theme_atomics() {
     crate::theme::set_artwork_column_mode(prior_artwork_column_mode);
     crate::theme::set_artwork_column_stretch_fit(prior_artwork_column_stretch_fit);
     crate::theme::set_artwork_cover(prior_artwork_cover);
+    crate::theme::set_cover_pane_fit(prior_cover_pane_fit);
+    crate::theme::set_theater_cover_fit(prior_theater_cover_fit);
+    crate::theme::set_cover_extend_edges(prior_cover_extend_edges);
     crate::theme::set_artwork_column_width_pct(prior_artwork_column_width_pct);
     crate::theme::set_artwork_auto_max_pct(prior_artwork_auto_max_pct);
     crate::theme::set_artwork_vertical_height_pct(prior_artwork_vertical_height_pct);

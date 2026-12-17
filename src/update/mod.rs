@@ -42,6 +42,7 @@ mod accounts;
 mod albums;
 mod artists;
 mod artwork;
+pub(crate) mod bar_over_cover;
 mod boat;
 mod browsing_panel;
 pub(crate) mod chrome;
@@ -49,6 +50,7 @@ mod collage;
 mod components;
 mod config;
 pub(crate) mod cover_beat;
+pub(crate) mod cover_card;
 mod cross_pane_drag;
 mod default_playlist_picker;
 mod discord;
@@ -64,6 +66,7 @@ mod hotkeys;
 mod info_modal;
 pub(crate) mod instant_mix;
 mod ipc;
+pub(crate) mod layout;
 mod library_filter;
 mod library_refresh;
 mod loader_target;
@@ -74,8 +77,10 @@ mod milkdrop_picker;
 pub(crate) mod modals;
 mod mpris;
 mod navigation;
+pub(crate) mod needs;
 mod notifications;
 pub(crate) mod nsp_import;
+pub(crate) mod pane_settings;
 mod pending_expand_resolve;
 mod playback;
 mod player_bar;
@@ -109,6 +114,7 @@ mod trawl_modal;
 mod tray;
 mod waveform;
 mod window;
+mod zoom;
 
 pub(crate) use chrome::dispatch_view_chrome;
 use iced::Task;
@@ -120,6 +126,7 @@ pub(crate) use loader_target::{
     AlbumsTarget, ArtistsTarget, GenresTarget, PagedLoad, PlaylistsTarget, Reload, SongsTarget,
 };
 pub(crate) use pending_expand_resolve::{AlbumSpec, ArtistSpec, GenreSpec, SongSpec};
+pub(crate) use zoom::{seed_startup_ui_scale, startup_ui_scale};
 
 use crate::{Nokkvi, View, app_message::Message};
 
@@ -162,6 +169,12 @@ impl Nokkvi {
         // covers every writer. It reads no rows, so the pointer-motion
         // messages stay O(1) in the queue length.
         self.resync_slot_counts();
+        // The pane layout's own invariants, for the same reason: what is on
+        // screen changes by routes all over the app.
+        if let Some(settle) = self.settle_pane_layout() {
+            task = Task::batch([task, settle]);
+            self.resync_slot_counts();
+        }
         self.sync_harbour_feed();
         task
     }
@@ -565,16 +578,22 @@ impl Nokkvi {
                 self.theater.corner_hovered = false;
                 self.theater.last_activity = None;
                 self.close_theater_bar_menus();
+                // The lifted bar hides too, and a menu from it closes.
+                self.lifted_bar_unfocused();
                 // An unfocused Wayland surface stops delivering pointer events,
                 // so a held drag can never get its ButtonReleased — clear any
                 // stranded within-list drag on focus loss too.
                 self.clear_stranded_within_list_drag();
                 self.clear_all_search_input_focus();
-                if self.open_menu.as_ref().is_some_and(|menu| {
-                    matches!(menu.anchor(), crate::app_message::MenuAnchor::Header(_))
-                }) {
-                    self.open_menu = None;
-                }
+                self.close_header_menu();
+                Task::none()
+            }
+            Message::CursorLeftWindow => {
+                self.lifted_bar_pointer_left();
+                Task::none()
+            }
+            Message::CursorMovedCaptured(position) => {
+                self.lifted_bar_pointer_captured(position);
                 Task::none()
             }
             Message::UserActivity => {
@@ -614,12 +633,6 @@ impl Nokkvi {
             // Component Message Bubbling
             // -----------------------------------------------------------------
             Message::PlayerBar(msg) => self.handle_player_bar(msg),
-            Message::NavBar(_msg) => {
-                // NavBar messages are handled via map() in navigation_bar()
-                // SwitchView -> Message::Navigation(NavigationMessage::SwitchView(..)),
-                // ToggleLightMode -> Message::ToggleLightMode, etc.
-                Task::none()
-            }
             Message::ToggleLightMode => self.handle_toggle_light_mode(),
             Message::Albums(msg) => {
                 dispatch_view_with_seek!(
@@ -748,10 +761,7 @@ impl Nokkvi {
             // Raw Keyboard Events → HotkeyConfig dispatch (see hotkeys/mod.rs)
             // -----------------------------------------------------------------
             Message::RawKeyEvent(key, unnamed, modifiers, status, repeat) => {
-                if self.take_tab_drag_escape(&key)
-                    || self.is_repeated_theater_toggle(&key, unnamed, modifiers, repeat)
-                    || self.is_repeated_private_toggle(&key, unnamed, modifiers, repeat)
-                {
+                if self.take_tab_drag_escape(&key) {
                     return Task::none();
                 }
                 // A remote's press that releases late (a slow frame on a TV box)
@@ -768,12 +778,17 @@ impl Nokkvi {
                     {
                         return Task::none();
                     }
-                    return self.handle_raw_key_event(key, unnamed, modifiers, status);
+                    // The actions a held key must not repeat are dropped
+                    // in `handle_key` (`repeats_while_held`).
+                    let task = self.handle_key(key, unnamed, modifiers, status, true);
+                    return Task::batch([task, self.show_focus_ring()]);
                 }
                 let highlighted_before = self.nav_focus.is_some();
                 let task = self.handle_raw_key_event(key, unnamed, modifiers, status);
                 self.nav_press_held = highlighted_before || self.nav_focus.is_some();
-                task
+                // A key says the keyboard is in use: the pane it steers
+                // shows its ring for a while (pane layouts).
+                Task::batch([task, self.show_focus_ring()])
             }
             Message::ModifiersChanged(modifiers) => self.handle_modifiers_changed(modifiers),
             Message::KeyReleased => self.handle_key_released(),
@@ -800,6 +815,7 @@ impl Nokkvi {
             // -----------------------------------------------------------------
             Message::BrowsingPanel(msg) => self.handle_browsing_panel_message(msg),
             Message::SplitView(msg) => self.handle_split_view_message(msg),
+            Message::Layout(msg) => self.handle_layout(msg),
             Message::RulesEditor(msg) => self.handle_rules_editor(msg),
             // Phase 1: no-op stub; real handling lands in Phase 3+.
             Message::Editor(msg) => self.handle_editor_message(msg),

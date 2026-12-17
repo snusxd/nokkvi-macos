@@ -6,6 +6,7 @@ use nokkvi_data::{
     types::{
         ItemKind,
         artist_recs::{ARTIST_RECS_SHOWN, ArtistRec, RecSources},
+        batch::BatchItem,
         paged_buffer::PageSlot,
     },
 };
@@ -13,10 +14,10 @@ use tracing::debug;
 
 use crate::{
     Nokkvi, View,
-    app_message::{ArtworkMessage, FindMessage, Message, NavigationMessage},
+    app_message::{ArtworkMessage, Message, NavigationMessage},
     state::CENTRE_SETTLE,
-    update::{ArtistsTarget, PagedLoad, Reload},
-    views::{self, ArtistsAction, ArtistsMessage, HasCommonAction},
+    update::{ArtistsTarget, PagedLoad, Reload, components::RowItems},
+    views::{self, ArtistsAction, ArtistsMessage},
     widgets,
 };
 
@@ -757,131 +758,65 @@ impl Nokkvi {
             );
         }
 
-        // User-driven changes supersede any in-flight find-and-expand chain.
-        if matches!(
-            action,
-            ArtistsAction::SearchChanged(_)
-                | ArtistsAction::SortModeChanged(_)
-                | ArtistsAction::SortOrderChanged(_)
-                | ArtistsAction::RefreshViewData
-        ) {
-            self.cancel_pending_expand();
-        }
-
-        // Handle common actions (SearchChanged, SortModeChanged, SortOrderChanged)
-        if let Some(task) = self.handle_common_view_action(
-            action.as_common(),
-            Message::LoadArtists,
-            "persist_artists_prefs",
-            self.artists_page.common.current_sort_mode,
-            self.artists_page.common.sort_ascending,
-            |shell, vt, asc| async move { shell.settings().set_artists_prefs(vt, asc).await },
-        ) {
-            return task;
-        }
-
         match action {
-            ArtistsAction::PlayArtist(artist_id_str, force) => {
-                // Browsing panel: redirect play → add to queue (insert at
-                // drag-drop position when one is pending, else append). An
-                // add, so it runs before the play prologue.
-                let id_ref = artist_id_str.as_str();
-                if let Some(task) = self.redirect_play_to_queue_in_browsing_panel(
-                    |app| {
-                        app.add_entity_to_queue_task(
-                            &app.library.artists,
-                            id_ref,
-                            "artist",
-                            |a| a.id.clone(),
-                            |a| a.name.clone(),
-                            |shell, id| async move { shell.add_artist_to_queue(&id).await },
-                        )
-                    },
-                    |app, pos| {
-                        app.insert_entity_to_queue_at_position_task(
-                            &app.library.artists,
-                            id_ref,
-                            "artist",
-                            pos,
-                            |a| a.id.clone(),
-                            |a| a.name.clone(),
-                            |shell, id, position| async move {
-                                shell.insert_artist_at_position(&id, position).await
-                            },
-                        )
-                    },
-                ) {
-                    return task;
+            ArtistsAction::Common(common) => {
+                // A search, sort or refresh supersedes an in-flight
+                // find-and-expand chain.
+                if common.reloads() {
+                    self.cancel_pending_expand();
                 }
-                // Each branch runs its own play prologue once it has a row to
-                // play: Append and Play only guards (it keeps the queue and
-                // anything still filling it); `play_entity_task` guards and
-                // enters a new playback context.
-                // AppendAndPlay: append artist songs to queue and start playing
-                use nokkvi_data::types::player_settings::EnterBehavior;
-                if self.settings.enter_behavior == EnterBehavior::AppendAndPlay
-                    && let Ok(index) = artist_id_str.parse::<usize>()
-                    && let Some(artist) = self.library.artists.get(index)
-                {
-                    let id = artist.id.clone();
-                    let name = artist.name.clone();
-                    let shuffle = self.activate_shuffle_directive(force, false);
-                    self.guard_play_action();
-                    self.clear_active_playlist();
-                    return self.shell_fire_and_forget_task(
-                        move |shell| async move { shell.add_artist_and_play(&id, shuffle).await },
-                        format!("Playing '{name}'"),
-                        "append artist and play",
-                    );
-                }
-                // PlayAll / PlaySingle: replace queue with artist (PlaySingle = PlayAll for artists)
-                let shuffle = self.activate_shuffle_directive(force, false);
-                return self.play_entity_task(
-                    |app| &app.library.artists,
-                    &artist_id_str,
-                    "artist",
-                    |a| a.id.clone(),
-                    move |shell, id| async move { shell.play_artist(&id, shuffle).await },
+                return self.handle_common_view_action(
+                    common,
+                    Message::LoadArtists,
+                    "persist_artists_prefs",
+                    self.artists_page.common.current_sort_mode,
+                    self.artists_page.common.sort_ascending,
+                    |shell, vt, asc| async move { shell.settings().set_artists_prefs(vt, asc).await },
                 );
             }
-            ArtistsAction::PlayBatch(payload, force) => {
-                self.artists_page
-                    .common
-                    .slot_list
-                    .clear_selection_indices_only();
-                return self.play_batch_task(payload, force);
+            ArtistsAction::PlayArtist(artist_id_str, force) => {
+                let Some(artist) = artist_id_str
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| self.library.artists.get(index))
+                else {
+                    return Task::none();
+                };
+                let artist_id = artist.id.clone();
+                let items =
+                    RowItems::row(BatchItem::Artist(artist.id.clone()), artist.name.clone());
+                return self.activate_row_task(View::Artists, items, force, move |app, _| {
+                    let shuffle = app.activate_shuffle_directive(force, false);
+                    app.queue_play_task(
+                        move |shell| async move { shell.play_artist(&artist_id, shuffle).await },
+                        || Message::Navigation(NavigationMessage::QueueAfterPlay),
+                        "Failed to play artist".into(),
+                    )
+                });
             }
             ArtistsAction::PlaySelection(payload, force) => {
                 self.artists_page
                     .common
                     .slot_list
                     .clear_selection_indices_only();
-                return self.play_selection_task(payload, force);
+                return self.play_selection_task(crate::View::Artists, payload, force);
             }
-            ArtistsAction::AddBatchToQueue(payload) => {
-                return self.add_or_insert_batch_to_queue_task(payload);
-            }
+            ArtistsAction::Row(action) => return self.handle_row_action(action),
             ArtistsAction::PlayAlbum(album_id, force) => {
-                // Browsing panel: redirect play → add to queue, before the
-                // play prologue since it is an add.
-                if self.library_play_adds_to_queue() {
-                    let name = self
-                        .artists_page
-                        .expanded_albums()
-                        .find(|a| a.id == album_id)
-                        .map_or_else(|| "album".to_string(), |a| a.name.clone());
-                    return self.shell_fire_and_forget_task(
-                        move |shell| async move { shell.add_album_to_queue(&album_id).await },
-                        format!("Added '{name}' to queue"),
-                        "add album to queue",
-                    );
-                }
-                let shuffle = self.activate_shuffle_directive(force, false);
-                return self.queue_play_task(
-                    move |shell| async move { shell.play_album(&album_id, shuffle).await },
-                    || Message::Navigation(NavigationMessage::SwitchView(View::Queue)),
-                    "Failed to play album".into(),
-                );
+                let name = self
+                    .artists_page
+                    .expanded_albums()
+                    .find(|a| a.id == album_id)
+                    .map_or_else(|| "album".to_string(), |a| a.name.clone());
+                let items = RowItems::row(BatchItem::Album(album_id.clone()), name);
+                return self.activate_row_task(View::Artists, items, force, move |app, _| {
+                    let shuffle = app.activate_shuffle_directive(force, false);
+                    app.queue_play_task(
+                        move |shell| async move { shell.play_album(&album_id, shuffle).await },
+                        || Message::Navigation(NavigationMessage::QueueAfterPlay),
+                        "Failed to play album".into(),
+                    )
+                });
             }
 
             ArtistsAction::ExpandArtist(artist_id) => {
@@ -916,12 +851,6 @@ impl Nokkvi {
 
                 return Task::batch([artwork_task, albums_task]);
             }
-            ArtistsAction::StarArtist(artist_id) => {
-                return self.toggle_star_with_revert_task(artist_id, ItemKind::Artist, true);
-            }
-            ArtistsAction::UnstarArtist(artist_id) => {
-                return self.toggle_star_with_revert_task(artist_id, ItemKind::Artist, false);
-            }
             ArtistsAction::SetRating(item_id, kind, new_rating) => {
                 let current = if matches!(kind, ItemKind::Artist) {
                     Self::find_current_rating(
@@ -942,41 +871,6 @@ impl Nokkvi {
             }
             ArtistsAction::ToggleStar(item_id, kind, star) => {
                 return self.toggle_star_with_revert_task(item_id, kind, star);
-            }
-            ArtistsAction::LoadPage(offset) => {
-                return self.handle_artists_load_page(offset);
-            }
-            ArtistsAction::AddBatchToMix(seeds) => {
-                return self.add_seeds_to_mix(seeds);
-            }
-            ArtistsAction::InstantMix(request) => {
-                return self.start_instant_mix(request);
-            }
-            ArtistsAction::AddBatchToPlaylist(payload) => {
-                return self.handle_add_batch_to_playlist(payload);
-            }
-            ArtistsAction::PlayNextBatch(payload) => {
-                return self.play_next_batch_task(payload);
-            }
-            ArtistsAction::ShowInfo(item) => {
-                return self.update(Message::InfoModal(
-                    crate::widgets::info_modal::InfoModalMessage::Open(item),
-                ));
-            }
-            ArtistsAction::ShowAlbumInFolder(album_id) => {
-                return self.show_album_in_folder_task(album_id);
-            }
-            ArtistsAction::ShowSongInFolder(path) => {
-                return self.handle_show_in_folder(path);
-            }
-            ArtistsAction::FindSimilar(id, seed_name) => {
-                return Task::done(Message::Find(FindMessage::Similar { id, seed_name }));
-            }
-            ArtistsAction::TopSongs(artist_name, artist_id) => {
-                return Task::done(Message::Find(FindMessage::TopSongs {
-                    artist_name,
-                    artist_id,
-                }));
             }
             ArtistsAction::ColumnVisibilityChanged(col, value) => {
                 return self.persist_column_visibility(col, value);
@@ -1003,18 +897,7 @@ impl Nokkvi {
 
                 return Task::batch(batch);
             }
-            // Common actions: `handle_common_view_action` above returned early for
-            // each of these. `None` has nothing to do.
-            ArtistsAction::SearchChanged(_)
-            | ArtistsAction::SortModeChanged(_)
-            | ArtistsAction::SortOrderChanged(_)
-            | ArtistsAction::RefreshViewData
-            | ArtistsAction::CenterOnPlaying
-            | ArtistsAction::NavigateAndFilter(..)
-            | ArtistsAction::NavigateAndExpandAlbum(_)
-            | ArtistsAction::NavigateAndExpandArtist(_)
-            | ArtistsAction::SimilarArtists(_)
-            | ArtistsAction::None => {}
+            ArtistsAction::None => {}
         }
 
         self.append_expansion_album_prefetch(cmd.map(Message::Artists), expansion_album_ids)

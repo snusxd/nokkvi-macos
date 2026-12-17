@@ -350,16 +350,11 @@ impl Nokkvi {
     /// and the key where no row is focused). A station has no song to mix
     /// from.
     pub(crate) fn instant_mix_for_playing_track(&mut self) -> Task<Message> {
-        let song_id = if self.active_playback.is_radio() {
-            None
-        } else {
-            self.scrobble.current_song_id.clone()
-        };
-        let Some(song_id) = song_id else {
+        let Some(song_id) = self.playing().song_id().map(str::to_owned) else {
             self.toast_warn("No track is currently playing");
             return Task::none();
         };
-        let title = self.playback.title.clone();
+        let title = self.playing_text().title.to_owned();
         self.start_instant_mix(MixRequest::for_queue_song(song_id, &title))
     }
 }
@@ -476,7 +471,7 @@ impl Nokkvi {
                 let row = menu_row(&self.queue_page.common, total)?;
                 Message::Queue(QueueMessage::ContextMenuAction(
                     row,
-                    QueueContextEntry::InstantMix,
+                    QueueContextEntry::Library(MIX),
                 ))
             }
             View::Harbour => return self.harbour_mix_ask(),
@@ -523,7 +518,7 @@ impl MixTicket {
     /// and theater already shows what plays. Either way a toast names the mix.
     pub(crate) fn landed_message(&self, current_view: View, in_theater: bool) -> Message {
         let next = if current_view == self.asked_from && !in_theater {
-            Message::Navigation(NavigationMessage::SwitchView(View::Queue))
+            Message::Navigation(NavigationMessage::QueueAfterPlay)
         } else {
             Message::LoadQueue
         };

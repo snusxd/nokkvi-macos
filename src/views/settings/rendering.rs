@@ -229,7 +229,6 @@ pub(crate) struct SlotRenderContext<'a> {
     pub is_center: bool,
     pub opacity: f32,
     pub row_height: f32,
-    pub scale_factor: f32,
     /// Whether this slot's hotkey is in capture mode (center item only)
     pub is_capturing: bool,
     /// Conflict warning text to display instead of the combo badge
@@ -944,15 +943,9 @@ pub(crate) fn render_color_slot<'a>(
     is_editing: bool,
     hex_input: &str,
 ) -> Element<'a, SettingsMessage> {
-    let label_size =
-        nokkvi_data::utils::scale::calculate_font_size(14.0, ctx.row_height, ctx.scale_factor)
-            * ctx.scale_factor;
-    let value_size =
-        nokkvi_data::utils::scale::calculate_font_size(13.0, ctx.row_height, ctx.scale_factor)
-            * ctx.scale_factor;
-    let position_size =
-        nokkvi_data::utils::scale::calculate_font_size(10.0, ctx.row_height, ctx.scale_factor)
-            * ctx.scale_factor;
+    let label_size = nokkvi_data::utils::scale::calculate_font_size(14.0, ctx.row_height);
+    let value_size = nokkvi_data::utils::scale::calculate_font_size(13.0, ctx.row_height);
+    let position_size = nokkvi_data::utils::scale::calculate_font_size(10.0, ctx.row_height);
 
     let label_color = if ctx.is_center {
         theme::accent_bright()
@@ -1048,14 +1041,10 @@ pub(crate) fn render_color_slot<'a>(
 /// surface.
 pub(crate) fn render_font_slot<'a>(
     ctx: &SlotRenderContext<'_>,
-    font_name: &str,
+    row: &super::FontRow,
 ) -> Element<'a, SettingsMessage> {
-    let label_size =
-        nokkvi_data::utils::scale::calculate_font_size(14.0, ctx.row_height, ctx.scale_factor)
-            * ctx.scale_factor;
-    let hint_size =
-        nokkvi_data::utils::scale::calculate_font_size(10.0, ctx.row_height, ctx.scale_factor)
-            * ctx.scale_factor;
+    let label_size = nokkvi_data::utils::scale::calculate_font_size(14.0, ctx.row_height);
+    let hint_size = nokkvi_data::utils::scale::calculate_font_size(10.0, ctx.row_height);
 
     let label_color = if ctx.is_center {
         theme::accent_bright()
@@ -1064,31 +1053,23 @@ pub(crate) fn render_font_slot<'a>(
     };
     let subtext_color = scale_alpha_local(theme::fg3(), ctx.opacity * 0.7);
 
-    let is_default = font_name.starts_with("Iced Default");
-
     // Font name rendered in its own typeface for preview. The weight is
     // down-graded per-family so single-weight fonts (e.g. Departure Mono)
     // preview in their own face instead of falling back to a generic Bold.
-    let name_font = if is_default {
-        Font {
+    let name_font = match &row.preview {
+        Some(family) => theme::weighted_font_for_family(family, Weight::Bold),
+        None => Font {
             weight: Weight::Bold,
             ..Font::DEFAULT
-        }
-    } else {
-        theme::weighted_font_for_family(font_name, Weight::Bold)
+        },
     };
     let name_widget =
-        slot_list::slot_list_text(font_name.to_string(), label_size, label_color).font(name_font);
+        slot_list::slot_list_text(row.label.clone(), label_size, label_color).font(name_font);
 
     let hint_text = if ctx.is_center { "Enter ↵" } else { "" };
     let hint_widget = slot_list::slot_list_text(hint_text, hint_size, subtext_color);
 
-    let subtitle = if is_default {
-        "No custom font — uses iced::Font::DEFAULT"
-    } else {
-        ""
-    };
-    let subtitle_widget = slot_list::slot_list_text(subtitle, hint_size, subtext_color);
+    let subtitle_widget = slot_list::slot_list_text(row.note, hint_size, subtext_color);
 
     let label_col = container(column![name_widget, subtitle_widget].spacing(2))
         .width(Length::FillPortion(70))
@@ -1136,12 +1117,8 @@ pub(crate) fn render_theme_slot<'a>(
     ctx: &SlotRenderContext<'_>,
     row: &ThemeRow,
 ) -> Element<'a, SettingsMessage> {
-    let label_size =
-        nokkvi_data::utils::scale::calculate_font_size(14.0, ctx.row_height, ctx.scale_factor)
-            * ctx.scale_factor;
-    let hint_size =
-        nokkvi_data::utils::scale::calculate_font_size(10.0, ctx.row_height, ctx.scale_factor)
-            * ctx.scale_factor;
+    let label_size = nokkvi_data::utils::scale::calculate_font_size(14.0, ctx.row_height);
+    let hint_size = nokkvi_data::utils::scale::calculate_font_size(10.0, ctx.row_height);
 
     let bg = row.preview.bg;
     let fg = row.preview.fg;
@@ -1390,7 +1367,6 @@ pub(crate) fn render_detail_row<'a>(
         is_center: is_focused,
         opacity: 1.0,
         row_height: 60.0,
-        scale_factor: 1.0,
         is_capturing,
         conflict_text,
         toggle_cursor: if is_focused { toggle_cursor } else { None },

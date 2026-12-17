@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use nokkvi_data::types::{
     lyrics::{LrcDocument, LrcLine, LyricsIndex},
-    player_settings::{LyricsAlignment, LyricsMode},
+    player_settings::{LyricsAlignment, LyricsMode, LyricsOtherLines},
 };
 
 use crate::{
@@ -58,6 +58,7 @@ fn update_for(song_id: &str, position_ms: u32) -> PlaybackStateUpdate {
         art_url: None,
         cover: crate::services::mpris_art_writer::CoverFile::None,
         engine_on_item: true,
+        engine_loaded: true,
         announced_row_gone: None,
         read_at: std::time::Instant::now(),
         random: false,
@@ -92,7 +93,9 @@ fn seed_matched(app: &mut crate::Nokkvi, song_id: &str, doc: LrcDocument) {
     app.settings.lyrics_mode = LyricsMode::On;
     app.lyrics.doc = doc;
     app.lyrics.matched_song_id = Some(song_id.to_string());
-    app.scrobble.current_song_id = Some(song_id.to_string());
+    app.scrobble.tracked_song_id = Some(song_id.to_string());
+    // The song is playing: its sheet is on screen.
+    app.playback.playing = true;
 }
 
 #[test]
@@ -158,7 +161,7 @@ fn song_change_promotes_pending_next() {
 fn loaded_applies_for_current() {
     let mut app = test_app();
     app.settings.lyrics_mode = LyricsMode::On;
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
     app.lyrics.position_ms = 6_000;
 
     let _ = app.handle_lyrics_loader(LyricsLoaderMessage::Loaded {
@@ -176,7 +179,7 @@ fn loaded_applies_for_current() {
 fn stale_load_rejected_wrong_song() {
     let mut app = test_app();
     app.settings.lyrics_mode = LyricsMode::On;
-    app.scrobble.current_song_id = Some("song_2".to_string());
+    app.scrobble.tracked_song_id = Some("song_2".to_string());
 
     let _ = app.handle_lyrics_loader(LyricsLoaderMessage::Loaded {
         song_id: "song_1".to_string(),
@@ -191,7 +194,7 @@ fn stale_load_rejected_wrong_song() {
 fn stale_load_rejected_wrong_epoch() {
     let mut app = test_app();
     app.settings.lyrics_mode = LyricsMode::On;
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
 
     let _ = app.handle_lyrics_loader(LyricsLoaderMessage::Loaded {
         song_id: "song_1".to_string(),
@@ -206,7 +209,7 @@ fn stale_load_rejected_wrong_epoch() {
 fn plain_doc_is_kept_with_no_active_line() {
     let mut app = test_app();
     app.settings.lyrics_mode = LyricsMode::On;
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
     app.lyrics.position_ms = 50_000;
 
     let _ = app.handle_lyrics_loader(LyricsLoaderMessage::Loaded {
@@ -226,7 +229,7 @@ fn plain_doc_is_kept_with_no_active_line() {
 fn empty_doc_is_still_the_no_match() {
     let mut app = test_app();
     app.settings.lyrics_mode = LyricsMode::On;
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
 
     let _ = app.handle_lyrics_loader(LyricsLoaderMessage::Loaded {
         song_id: "song_1".to_string(),
@@ -263,7 +266,7 @@ fn a_plain_sheet_never_gains_an_active_line_on_a_tick() {
 fn prefetch_parks_any_non_current_sheet() {
     let mut app = test_app();
     app.settings.lyrics_mode = LyricsMode::On;
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
 
     // A prefetch for the CURRENT track is useless — dropped.
     let _ = app.handle_lyrics_loader(LyricsLoaderMessage::PrefetchLoaded {
@@ -345,7 +348,7 @@ fn over_cover_viz_coexists_with_lyrics() {
 fn dispatch_bumps_epoch_so_concurrent_resolves_cant_co_win() {
     let mut app = test_app();
     app.settings.lyrics_mode = LyricsMode::On;
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
     let before = app.lyrics.load_epoch.current();
 
     // Each dispatch supersedes the last: the older epoch loses the stale guard.
@@ -375,7 +378,7 @@ fn dispatch_bumps_epoch_so_concurrent_resolves_cant_co_win() {
 fn index_ready_redrives_a_pre_index_no_match() {
     let mut app = test_app();
     app.settings.lyrics_mode = LyricsMode::On;
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
     // A no-match landed before the index existed: matched == current, doc empty.
     app.lyrics.matched_song_id = Some("song_1".to_string());
     app.lyrics.doc = LrcDocument::default();
@@ -393,7 +396,7 @@ fn index_ready_redrives_a_pre_index_no_match() {
     // With a rendered doc already present, the index landing does NOT re-drive.
     let mut app2 = test_app();
     app2.settings.lyrics_mode = LyricsMode::On;
-    app2.scrobble.current_song_id = Some("song_1".to_string());
+    app2.scrobble.tracked_song_id = Some("song_1".to_string());
     app2.lyrics.matched_song_id = Some("song_1".to_string());
     app2.lyrics.doc = timed_doc(&[1_000]);
     let before2 = app2.lyrics.load_epoch.current();
@@ -428,7 +431,7 @@ fn library_change_redrives_an_unresolved_track() {
     app.screen = crate::Screen::Home;
     app.settings.lyrics_mode = LyricsMode::On;
     app.current_view = crate::View::Queue;
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
     app.lyrics.matched_song_id = Some("song_1".to_string());
     app.lyrics.doc = LrcDocument::default();
     let before = app.lyrics.load_epoch.current();
@@ -448,7 +451,7 @@ fn library_change_redrives_an_unresolved_track() {
     annotated.screen = crate::Screen::Home;
     annotated.settings.lyrics_mode = LyricsMode::On;
     annotated.current_view = crate::View::Queue;
-    annotated.scrobble.current_song_id = Some("song_1".to_string());
+    annotated.scrobble.tracked_song_id = Some("song_1".to_string());
     annotated.lyrics.matched_song_id = Some("song_1".to_string());
     annotated.lyrics.doc = LrcDocument::default();
     let before_annotated = annotated.lyrics.load_epoch.current();
@@ -468,7 +471,7 @@ fn library_change_redrives_an_unresolved_track() {
     app2.screen = crate::Screen::Home;
     app2.settings.lyrics_mode = LyricsMode::On;
     app2.current_view = crate::View::Queue;
-    app2.scrobble.current_song_id = Some("song_1".to_string());
+    app2.scrobble.tracked_song_id = Some("song_1".to_string());
     app2.lyrics.matched_song_id = Some("song_1".to_string());
     app2.lyrics.doc = timed_doc(&[1_000]);
     let before2 = app2.lyrics.load_epoch.current();
@@ -485,7 +488,7 @@ fn extensions_probe_landing_redrives_an_unresolved_track() {
     use crate::app_message::Message;
     let mut app = test_app();
     app.settings.lyrics_mode = LyricsMode::On;
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
     // A no-match landed while the probe was pending (server channel skipped;
     // the incomplete miss was deliberately not cached backend-side).
     app.lyrics.matched_song_id = Some("song_1".to_string());
@@ -506,7 +509,7 @@ fn extensions_probe_landing_redrives_an_unresolved_track() {
     // A FAILED probe (None) stores nothing and re-drives nothing.
     let mut app2 = test_app();
     app2.settings.lyrics_mode = LyricsMode::On;
-    app2.scrobble.current_song_id = Some("song_1".to_string());
+    app2.scrobble.tracked_song_id = Some("song_1".to_string());
     let before2 = app2.lyrics.load_epoch.current();
     let _ = app2.update(Message::OpenSubsonicExtensionsFetched(None));
     assert_eq!(app2.lyrics.load_epoch.current(), before2);
@@ -525,7 +528,7 @@ fn clear_resets_position_so_cold_docs_scan_from_zero() {
 
     // A doc landing for the new track scans from 0 → pre-roll (None), not a
     // wrong-line snap deep in the sheet.
-    app.scrobble.current_song_id = Some("song_2".to_string());
+    app.scrobble.tracked_song_id = Some("song_2".to_string());
     let _ = app.handle_lyrics_loader(LyricsLoaderMessage::Loaded {
         song_id: "song_2".to_string(),
         doc: Box::new(timed_doc(&[5_000, 200_000])),
@@ -541,17 +544,17 @@ fn queue_lyrics_panel_data_gated_on_enabled_and_loaded_track() {
 
     // Enabled but transport idle (stopped / never played): no panel — the
     // scrim must not paint over browsing artwork. This holds even with a
-    // current_song_id, which login seeds from the restored queue and a
+    // tracked_song_id, which login seeds from the restored queue and a
     // CLI/MPRIS stop retains (the queue cursor survives stop()).
     app.settings.lyrics_mode = LyricsMode::On;
     assert!(
         app.queue_lyrics_panel_data().is_none(),
         "no loaded track → no lyrics layer"
     );
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
     assert!(
         app.queue_lyrics_panel_data().is_none(),
-        "a seeded/stopped current_song_id alone must not raise the layer"
+        "a seeded/stopped tracked_song_id alone must not raise the layer"
     );
 
     // A track is audibly live (paused counts) but its resolve hasn't landed
@@ -606,7 +609,7 @@ fn queue_lyrics_panel_data_gated_on_enabled_and_loaded_track() {
     assert!(data.empty_message.is_none());
 
     // Paused keeps the layer; a stop (both transport flags false) drops it
-    // even though current_song_id survives.
+    // even though tracked_song_id survives.
     app.playback.playing = false;
     app.playback.paused = true;
     assert!(
@@ -1129,7 +1132,7 @@ fn a_song_change_parks_the_column_so_the_next_dissolve_is_honest() {
     assert_eq!(app.lyrics.scroll_to, 0.0, "the glide target is parked");
     assert!(app.lyrics.anim_start.is_none());
 
-    app.scrobble.current_song_id = Some("song_2".to_string());
+    app.scrobble.tracked_song_id = Some("song_2".to_string());
     let _ = app.handle_lyrics_loader(LyricsLoaderMessage::Loaded {
         song_id: "song_2".to_string(),
         doc: Box::new(timed_doc(&[12_000, 14_000])),
@@ -1160,7 +1163,7 @@ fn a_sheet_resolved_mid_track_renders_in_place_on_its_first_frame() {
     let _guard = LYRICS_MOTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut app = test_app();
     app.settings.lyrics_mode = LyricsMode::On;
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
     app.playback.position = 100;
     app.playback.duration = 200;
     crate::widgets::lyrics_viewport::set_lyrics_center(0.0);
@@ -1208,6 +1211,39 @@ fn toggling_lyrics_off_drops_a_dissolve_in_flight() {
         app.lyrics.outgoing.is_none(),
         "switching lyrics off takes the dissolve with it"
     );
+}
+
+#[test]
+fn a_sheet_that_was_never_on_screen_does_not_dissolve_over_the_next_song() {
+    // A launch restores the queue stopped. Its song's sheet resolves on the
+    // Queue view, but the layer draws only while the transport runs, so that
+    // sheet was never on screen. Playing another album used to park it, and
+    // the restored song's lines faded over the new cover for the whole
+    // crossfade (12 s on the owner's setup, 2026-12-06).
+    let mut app = test_app();
+    seed_matched(&mut app, "song_1", timed_doc(&[1_000, 2_000]));
+    app.playback.playing = false;
+    app.playback.paused = false;
+    app.settings.crossfade_enabled = true;
+    app.settings.crossfade_duration_secs = 12;
+
+    let _ = app.handle_playback_state_updated(update_for("song_2", 0));
+    assert!(
+        app.lyrics.outgoing.is_none(),
+        "a sheet nobody saw has nothing to dissolve"
+    );
+    assert!(app.lyrics.doc.lines.is_empty(), "and it is cleared as ever");
+
+    // A paused song's sheet is on screen (the layer shows while paused), so
+    // it dissolves like a playing one's.
+    let mut app = test_app();
+    seed_matched(&mut app, "song_1", timed_doc(&[1_000, 2_000]));
+    app.playback.playing = true;
+    app.playback.paused = true;
+    app.settings.crossfade_enabled = true;
+    app.settings.crossfade_duration_secs = 12;
+    let _ = app.handle_playback_state_updated(update_for("song_2", 0));
+    assert!(app.lyrics.outgoing.is_some());
 }
 
 #[test]
@@ -1274,7 +1310,7 @@ fn finished_dissolve_expires_on_tick() {
         started: std::time::Instant::now() - std::time::Duration::from_secs(30),
         duration_ms: 5_000,
     });
-    app.scrobble.current_song_id = Some("song_2".to_string());
+    app.scrobble.tracked_song_id = Some("song_2".to_string());
 
     let _ = app.handle_playback_state_updated(update_for("song_2", 1_000));
     assert!(
@@ -1310,7 +1346,7 @@ fn blurred_cover_resolver_gates_on_track_level_and_toggle() {
     let mut app = test_app();
     // Playing track s1 resolves to album_s1 (make_queue_song derives it).
     app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Al")];
-    app.scrobble.current_song_id = Some("s1".to_string());
+    app.scrobble.tracked_song_id = Some("s1".to_string());
     app.settings.lyrics_mode = LyricsMode::On;
     app.settings.lyrics_backdrop_blur = LyricsBackdropBlur::Medium;
     // The sharp source lives in the large LRU; the cache references ITS id
@@ -1382,7 +1418,7 @@ fn frost_app() -> (crate::Nokkvi, iced::widget::image::Handle) {
     use nokkvi_data::types::player_settings::LyricsBackdropBlur;
     let mut app = test_app();
     app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Al")];
-    app.scrobble.current_song_id = Some("s1".to_string());
+    app.scrobble.tracked_song_id = Some("s1".to_string());
     app.settings.lyrics_mode = LyricsMode::On;
     app.settings.lyrics_backdrop_blur = LyricsBackdropBlur::Medium;
     let sharp = iced::widget::image::Handle::from_rgba(1, 1, vec![9, 9, 9, 255]);
@@ -1599,7 +1635,7 @@ fn a_sheet_landing_mid_track_starts_its_clock_at_the_transport() {
     // rather than from zero, so the first word lit is the right one.
     let mut app = test_app();
     app.settings.lyrics_mode = LyricsMode::On;
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
     app.playback.position = 61;
     let epoch = app.lyrics.load_epoch.current();
     let _ = app.handle_lyrics_loader(LyricsLoaderMessage::Loaded {
@@ -1619,7 +1655,7 @@ fn auto_app(song_id: &str) -> crate::Nokkvi {
     let mut app = test_app();
     app.settings.lyrics_mode = LyricsMode::Auto;
     app.current_view = crate::View::Queue;
-    app.scrobble.current_song_id = Some(song_id.to_string());
+    app.scrobble.tracked_song_id = Some(song_id.to_string());
     app.playback.playing = true;
     app
 }
@@ -1880,6 +1916,31 @@ fn a_settings_load_sets_the_alignment_the_lyrics_layer_draws_with() {
             app.queue_lyrics_panel_data().expect("layer up").align,
             align
         );
+    }
+}
+
+/// The Lyrics: Text Size and Lyrics: Other Lines rows (and a config.toml
+/// edit) land through a settings load; the layer every lyrics surface draws
+/// carries both from the next frame.
+#[test]
+fn a_settings_load_sets_the_text_size_and_fade_the_lyrics_layer_draws_with() {
+    let _guard = crate::theme::THEME_MODE_LOCK.lock();
+    let mut app = test_app();
+    seed_matched(&mut app, "song_1", timed_doc(&[1_000]));
+    app.playback.playing = true;
+
+    for (size, fade) in [
+        (2.0, LyricsOtherLines::Faint),
+        (0.5, LyricsOtherLines::Bright),
+        (1.0, LyricsOtherLines::Normal),
+    ] {
+        let mut settings = app.settings.clone();
+        settings.lyrics_text_size = size;
+        settings.lyrics_other_lines = fade;
+        let _ = app.handle_player_settings_loaded(settings);
+        let layer = app.queue_lyrics_panel_data().expect("layer up");
+        assert_eq!(layer.text_size, size);
+        assert_eq!(layer.other_lines, fade);
     }
 }
 

@@ -11,7 +11,7 @@ use nokkvi_data::types::toast::ToastLevel;
 
 use crate::{
     Message,
-    test_helpers::test_app,
+    test_helpers::{home_app, test_app},
     views::{self, playlists::PlaylistContextEntry},
 };
 
@@ -434,8 +434,8 @@ fn seed_expanded_playlist(app: &mut crate::Nokkvi, smart: bool) {
     ];
 }
 
-/// Child AddToPlaylist resolves the batch and returns AddBatchToPlaylist —
-/// the arm that shipped as a rendered no-op before M2.
+/// Child AddToPlaylist resolves the batch and returns the add-to-playlist
+/// row action — the arm that shipped as a rendered no-op before M2.
 #[test]
 fn child_add_to_playlist_returns_batch_action() {
     let mut app = test_app();
@@ -449,10 +449,10 @@ fn child_add_to_playlist_returns_batch_action() {
     );
 
     match action {
-        views::PlaylistsAction::AddBatchToPlaylist(payload) => {
+        views::PlaylistsAction::Row(views::RowAction::AddToPlaylist(payload)) => {
             assert_eq!(payload.items.len(), 1, "one clicked child → one batch item");
         }
-        other => panic!("expected AddBatchToPlaylist, got {other:?}"),
+        other => panic!("expected an add-to-playlist row action, got {other:?}"),
     }
 }
 
@@ -629,13 +629,6 @@ fn conflict(song_ids: &[&str], present: &[&str]) -> Message {
         song_ids: song_ids.iter().map(|id| (*id).to_string()).collect(),
         present: present.iter().map(|id| (*id).to_string()).collect(),
     }
-}
-
-/// A logged-in app (the add-conflict arrives from a live session).
-fn home_app() -> crate::Nokkvi {
-    let mut app = test_app();
-    app.screen = crate::Screen::Home;
-    app
 }
 
 #[test]

@@ -68,6 +68,33 @@ pub enum LibraryContextEntry {
     AddAllFoundToPlaylist,
 }
 
+impl LibraryContextEntry {
+    /// Whether the entry acts on the selection the clicked row belongs to
+    /// (else on the clicked row alone). The selection is read once, and only
+    /// for these: reading it clears it (`SlotListPageState::menu_targets`),
+    /// so a single-row entry leaves the ticks alone.
+    pub(crate) fn takes_selection(self) -> bool {
+        match self {
+            Self::ShufflePlay
+            | Self::InstantMix
+            | Self::AddToQueue
+            | Self::AddToPlaylist
+            | Self::AddToMix => true,
+            Self::Separator
+            | Self::GetInfo
+            | Self::ShowInFolder
+            | Self::FindSimilar
+            | Self::TopSongs
+            | Self::SimilarArtists
+            | Self::RemoveFromPlaylist
+            // The Similar tab's whole-list entries take every result.
+            | Self::ReplaceQueueWithAllFound
+            | Self::AddAllFoundToQueue
+            | Self::AddAllFoundToPlaylist => false,
+        }
+    }
+}
+
 /// Join menu `groups` into one entry list with `separator` between them. A
 /// group left empty (an entry a flag hides) is skipped, so a menu never
 /// starts or ends with a divider and never shows two in a row.
@@ -127,41 +154,37 @@ pub(crate) fn library_entries_with_folder() -> Vec<LibraryContextEntry> {
     ])
 }
 
-/// Context entries for a track row expanded under a playlist parent.
-/// `RemoveFromPlaylist` (destructive, its own last group) is hidden for
-/// smart parents — the server rejects track mutations on smart playlists
-/// (error 50/403), so the entry must never be offered there.
+/// Opens a panel about a song: songs like it, its artist's top songs and
+/// similar artists.
+const SONG_PANELS: &[LibraryContextEntry] = &[
+    LibraryContextEntry::FindSimilar,
+    LibraryContextEntry::TopSongs,
+    LibraryContextEntry::SimilarArtists,
+];
+
+/// About the song row itself.
+const SONG_ABOUT: &[LibraryContextEntry] = &[
+    LibraryContextEntry::GetInfo,
+    LibraryContextEntry::ShowInFolder,
+];
+
+/// Context entries for a track row expanded under a playlist parent: a
+/// song row's, then `RemoveFromPlaylist` (destructive, its own last group),
+/// which is hidden for smart parents — the server rejects track mutations on
+/// smart playlists (error 50/403), so the entry must never be offered there.
 pub(crate) fn playlist_child_entries(parent_is_smart: bool) -> Vec<LibraryContextEntry> {
     let remove: &[LibraryContextEntry] = if parent_is_smart {
         &[]
     } else {
         &[LibraryContextEntry::RemoveFromPlaylist]
     };
-    library_groups(&[
-        PLAYS,
-        ADDS,
-        &[LibraryContextEntry::SimilarArtists],
-        &[LibraryContextEntry::GetInfo],
-        remove,
-    ])
+    library_groups(&[PLAYS, ADDS, SONG_PANELS, SONG_ABOUT, remove])
 }
 
 /// Context entries for a song row (Songs view, and the track rows expanded
-/// under an album). Includes Find Similar + Top Songs.
+/// under an album or a playlist). Includes Find Similar + Top Songs.
 pub(crate) fn song_entries_with_folder() -> Vec<LibraryContextEntry> {
-    library_groups(&[
-        PLAYS,
-        ADDS,
-        &[
-            LibraryContextEntry::FindSimilar,
-            LibraryContextEntry::TopSongs,
-            LibraryContextEntry::SimilarArtists,
-        ],
-        &[
-            LibraryContextEntry::GetInfo,
-            LibraryContextEntry::ShowInFolder,
-        ],
-    ])
+    library_groups(&[PLAYS, ADDS, SONG_PANELS, SONG_ABOUT])
 }
 
 /// Context entries for an artist row (includes Find Similar + Top Songs;
@@ -347,6 +370,35 @@ pub(crate) fn strip_entries(has_local_path: bool) -> Vec<StripContextEntry> {
     )
 }
 
+/// One row of a strip menu: an action on the playing song, or, on the
+/// Metadata Strip pane's menu only, a row of the pane's settings.
+#[derive(Debug, Clone)]
+pub(crate) enum StripMenuRow<Message> {
+    Action(StripContextEntry),
+    Setting(PanelMenuEntry<Message>),
+}
+
+/// The rows of a strip menu: the playing song's actions (none while a
+/// station plays), then `settings`, the groups of the pane's settings. The
+/// strip on a bar and the Track Info panel pass no settings.
+pub(crate) fn strip_menu_rows<Message>(
+    is_radio: bool,
+    has_local_path: bool,
+    settings: Vec<Vec<PanelMenuEntry<Message>>>,
+) -> Vec<StripMenuRow<Message>> {
+    let actions = if is_radio {
+        Vec::new()
+    } else {
+        strip_entries(has_local_path)
+    };
+    let settings = join_panel_groups_under(!actions.is_empty(), settings);
+    actions
+        .into_iter()
+        .map(StripMenuRow::Action)
+        .chain(settings.into_iter().map(StripMenuRow::Setting))
+        .collect()
+}
+
 /// Render a strip context menu entry.
 /// `is_starred`: whether the currently playing track is starred.
 pub(crate) fn strip_entry_view<'a, Message: Clone + 'a>(
@@ -508,6 +560,42 @@ pub(crate) struct PanelMenuEntry<Message> {
     pub icon: &'static str,
     pub label: &'static str,
     pub message: Message,
+    /// What the row leads with: its icon, or a choice's check box.
+    pub mark: PanelMenuMark,
+    /// What is drawn above the row: nothing, or the start of a group.
+    pub lead: PanelMenuLead,
+}
+
+/// What a panel-menu row leads with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PanelMenuMark {
+    /// The entry's icon: an action.
+    Icon,
+    /// A check box: one of a set of choices, ticked on the one in force, or
+    /// an on/off setting, ticked while it is on.
+    Choice(bool),
+}
+
+/// What a panel-menu row has above it. The panel menus read as groups like
+/// the row menus do: a divider between groups, and a title over a group of
+/// choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PanelMenuLead {
+    None,
+    /// A divider: the row starts a group.
+    Divider,
+    /// A divider and the group's title.
+    Title(&'static str),
+    /// The group's title alone: a titled group that opens the menu has
+    /// nothing above it to divide from.
+    Heading(&'static str),
+    /// The menu's own title alone ([`with_menu_title`]) over a row that
+    /// opens no titled group. Drawn as a title, not a group's heading.
+    MenuTitle(&'static str),
+    /// The menu's own title, then a divider and the group's title: a menu
+    /// that names what it is about ([`with_menu_title`]) and opens on a
+    /// titled group.
+    Headings(&'static str, &'static str),
 }
 
 impl<Message> PanelMenuEntry<Message> {
@@ -517,6 +605,8 @@ impl<Message> PanelMenuEntry<Message> {
             icon: "assets/icons/refresh-cw.svg",
             label: "Refresh Artwork",
             message,
+            mark: PanelMenuMark::Icon,
+            lead: PanelMenuLead::None,
         }
     }
 
@@ -526,6 +616,8 @@ impl<Message> PanelMenuEntry<Message> {
             icon: "assets/icons/folder-open.svg",
             label: "Set Custom Artwork…",
             message,
+            mark: PanelMenuMark::Icon,
+            lead: PanelMenuLead::None,
         }
     }
 
@@ -536,6 +628,8 @@ impl<Message> PanelMenuEntry<Message> {
             icon: "assets/icons/maximize-2.svg",
             label: "Enter Theater Mode",
             message,
+            mark: PanelMenuMark::Icon,
+            lead: PanelMenuLead::None,
         }
     }
 
@@ -546,7 +640,64 @@ impl<Message> PanelMenuEntry<Message> {
             icon: "assets/icons/minimize-2.svg",
             label: "Exit Theater Mode",
             message,
+            mark: PanelMenuMark::Icon,
+            lead: PanelMenuLead::None,
         }
+    }
+
+    /// One choice of the Cover Pane Fit setting, on the menu of a pane that
+    /// shows the cover; `active` ticks the one in force.
+    pub(crate) fn cover_fit(
+        fit: nokkvi_data::types::player_settings::CoverPaneFit,
+        active: bool,
+        message: Message,
+    ) -> Self {
+        use nokkvi_data::types::player_settings::CoverPaneFit;
+        Self {
+            // A choice draws its check box; the icon is unused.
+            icon: super::checkbox_glyph::CHECK_SVG_PATH,
+            label: match fit {
+                CoverPaneFit::Native => "Native Shape",
+                CoverPaneFit::Crop => "Crop to Fill",
+                CoverPaneFit::Stretch => "Stretch to Fill",
+            },
+            message,
+            mark: PanelMenuMark::Choice(active),
+            lead: PanelMenuLead::None,
+        }
+    }
+
+    /// A check-box row: one choice of a setting (`checked` on the one in
+    /// force) or an on/off setting (`checked` while it is on). `label` is
+    /// the Settings row's own word for it.
+    pub(crate) fn check(label: &'static str, checked: bool, message: Message) -> Self {
+        Self {
+            // A check row draws its check box; the icon is unused.
+            icon: super::checkbox_glyph::CHECK_SVG_PATH,
+            label,
+            message,
+            mark: PanelMenuMark::Choice(checked),
+            lead: PanelMenuLead::None,
+        }
+    }
+
+    /// "Reset to Defaults": put every setting the menu lists back to its
+    /// default.
+    pub(crate) fn reset_to_defaults(message: Message) -> Self {
+        Self {
+            icon: "assets/icons/rotate-ccw.svg",
+            label: "Reset to Defaults",
+            message,
+            mark: PanelMenuMark::Icon,
+            lead: PanelMenuLead::None,
+        }
+    }
+
+    /// This entry as the first of a titled group of choices.
+    #[must_use]
+    pub(crate) fn starts_titled_group(mut self, title: &'static str) -> Self {
+        self.lead = PanelMenuLead::Title(title);
+        self
     }
 
     /// "Reset Artwork" — delete the custom image so the automatic art returns.
@@ -555,6 +706,8 @@ impl<Message> PanelMenuEntry<Message> {
             icon: "assets/icons/rotate-ccw.svg",
             label: "Reset Artwork",
             message,
+            mark: PanelMenuMark::Icon,
+            lead: PanelMenuLead::None,
         }
     }
 
@@ -564,6 +717,8 @@ impl<Message> PanelMenuEntry<Message> {
             icon: "assets/icons/skip-forward.svg",
             label: "Next Preset",
             message,
+            mark: PanelMenuMark::Icon,
+            lead: PanelMenuLead::None,
         }
     }
 
@@ -573,6 +728,8 @@ impl<Message> PanelMenuEntry<Message> {
             icon: "assets/icons/list.svg",
             label: "Choose Preset…",
             message,
+            mark: PanelMenuMark::Icon,
+            lead: PanelMenuLead::None,
         }
     }
 
@@ -582,6 +739,8 @@ impl<Message> PanelMenuEntry<Message> {
             icon: "assets/icons/skip-back.svg",
             label: "Previous Preset",
             message,
+            mark: PanelMenuMark::Icon,
+            lead: PanelMenuLead::None,
         }
     }
 
@@ -596,6 +755,8 @@ impl<Message> PanelMenuEntry<Message> {
             icon,
             label,
             message,
+            mark: PanelMenuMark::Icon,
+            lead: PanelMenuLead::None,
         }
     }
 
@@ -609,6 +770,8 @@ impl<Message> PanelMenuEntry<Message> {
                 "Favorite Preset"
             },
             message,
+            mark: PanelMenuMark::Icon,
+            lead: PanelMenuLead::None,
         }
     }
 
@@ -618,6 +781,21 @@ impl<Message> PanelMenuEntry<Message> {
             icon: "assets/icons/eye-off.svg",
             label: "Never Show This Preset",
             message,
+            mark: PanelMenuMark::Icon,
+            lead: PanelMenuLead::None,
+        }
+    }
+
+    /// The same row sending `f` of its message: a view's panel entry as a
+    /// row of the root's menu (the pane layout's Browsing Art pane lists the
+    /// followed view's entries in its own menu).
+    pub(crate) fn map<B>(self, f: impl FnOnce(Message) -> B) -> PanelMenuEntry<B> {
+        PanelMenuEntry {
+            icon: self.icon,
+            label: self.label,
+            message: f(self.message),
+            mark: self.mark,
+            lead: self.lead,
         }
     }
 
@@ -627,8 +805,100 @@ impl<Message> PanelMenuEntry<Message> {
     where
         Message: Clone + 'a,
     {
-        menu_button(Some(self.icon), self.label, self.message)
+        let row = match self.mark {
+            PanelMenuMark::Icon => menu_button(Some(self.icon), self.label, self.message),
+            PanelMenuMark::Choice(checked) => menu_choice(self.label, checked, self.message),
+        };
+        match self.lead {
+            PanelMenuLead::None => row,
+            PanelMenuLead::Divider => column![menu_separator(), row].boxed(),
+            PanelMenuLead::Title(title) => {
+                column![menu_separator(), menu_group_title(title), row].boxed()
+            }
+            PanelMenuLead::Heading(title) => column![menu_group_title(title), row].boxed(),
+            PanelMenuLead::MenuTitle(title) => column![menu_title(title), row].boxed(),
+            PanelMenuLead::Headings(menu, group) => column![
+                menu_title(menu),
+                menu_separator(),
+                menu_group_title(group),
+                row
+            ]
+            .boxed(),
+        }
     }
+}
+
+/// `entries`, a joined panel menu, under `title`: a title over the first
+/// row, naming what the menu is about (the Browsing Art pane's says what it
+/// follows right now). The first row keeps its group's title under it,
+/// divided from the menu's; the menu's title is drawn brighter and bolder
+/// ([`menu_title`]) so the two never read as two headings in a row. No
+/// rows, no title.
+pub(crate) fn with_menu_title<Message>(
+    title: &'static str,
+    mut entries: Vec<PanelMenuEntry<Message>>,
+) -> Vec<PanelMenuEntry<Message>> {
+    if let Some(first) = entries.first_mut() {
+        first.lead = match first.lead {
+            PanelMenuLead::None | PanelMenuLead::Divider | PanelMenuLead::MenuTitle(_) => {
+                PanelMenuLead::MenuTitle(title)
+            }
+            PanelMenuLead::Title(group)
+            | PanelMenuLead::Heading(group)
+            | PanelMenuLead::Headings(_, group) => PanelMenuLead::Headings(title, group),
+        };
+    }
+    entries
+}
+
+/// Join panel-menu `groups` into one entry list, a divider above the first
+/// entry of every group but the first. An empty group is skipped, and a
+/// group whose first entry already carries a title keeps it (the title draws
+/// the divider; a titled group that opens the menu keeps the title alone).
+pub(crate) fn join_panel_groups<Message>(
+    groups: Vec<Vec<PanelMenuEntry<Message>>>,
+) -> Vec<PanelMenuEntry<Message>> {
+    join_panel_groups_under(false, groups)
+}
+
+/// [`join_panel_groups`] for groups that go under other rows of a menu
+/// (`rows_above`: the strip's song actions over the Metadata Strip pane's
+/// settings), so the first group is divided from them too.
+pub(crate) fn join_panel_groups_under<Message>(
+    rows_above: bool,
+    groups: Vec<Vec<PanelMenuEntry<Message>>>,
+) -> Vec<PanelMenuEntry<Message>> {
+    let mut entries: Vec<PanelMenuEntry<Message>> = Vec::new();
+    for group in groups {
+        let first_of_menu = !rows_above && entries.is_empty();
+        for (index, mut entry) in group.into_iter().enumerate() {
+            if index == 0 {
+                entry.lead = match (first_of_menu, entry.lead) {
+                    // The menu's first row has nothing above it to divide from.
+                    (true, PanelMenuLead::None | PanelMenuLead::Divider) => PanelMenuLead::None,
+                    (true, PanelMenuLead::Title(title) | PanelMenuLead::Heading(title)) => {
+                        PanelMenuLead::Heading(title)
+                    }
+                    // A menu's title stays on the menu's first row only.
+                    (true, lead @ (PanelMenuLead::Headings(..) | PanelMenuLead::MenuTitle(_))) => {
+                        lead
+                    }
+                    (
+                        false,
+                        PanelMenuLead::None | PanelMenuLead::Divider | PanelMenuLead::MenuTitle(_),
+                    ) => PanelMenuLead::Divider,
+                    (
+                        false,
+                        PanelMenuLead::Title(title)
+                        | PanelMenuLead::Heading(title)
+                        | PanelMenuLead::Headings(_, title),
+                    ) => PanelMenuLead::Title(title),
+                };
+            }
+            entries.push(entry);
+        }
+    }
+    entries
 }
 
 /// The MilkDrop rows appended to the Queue and Theater panel menus, in menu
@@ -745,6 +1015,7 @@ pub(crate) fn context_menu<'a, T, Message>(
         is_open,
         open_position,
         menu: None,
+        inner_first: false,
     }
 }
 
@@ -845,19 +1116,61 @@ pub(crate) fn wrap_strip_context_menu<'a, Message: Clone + 'a>(
     on_action: fn(StripContextEntry) -> Message,
     on_set_open_menu: fn(Option<crate::app_message::OpenMenu>) -> Message,
 ) -> Element<'a, Message> {
-    if is_radio {
+    wrap_strip_context_menu_as(
+        crate::app_message::ContextMenuId::Strip,
+        base,
+        is_radio,
+        has_local_path,
+        is_starred,
+        open_state,
+        on_action,
+        on_set_open_menu,
+        Vec::new(),
+    )
+}
+
+/// [`wrap_strip_context_menu`] under a menu id of the caller's: a second
+/// surface that shows the playing track (the pane layout's Track Info
+/// panel) can be on screen beside the strip, and two menus under one id
+/// would both open on one right-click.
+///
+/// `settings` are the groups of settings the surface's own menu lists under
+/// the song's actions (the Metadata Strip pane; empty elsewhere). A surface
+/// that lists some keeps its menu while a station plays, with the settings
+/// alone.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the strip menu's inputs plus the id and the pane's settings; a struct would only \
+              rename the list"
+)]
+pub(crate) fn wrap_strip_context_menu_as<'a, Message: Clone + 'a>(
+    id: crate::app_message::ContextMenuId,
+    base: Element<'a, Message>,
+    is_radio: bool,
+    has_local_path: bool,
+    is_starred: bool,
+    open_state: (bool, Option<Point>),
+    on_action: fn(StripContextEntry) -> Message,
+    on_set_open_menu: fn(Option<crate::app_message::OpenMenu>) -> Message,
+    settings: Vec<Vec<PanelMenuEntry<Message>>>,
+) -> Element<'a, Message> {
+    let rows = strip_menu_rows(is_radio, has_local_path, settings);
+    if rows.is_empty() {
         return base;
     }
     let (is_open, position) = open_state;
     context_menu(
         base,
-        strip_entries(has_local_path),
-        move |entry, length| strip_entry_view(entry, length, is_starred, on_action),
+        rows,
+        move |row, length| match row {
+            StripMenuRow::Action(entry) => strip_entry_view(entry, length, is_starred, on_action),
+            StripMenuRow::Setting(entry) => entry.view(),
+        },
         is_open,
         position,
         move |position| match position {
             Some(p) => on_set_open_menu(Some(crate::app_message::OpenMenu::Context {
-                id: crate::app_message::ContextMenuId::Strip,
+                id: id.clone(),
                 position: p,
             })),
             None => on_set_open_menu(None),
@@ -885,6 +1198,20 @@ pub(crate) struct ContextMenu<'a, T, Message> {
     open_position: Option<Point>,
     /// Cached menu element, rebuilt when opening.
     menu: Option<Element<'a, Message>>,
+    /// Set by [`Self::inner_menus_first`].
+    inner_first: bool,
+}
+
+impl<T, Message> ContextMenu<'_, T, Message> {
+    /// Let a right press reach the base first, and open this menu only when
+    /// nothing in the base took it. For a menu around a surface that holds
+    /// menus of its own (the player bar's, around a metadata strip with its
+    /// song menu): by default this widget takes the press before its base
+    /// sees it, so the inner menu would never open.
+    pub(crate) fn inner_menus_first(mut self) -> Self {
+        self.inner_first = true;
+        self
+    }
 }
 
 /// Tree-state. Open/closed and position both live on the parent now; only the
@@ -892,12 +1219,18 @@ pub(crate) struct ContextMenu<'a, T, Message> {
 #[derive(Debug)]
 struct State {
     menu_tree: widget::Tree,
+    /// The last press on the open menu was taken by its content: a row's
+    /// button, or the scrollbar of a menu taller than the window. A release
+    /// the content does not take after one is the scrollbar's (a row's button
+    /// takes the release of its own press), and leaves the menu open.
+    press_taken: bool,
 }
 
 impl State {
     fn new() -> Self {
         Self {
             menu_tree: widget::Tree::empty(),
+            press_taken: false,
         }
     }
 }
@@ -969,14 +1302,37 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        // Around a surface with menus of its own: the base sees the press
+        // first, and this menu opens only when nothing in it took the press.
+        let right_press = matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
+        );
+        if self.inner_first && right_press {
+            self.base.update(
+                &mut tree.children[0],
+                event,
+                layout,
+                cursor,
+                renderer,
+                shell,
+                viewport,
+            );
+            if !shell.is_event_captured()
+                && let Some(cursor_pos) = cursor.position_over(layout.bounds())
+            {
+                let position = Point::new(cursor_pos.x + 5.0, cursor_pos.y + 5.0);
+                shell.publish((self.on_open_change)(Some(position)));
+                shell.request_redraw();
+                shell.capture_event();
+            }
+            return;
+        }
+
         // Intercept right-click on our bounds to request open at the cursor
         // position. If a different context menu was already open elsewhere,
         // the parent's `SetOpenMenu` handler replaces it atomically.
-        if matches!(
-            event,
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
-        ) && let Some(cursor_pos) = cursor.position_over(layout.bounds())
-        {
+        if right_press && let Some(cursor_pos) = cursor.position_over(layout.bounds()) {
             let position = Point::new(cursor_pos.x + 5.0, cursor_pos.y + 5.0);
             shell.publish((self.on_open_change)(Some(position)));
             shell.request_redraw();
@@ -1066,14 +1422,32 @@ where
     T: Clone + 'a,
     Message: 'a,
 {
-    // Shared menu-panel chrome — see `widgets::menu_chrome`.
-    container(column(
-        entries.iter().cloned().map(|e| entry_view(e, Length::Fill)),
-    ))
+    use iced::widget::scrollable::{self, Scrollbar};
+
+    // Shared menu-panel chrome — see `widgets::menu_chrome`. The rows scroll
+    // where the menu is taller than the window ([`MenuOverlay::new`] caps its
+    // height); a menu that fits lays out exactly as the bare rows, and draws
+    // no scrollbar.
+    container(
+        iced::widget::scrollable(column(
+            entries.iter().cloned().map(|e| entry_view(e, Length::Fill)),
+        ))
+        .direction(scrollable::Direction::Vertical(
+            Scrollbar::new()
+                .width(MENU_SCROLLBAR_WIDTH)
+                .scroller_width(MENU_SCROLLBAR_WIDTH)
+                .margin(0),
+        ))
+        .style(theme::settings_scrollable_style),
+    )
     .padding(4)
     .style(super::menu_chrome::container_style)
     .boxed()
 }
+
+/// The scrollbar of a menu taller than the window: thin, over the rows'
+/// right padding (the rows keep their width).
+const MENU_SCROLLBAR_WIDTH: f32 = 3.0;
 
 #[expect(
     clippy::too_many_arguments,
@@ -1134,7 +1508,10 @@ struct MenuOverlay<'a, 'b, Message> {
 
 impl<'a, 'b, Message> MenuOverlay<'a, 'b, Message> {
     /// Lays the menu out at `position` (window coordinates), clamped inside
-    /// the `window` with a small inset.
+    /// the `window` with a small inset. A menu taller than that inset is cut
+    /// to it and its rows scroll ([`build_menu_element`]): laid out against
+    /// the whole window, the player bar's menu ran past a 712 px window's
+    /// bottom edge and its last row (Reset to Defaults) was out of reach.
     fn new(
         menu: &'b mut Element<'a, Message>,
         state: &'b mut State,
@@ -1143,18 +1520,21 @@ impl<'a, 'b, Message> MenuOverlay<'a, 'b, Message> {
         renderer: &iced::Renderer,
         window: Size,
     ) -> Self {
-        let limits = layout::Limits::new(Size::ZERO, window)
+        let padding = 5.0;
+        let viewport = Rectangle::new(
+            Point::new(padding, padding),
+            Size::new(
+                (window.width - 2.0 * padding).max(0.0),
+                (window.height - 2.0 * padding).max(0.0),
+            ),
+        );
+        let limits = layout::Limits::new(Size::ZERO, viewport.size())
             .width(Length::Shrink)
             .height(Length::Shrink);
 
         menu.layout(&mut state.menu_tree, renderer, &limits);
         let menu_size = state.menu_tree.size;
 
-        let padding = 5.0;
-        let viewport = Rectangle::new(
-            Point::new(padding, padding),
-            Size::new(window.width - 2.0 * padding, window.height - 2.0 * padding),
-        );
         let mut menu_bounds = Rectangle::new(position, menu_size);
 
         // Clamp to viewport
@@ -1203,6 +1583,7 @@ impl<Message> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOverlay<'
         }
 
         // Delegate to the menu content (buttons handle their own clicks)
+        let captured = shell.is_event_captured();
         self.menu.update(
             &mut self.state.menu_tree,
             event,
@@ -1212,16 +1593,25 @@ impl<Message> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOverlay<'
             shell,
             &menu_layout.bounds(),
         );
+        let taken = !captured && shell.is_event_captured();
 
-        // Close menu after a button click inside it.
+        if menu_dismiss::press_began(event) && cursor_over.is_some() {
+            self.state.press_taken = taken;
+        }
+
+        // Close menu after a click inside it, a row's or its ground's.
         // Must use ButtonReleased (not ButtonPressed) because iced buttons
         // fire on_press during the release event. Closing on press would
-        // destroy the overlay before the button can emit its message.
+        // destroy the overlay before the button can emit its message. The
+        // scrollbar's press and release (a drag of the scroller, a click on
+        // its rail) leave it open: its release closed the menu, so only the
+        // wheel scrolled a menu taller than the window.
         if matches!(
             event,
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
                 | Event::Touch(touch::Event::FingerLifted { .. })
         ) && cursor_over.is_some()
+            && !(std::mem::take(&mut self.state.press_taken) && !taken)
         {
             shell.publish((self.on_open_change)(None));
             shell.request_redraw();
@@ -1341,6 +1731,103 @@ pub(crate) fn menu_button<'a, Message: Clone + 'a>(
             },
             ..Default::default()
         }
+    })
+    .boxed()
+}
+
+/// Render one of a set of choices: the menus' check box (ticked on the
+/// choice in force) where an action has its icon, the label on the same
+/// column as the actions' labels.
+pub(crate) fn menu_choice<'a, Message: Clone + 'a>(
+    label: &str,
+    checked: bool,
+    message: Message,
+) -> Element<'a, Message> {
+    use super::checkbox_glyph::GLYPH_SIZE;
+    // The box is wider than an icon and centred on the icons' column: half
+    // the difference comes off each side, so the labels share one column.
+    let inset = (GLYPH_SIZE - MENU_ICON_SIZE) / 2.0;
+    let gap = 8.0 - inset;
+    let content = row![
+        super::checkbox_glyph::element::<Message>(checked),
+        text(label.to_string())
+            .size(MENU_TEXT_SIZE)
+            .font(theme::ui_font())
+            .color(theme::fg0()),
+    ]
+    .spacing(gap)
+    .align_y(iced::Alignment::Center);
+
+    button(
+        container(content)
+            .width(Length::Fill)
+            .padding(iced::Padding {
+                left: 8.0 - inset,
+                right: 16.0,
+                top: 0.0,
+                bottom: 0.0,
+            }),
+    )
+    .on_press(message)
+    .padding(iced::Padding {
+        top: 4.0,
+        bottom: 4.0,
+        left: 0.0,
+        right: 0.0,
+    })
+    .width(Length::Fixed(MENU_MIN_WIDTH))
+    .style(move |_theme, status| {
+        let bg = match status {
+            button::Status::Hovered | button::Status::Pressed => Some(theme::bg2().into()),
+            _ => None,
+        };
+        button::Style {
+            background: bg,
+            text_color: theme::fg0(),
+            border: iced::Border {
+                radius: theme::ui_radius_xs(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    })
+    .boxed()
+}
+
+/// The title of a whole menu, naming what it is about: in the rows' own
+/// colour and bold, so it reads apart from a group's dim title
+/// ([`menu_group_title`]) that may sit under it.
+pub(crate) fn menu_title<'a, Message: 'a>(title: &str) -> Element<'a, Message> {
+    container(
+        text(title.to_string())
+            .size(MENU_TEXT_SIZE - 1.0)
+            .font(theme::weighted_ui_font(iced::font::Weight::Bold))
+            .color(theme::fg0()),
+    )
+    .width(Length::Fixed(MENU_MIN_WIDTH))
+    .padding(iced::Padding {
+        left: 8.0,
+        right: 16.0,
+        top: 5.0,
+        bottom: 3.0,
+    })
+    .boxed()
+}
+
+/// The title over a group of choices: small and dim, on the labels' column.
+pub(crate) fn menu_group_title<'a, Message: 'a>(title: &str) -> Element<'a, Message> {
+    container(
+        text(title.to_string())
+            .size(MENU_TEXT_SIZE - 2.0)
+            .font(theme::weighted_ui_font(iced::font::Weight::Medium))
+            .color(theme::fg3()),
+    )
+    .width(Length::Fixed(MENU_MIN_WIDTH))
+    .padding(iced::Padding {
+        left: 8.0,
+        right: 16.0,
+        top: 5.0,
+        bottom: 2.0,
     })
     .boxed()
 }
@@ -1526,6 +2013,340 @@ mod tests {
                 assert_eq!(position, pt);
             }
             other => panic!("unexpected payload: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn panel_menu_groups_are_divided_and_the_first_row_is_not() {
+        use nokkvi_data::types::player_settings::CoverPaneFit;
+        let groups = vec![
+            vec![
+                PanelMenuEntry::enter_theater(1),
+                PanelMenuEntry::refresh_artwork(2),
+            ],
+            // An empty group leaves no divider behind.
+            Vec::new(),
+            vec![
+                PanelMenuEntry::cover_fit(CoverPaneFit::Native, true, 3)
+                    .starts_titled_group("Cover Fit"),
+                PanelMenuEntry::cover_fit(CoverPaneFit::Crop, false, 4),
+            ],
+            vec![PanelMenuEntry::next_preset(5)],
+        ];
+
+        let entries = join_panel_groups(groups);
+
+        let leads: Vec<PanelMenuLead> = entries.iter().map(|entry| entry.lead).collect();
+        assert_eq!(
+            leads,
+            [
+                PanelMenuLead::None,
+                PanelMenuLead::None,
+                PanelMenuLead::Title("Cover Fit"),
+                PanelMenuLead::None,
+                PanelMenuLead::Divider,
+            ]
+        );
+        assert_eq!(entries[2].mark, PanelMenuMark::Choice(true));
+        assert_eq!(entries[3].mark, PanelMenuMark::Choice(false));
+        assert_eq!(entries[0].mark, PanelMenuMark::Icon);
+
+        // A titled group that opens the menu has nothing above it to divide
+        // from, and keeps its title.
+        let alone = || {
+            vec![vec![
+                PanelMenuEntry::cover_fit(CoverPaneFit::Native, true, 1)
+                    .starts_titled_group("Cover Fit"),
+            ]]
+        };
+        assert_eq!(
+            join_panel_groups(alone())[0].lead,
+            PanelMenuLead::Heading("Cover Fit")
+        );
+        // Under other rows of a menu, the first group is divided from them.
+        assert_eq!(
+            join_panel_groups_under(true, alone())[0].lead,
+            PanelMenuLead::Title("Cover Fit")
+        );
+        assert_eq!(
+            join_panel_groups_under(true, vec![vec![PanelMenuEntry::next_preset(1)]])[0].lead,
+            PanelMenuLead::Divider
+        );
+    }
+
+    #[test]
+    fn a_menu_title_heads_the_first_row_and_keeps_its_groups_title() {
+        use nokkvi_data::types::player_settings::CoverPaneFit;
+        // Over an action, the menu's title alone.
+        let actions = join_panel_groups(vec![vec![
+            PanelMenuEntry::refresh_artwork(1),
+            PanelMenuEntry::enter_theater(2),
+        ]]);
+        let titled = with_menu_title("Album", actions);
+        assert_eq!(titled[0].lead, PanelMenuLead::MenuTitle("Album"));
+        assert_eq!(titled[1].lead, PanelMenuLead::None);
+
+        // Over a titled group, both titles, the group's under a divider.
+        let fit = join_panel_groups(vec![vec![
+            PanelMenuEntry::cover_fit(CoverPaneFit::Native, true, 1)
+                .starts_titled_group("Cover Fit"),
+        ]]);
+        let titled = with_menu_title("Artist", fit);
+        assert_eq!(
+            titled[0].lead,
+            PanelMenuLead::Headings("Artist", "Cover Fit")
+        );
+        // A titled menu joined under other groups keeps only its group's.
+        assert_eq!(
+            join_panel_groups(vec![vec![PanelMenuEntry::next_preset(0)], titled])[1].lead,
+            PanelMenuLead::Title("Cover Fit")
+        );
+
+        // A menu titled over an action, joined under other groups, keeps
+        // only the divider.
+        let actions = with_menu_title(
+            "Album",
+            join_panel_groups(vec![vec![PanelMenuEntry::refresh_artwork(1)]]),
+        );
+        assert_eq!(
+            join_panel_groups(vec![vec![PanelMenuEntry::next_preset(0)], actions])[1].lead,
+            PanelMenuLead::Divider
+        );
+
+        // No rows, no title.
+        assert!(with_menu_title::<i32>("Album", Vec::new()).is_empty());
+    }
+
+    /// The menu overlay on the software renderer (tiny-skia, no GPU), as the
+    /// window lays it out.
+    mod fit {
+        use iced::{
+            advanced::{
+                renderer::{Headless, Settings},
+                shell::{Bus, Waker},
+            },
+            time::{Duration, Instant},
+            window,
+        };
+
+        use super::super::*;
+
+        /// What the overlay's own close request sends here.
+        const CLOSE: usize = usize::MAX;
+
+        async fn software_renderer() -> iced::Renderer {
+            <iced::Renderer as Headless>::new(Settings::default(), Some("tiny-skia"))
+                .await
+                .expect("the software renderer needs no GPU")
+        }
+
+        fn row_view(row: usize, _: Length) -> Element<'static, usize> {
+            menu_button(None, &format!("Row {row}"), row)
+        }
+
+        /// A menu of `rows` rows, its tree diffed as `build_overlay` diffs it.
+        fn menu_of(rows: usize) -> (Element<'static, usize>, State) {
+            let rows: Vec<usize> = (0..rows).collect();
+            let mut menu = build_menu_element(&rows, &row_view);
+            let mut state = State::new();
+            state.menu_tree.diff(&mut menu);
+            (menu, state)
+        }
+
+        /// The rows a menu picks from `event` at `at` (its close request left out).
+        fn send(
+            overlay: &mut MenuOverlay<'_, '_, usize>,
+            renderer: &iced::Renderer,
+            event: &Event,
+            at: Point,
+        ) -> Vec<usize> {
+            static HEADLESS: window::Headless = window::Headless;
+            let mut bus = Bus::new();
+            let mut shell = Shell::new(&HEADLESS, Waker::noop(), &mut bus);
+            overlay::Overlay::update(
+                overlay,
+                event,
+                mouse::Cursor::Available(at),
+                renderer,
+                &mut shell,
+            );
+            bus.drain()
+                .map(|(row, _)| row)
+                .filter(|row| *row != CLOSE)
+                .collect()
+        }
+
+        /// Everything the overlay sends for `event` at `at`, its close
+        /// request ([`CLOSE`]) included.
+        fn send_all(
+            overlay: &mut MenuOverlay<'_, '_, usize>,
+            renderer: &iced::Renderer,
+            event: &Event,
+            at: Point,
+        ) -> Vec<usize> {
+            static HEADLESS: window::Headless = window::Headless;
+            let mut bus = Bus::new();
+            let mut shell = Shell::new(&HEADLESS, Waker::noop(), &mut bus);
+            overlay::Overlay::update(
+                overlay,
+                event,
+                mouse::Cursor::Available(at),
+                renderer,
+                &mut shell,
+            );
+            bus.drain().map(|(row, _)| row).collect()
+        }
+
+        fn click(
+            overlay: &mut MenuOverlay<'_, '_, usize>,
+            renderer: &iced::Renderer,
+            at: Point,
+        ) -> Vec<usize> {
+            let mut picked = send(
+                overlay,
+                renderer,
+                &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                at,
+            );
+            picked.extend(send(
+                overlay,
+                renderer,
+                &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                at,
+            ));
+            picked
+        }
+
+        /// A menu taller than the window (the player bar's settings menu ran
+        /// past a 712 px window's bottom edge at 125 % Interface Scale and
+        /// lost Reset to Defaults) fits inside the window's inset and scrolls:
+        /// the wheel brings its last row into reach.
+        #[tokio::test]
+        async fn a_menu_taller_than_the_window_fits_in_it_and_scrolls() {
+            let renderer = software_renderer().await;
+            let (mut menu, mut state) = menu_of(20);
+            let window = Size::new(400.0, 300.0);
+            let close = |_: Option<Point>| CLOSE;
+            let mut overlay = MenuOverlay::new(
+                &mut menu,
+                &mut state,
+                &close,
+                Point::new(20.0, 40.0),
+                &renderer,
+                window,
+            );
+            let bounds = overlay.layout.bounds();
+            assert!(
+                bounds.y >= 0.0 && bounds.y + bounds.height <= window.height,
+                "{bounds:?} in a {window:?} window"
+            );
+            let bottom = Point::new(bounds.center_x(), bounds.y + bounds.height - 12.0);
+            let shown_last = click(&mut overlay, &renderer, bottom);
+            assert!(
+                matches!(shown_last.as_slice(), [row] if *row < 19),
+                "{shown_last:?}"
+            );
+            send(
+                &mut overlay,
+                &renderer,
+                &Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Lines { x: 0.0, y: -40.0 },
+                }),
+                bounds.center(),
+            );
+            // The smooth scroll runs on frames: one well after it ends.
+            send(
+                &mut overlay,
+                &renderer,
+                &Event::Window(window::Event::RedrawRequested(
+                    Instant::now() + Duration::from_secs(5),
+                )),
+                bounds.center(),
+            );
+            assert_eq!(click(&mut overlay, &renderer, bottom), vec![19]);
+        }
+
+        /// The scrollbar of a menu taller than the window scrolls it without
+        /// closing it: a drag of its scroller picks nothing and leaves the
+        /// menu open (its release closed the menu, so only the wheel could
+        /// reach the last rows). A row's click still picks the row and closes
+        /// the menu, and a click on the menu's own ground still closes it.
+        #[tokio::test]
+        async fn its_scrollbar_scrolls_it_without_closing_it() {
+            let renderer = software_renderer().await;
+            let (mut menu, mut state) = menu_of(20);
+            let window = Size::new(400.0, 300.0);
+            let close = |_: Option<Point>| CLOSE;
+            let mut overlay = MenuOverlay::new(
+                &mut menu,
+                &mut state,
+                &close,
+                Point::new(20.0, 40.0),
+                &renderer,
+                window,
+            );
+            let bounds = overlay.layout.bounds();
+            let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+            let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+            // The scroller: the 3 px bar inside the 4 px padding on the right,
+            // at the top of its track.
+            let grab = Point::new(bounds.x + bounds.width - 4.0 - 1.5, bounds.y + 4.0 + 6.0);
+            let to = Point::new(grab.x, grab.y + 60.0);
+            let mut sent = send_all(&mut overlay, &renderer, &press, grab);
+            sent.extend(send_all(
+                &mut overlay,
+                &renderer,
+                &Event::Mouse(mouse::Event::CursorMoved { position: to }),
+                to,
+            ));
+            sent.extend(send_all(&mut overlay, &renderer, &release, to));
+            assert!(sent.is_empty(), "the scroller's drag sent {sent:?}");
+            // A row: picked, and the menu closes.
+            let row = Point::new(bounds.center_x(), bounds.y + 40.0);
+            let mut sent = send_all(&mut overlay, &renderer, &press, row);
+            sent.extend(send_all(&mut overlay, &renderer, &release, row));
+            assert!(
+                matches!(sent.as_slice(), [picked, CLOSE] if *picked != CLOSE),
+                "{sent:?}"
+            );
+            // The menu's own padding: no row, and the menu closes, as before.
+            let ground = Point::new(bounds.x + 1.5, bounds.y + 1.5);
+            let mut sent = send_all(&mut overlay, &renderer, &press, ground);
+            sent.extend(send_all(&mut overlay, &renderer, &release, ground));
+            assert_eq!(sent, vec![CLOSE]);
+        }
+
+        /// A menu that fits is laid out as it was before menus could scroll:
+        /// the size of its rows and padding, wherever it opens.
+        #[tokio::test]
+        async fn a_menu_that_fits_keeps_its_size() {
+            let renderer = software_renderer().await;
+            let rows: Vec<usize> = (0..4).collect();
+            let mut bare = container(column(rows.iter().map(|row| row_view(*row, Length::Fill))))
+                .padding(4)
+                .boxed();
+            let mut bare_tree = widget::Tree::new(&bare);
+            bare_tree.diff(&mut bare);
+            let window = Size::new(1400.0, 700.0);
+            bare.layout(
+                &mut bare_tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, window)
+                    .width(Length::Shrink)
+                    .height(Length::Shrink),
+            );
+            let (mut menu, mut state) = menu_of(4);
+            let close = |_: Option<Point>| CLOSE;
+            let overlay = MenuOverlay::new(
+                &mut menu,
+                &mut state,
+                &close,
+                Point::new(100.0, 120.0),
+                &renderer,
+                window,
+            );
+            assert_eq!(overlay.layout.bounds().size(), bare_tree.size);
+            assert_eq!(overlay.layout.bounds().position(), Point::new(100.0, 120.0));
         }
     }
 }

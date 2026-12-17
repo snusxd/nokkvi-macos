@@ -30,7 +30,7 @@ fn wf() -> Arc<Waveform> {
 fn playing(id: &str) -> Nokkvi {
     let mut app = test_app();
     app.playback.playing = true;
-    app.scrobble.current_song_id = Some(id.to_owned());
+    app.scrobble.tracked_song_id = Some(id.to_owned());
     app
 }
 
@@ -41,10 +41,10 @@ fn send(app: &mut Nokkvi, message: WaveformMessage) {
 /// Run one tick with the given bar style, restoring the style after.
 fn tick_with(app: &mut Nokkvi, style: SeekbarStyle) {
     let saved = (theme::track_info_display(), theme::seekbar_style());
-    theme::set_track_info_display(TrackInfoDisplay::PlayerBarAbove);
+    theme::set_strip_or_mini(TrackInfoDisplay::PlayerBarAbove);
     theme::set_seekbar_style(style);
     let _ = app.update(Message::Playback(PlaybackMessage::Tick));
-    theme::set_track_info_display(saved.0);
+    theme::set_strip_or_mini(saved.0);
     theme::set_seekbar_style(saved.1);
 }
 
@@ -70,10 +70,10 @@ fn the_mini_player_follows_its_own_style() {
         theme::mini_player_seekbar_style(),
     );
     let mut app = playing("a");
-    theme::set_track_info_display(TrackInfoDisplay::MiniPlayer);
+    theme::set_strip_or_mini(TrackInfoDisplay::MiniPlayer);
     theme::set_mini_player_seekbar_style(SeekbarStyle::Waveform);
     let _ = app.update(Message::Playback(PlaybackMessage::Tick));
-    theme::set_track_info_display(saved.0);
+    theme::set_strip_or_mini(saved.0);
     theme::set_mini_player_seekbar_style(saved.1);
     assert_eq!(app.waveform.current.as_deref(), Some("a"));
 }
@@ -93,7 +93,7 @@ fn a_cached_envelope_reaches_the_bar_for_the_playing_song() {
     assert!(app.waveform_for_bar().is_some());
     // Between a track change and the next tick, the old song's envelope never
     // draws under the new song.
-    app.scrobble.current_song_id = Some("b".into());
+    app.scrobble.tracked_song_id = Some("b".into());
     assert!(app.waveform_for_bar().is_none());
 }
 

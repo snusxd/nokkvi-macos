@@ -46,6 +46,18 @@ use crate::{
 /// bare `crate::USER_AGENT` used for Navidrome).
 const RADIO_SCROBBLE_USER_AGENT: &str = "nokkvi (+https://github.com/f-o-o-g-s/nokkvi)";
 
+/// The client radio plays go to ListenBrainz and Last.fm through.
+fn radio_scrobble_client() -> reqwest::Client {
+    crate::utils::http::client_base()
+        // Its own name: the scrobble services see it, not the server.
+        .user_agent(RADIO_SCROBBLE_USER_AGENT)
+        .read_timeout(std::time::Duration::from_secs(20))
+        // Every request carries the user's token or session key.
+        .redirect(crate::utils::redirects::server_only())
+        .build()
+        .expect("Failed to build radio-scrobble HTTP client")
+}
+
 /// Whether saving a Last.fm app key must drop the stored session. A session
 /// only works with the API key that minted it, so any change of the effective
 /// key ends it, including setting a key while none resolves (the session's
@@ -203,9 +215,6 @@ impl AppService {
         let queue_service =
             QueueService::new(auth_gateway.clone(), storage.clone(), stream_quality)?;
 
-        // Initialize the queue service with persisted data
-        queue_service.initialize().await;
-
         // Restore the persisted multi-library selection (re-read after a
         // session claim moves another owner's in). The pruning step
         // (validating each ID against the server's current library list)
@@ -213,14 +222,9 @@ impl AppService {
         let active_library_ids = stored_library_selection(&storage);
 
         let task_manager = Arc::new(TaskManager::new());
-        let radio_scrobble_http = Arc::new(
-            crate::utils::http::client_base()
-                // Its own name: the scrobble services see it, not the server.
-                .user_agent(RADIO_SCROBBLE_USER_AGENT)
-                .read_timeout(std::time::Duration::from_secs(20))
-                .build()
-                .expect("Failed to build radio-scrobble HTTP client"),
-        );
+        // The queue's one writer, for this session (`services::queue::saver`).
+        queue_service.start_saver(&task_manager);
+        let radio_scrobble_http = Arc::new(radio_scrobble_client());
         let albums_service = AlbumsService::new().with_auth(auth_gateway.clone());
         let artists_service = ArtistsService::new().with_auth(auth_gateway.clone());
         let songs_service = SongsService::new().with_auth(auth_gateway.clone());
@@ -408,6 +412,10 @@ impl AppService {
     pub async fn claim_queue_for_session(&self) -> Result<()> {
         use crate::services::queue::slots::{self, LegacySample, LegacyVerdict, QueueClaim};
 
+        // The claim reads and parks the live blobs as stored: save first, and
+        // let no queue save land until the claimed queue is in memory (it
+        // would put this queue over the one the claim moved in).
+        let writes_held = self.queue_service.hold_writes().await;
         let owner = slots::QueueOwner::new(
             &self.auth_gateway.get_server_url().await,
             &self.auth_gateway.username().await,
@@ -433,7 +441,8 @@ impl AppService {
                 // memory, the login's library refresh would prune it against
                 // the new server and persist it over the new owner's key.
                 *self.active_library_ids.write() = stored_library_selection(&self.storage);
-                self.queue_service.reload_from_storage().await;
+                writes_held.reload_from_storage().await;
+                drop(writes_held);
                 self.playback.resync_navigator_with_queue().await;
                 self.settings_service.set_active_playlist(playlist).await?;
                 info!(
@@ -523,7 +532,7 @@ impl AppService {
     /// Take the queue-changed receiver (once, synchronously).
     ///
     /// Returns the `UnboundedReceiver<()>` that fires after each track
-    /// auto-advance (post-consume, post-`refresh_from_queue`).
+    /// auto-advance (after consume); the UI then reloads the queue's rows.
     /// The UI layer calls this once at login time to build an iced subscription.
     ///
     /// Returns `None` if the receiver was already taken or the lock is contended.
@@ -868,7 +877,17 @@ impl AppService {
         &self,
         batch: crate::types::batch::BatchPayload,
     ) -> Result<Vec<crate::backend::queue::QueueSongUIViewData>> {
-        let songs = self.library_orchestrator().resolve_batch(batch).await?;
+        self.resolve_source_for_editor(SongSource::Batch(batch))
+            .await
+    }
+
+    /// [`Self::resolve_batch_for_editor`] for any source: a row dropped into
+    /// the playlist editor resolves as the row it is.
+    pub async fn resolve_source_for_editor(
+        &self,
+        source: SongSource,
+    ) -> Result<Vec<crate::backend::queue::QueueSongUIViewData>> {
+        let songs = self.library_orchestrator().resolve(source).await?;
         Ok(self.project_songs_for_editor(&songs).await)
     }
 
@@ -914,173 +933,6 @@ impl AppService {
             SongSource::Preloaded(songs),
             QueueVerb::Play(StartPosition::Index(start_index)),
             shuffle,
-        )
-        .await
-    }
-
-    // =========================================================================
-    // Add-to-Queue Orchestration Methods
-    //
-    // These methods add songs to the existing queue WITHOUT clearing it or
-    // starting playback. They mirror the "play X" methods above.
-    // =========================================================================
-
-    /// Add an album's songs to the queue (without starting playback).
-    pub async fn add_album_to_queue(&self, album_id: &str) -> Result<()> {
-        self.dispatch(SongSource::Album(album_id.to_owned()), QueueVerb::Enqueue)
-            .await
-    }
-
-    /// Add an artist's songs to the queue (without starting playback).
-    pub async fn add_artist_to_queue(&self, artist_id: &str) -> Result<()> {
-        self.dispatch(SongSource::Artist(artist_id.to_owned()), QueueVerb::Enqueue)
-            .await
-    }
-
-    /// Add a single song to the queue (without starting playback).
-    pub async fn add_song_to_queue(&self, song: crate::types::song::Song) -> Result<()> {
-        self.dispatch(SongSource::Preloaded(vec![song]), QueueVerb::Enqueue)
-            .await
-    }
-
-    /// Add a single song to the queue and immediately start playing it.
-    ///
-    /// Used by `EnterBehavior::AppendAndPlay` — preserves existing queue.
-    pub async fn add_song_and_play(&self, song: crate::types::song::Song) -> Result<()> {
-        self.dispatch(SongSource::Preloaded(vec![song]), QueueVerb::EnqueueAndPlay)
-            .await
-    }
-
-    /// Add a single song to the queue by ID (loads from album first).
-    pub async fn add_song_to_queue_by_id(&self, song_id: &str, album_id: &str) -> Result<()> {
-        let songs = self.albums_service.load_album_songs(album_id).await?;
-        if let Some(song) = songs.into_iter().find(|s| s.id == song_id) {
-            self.queue_orchestrator().enqueue(vec![song]).await?;
-            debug!("➕ Added song {} to queue", song_id);
-            Ok(())
-        } else {
-            Err(anyhow::anyhow!(
-                "Song {song_id} not found in album {album_id}"
-            ))
-        }
-    }
-
-    /// Add all songs in a genre to the queue (without starting playback).
-    pub async fn add_genre_to_queue(&self, genre: &GenreRef) -> Result<()> {
-        self.dispatch(SongSource::Genre(genre.clone()), QueueVerb::Enqueue)
-            .await
-    }
-
-    /// Add all songs in a playlist to the queue (without starting playback).
-    pub async fn add_playlist_to_queue(&self, playlist_id: &str) -> Result<()> {
-        self.dispatch(
-            SongSource::Playlist(playlist_id.to_owned()),
-            QueueVerb::Enqueue,
-        )
-        .await
-    }
-
-    // =========================================================================
-    // Append-and-Play helpers  (EnterBehavior::AppendAndPlay)
-    //
-    // Each loads songs, appends to queue, then starts playing the first one.
-    // =========================================================================
-
-    /// Append an album's songs to the queue and start playing the first one.
-    pub async fn add_album_and_play(&self, album_id: &str, shuffle: OneShotShuffle) -> Result<()> {
-        self.dispatch_shuffled(
-            SongSource::Album(album_id.to_owned()),
-            QueueVerb::EnqueueAndPlay,
-            shuffle,
-        )
-        .await
-    }
-
-    /// Append an artist's songs to the queue and start playing the first one.
-    pub async fn add_artist_and_play(
-        &self,
-        artist_id: &str,
-        shuffle: OneShotShuffle,
-    ) -> Result<()> {
-        self.dispatch_shuffled(
-            SongSource::Artist(artist_id.to_owned()),
-            QueueVerb::EnqueueAndPlay,
-            shuffle,
-        )
-        .await
-    }
-
-    /// Append a genre's songs to the queue and start playing the first one.
-    pub async fn add_genre_and_play(
-        &self,
-        genre: &GenreRef,
-        shuffle: OneShotShuffle,
-    ) -> Result<()> {
-        self.dispatch_shuffled(
-            SongSource::Genre(genre.clone()),
-            QueueVerb::EnqueueAndPlay,
-            shuffle,
-        )
-        .await
-    }
-
-    /// Append a playlist's songs to the queue and start playing the first one.
-    pub async fn add_playlist_and_play(
-        &self,
-        playlist_id: &str,
-        shuffle: OneShotShuffle,
-    ) -> Result<()> {
-        self.dispatch_shuffled(
-            SongSource::Playlist(playlist_id.to_owned()),
-            QueueVerb::EnqueueAndPlay,
-            shuffle,
-        )
-        .await
-    }
-
-    // =========================================================================
-    // Insert-at-Position Orchestration Methods
-    //
-    // These mirror the add-to-queue methods above but insert at a specific
-    // queue index (used by cross-pane drag-and-drop).
-    // =========================================================================
-
-    /// Insert an album's songs at a specific position in the queue.
-    pub async fn insert_album_at_position(&self, album_id: &str, position: usize) -> Result<()> {
-        self.dispatch(
-            SongSource::Album(album_id.to_owned()),
-            QueueVerb::InsertAt(position),
-        )
-        .await
-    }
-
-    /// Insert an artist's songs at a specific position in the queue.
-    pub async fn insert_artist_at_position(&self, artist_id: &str, position: usize) -> Result<()> {
-        self.dispatch(
-            SongSource::Artist(artist_id.to_owned()),
-            QueueVerb::InsertAt(position),
-        )
-        .await
-    }
-
-    /// Insert a single song at a specific position in the queue.
-    pub async fn insert_song_at_position(
-        &self,
-        song: crate::types::song::Song,
-        position: usize,
-    ) -> Result<()> {
-        self.dispatch(
-            SongSource::Preloaded(vec![song]),
-            QueueVerb::InsertAt(position),
-        )
-        .await
-    }
-
-    /// Insert all songs in a genre at a specific position in the queue.
-    pub async fn insert_genre_at_position(&self, genre: &GenreRef, position: usize) -> Result<()> {
-        self.dispatch(
-            SongSource::Genre(genre.clone()),
-            QueueVerb::InsertAt(position),
         )
         .await
     }
@@ -2224,18 +2076,7 @@ impl AppService {
         &self,
         batch: crate::types::batch::BatchPayload,
     ) -> Result<usize> {
-        self.dispatch_counted(
-            SongSource::Batch(batch),
-            QueueVerb::Enqueue,
-            OneShotShuffle::None,
-        )
-        .await
-    }
-
-    /// Add a batch right after the currently playing track.
-    pub async fn play_next_batch(&self, batch: crate::types::batch::BatchPayload) -> Result<()> {
-        self.dispatch(SongSource::Batch(batch), QueueVerb::PlayNext)
-            .await
+        self.add_source_to_queue(SongSource::Batch(batch)).await
     }
 
     /// Insert a batch at a specific position in the queue. Returns the number
@@ -2245,12 +2086,41 @@ impl AppService {
         batch: crate::types::batch::BatchPayload,
         position: usize,
     ) -> Result<usize> {
-        self.dispatch_counted(
-            SongSource::Batch(batch),
-            QueueVerb::InsertAt(position),
-            OneShotShuffle::None,
-        )
-        .await
+        self.insert_source_at_position(SongSource::Batch(batch), position)
+            .await
+    }
+
+    /// Add what `source` resolves to at the end of the queue (ahead of
+    /// pending Autoplay rows). Returns the number of songs added. The row
+    /// route's add (Enter in the split view's library pane) and every batch
+    /// add go through it.
+    pub async fn add_source_to_queue(&self, source: SongSource) -> Result<usize> {
+        self.dispatch_counted(source, QueueVerb::Enqueue, OneShotShuffle::None)
+            .await
+    }
+
+    /// Insert what `source` resolves to at `position` in the queue. Returns
+    /// the number of songs inserted.
+    pub async fn insert_source_at_position(
+        &self,
+        source: SongSource,
+        position: usize,
+    ) -> Result<usize> {
+        self.dispatch_counted(source, QueueVerb::InsertAt(position), OneShotShuffle::None)
+            .await
+    }
+
+    /// Enter / Click Behavior = Append & Play: keep the queue, add what
+    /// `source` resolves to (one-shot shuffled when asked), and play the
+    /// first song added, by the `entry_id` its append handed out. Returns the
+    /// number of songs added.
+    pub async fn add_source_and_play(
+        &self,
+        source: SongSource,
+        shuffle: OneShotShuffle,
+    ) -> Result<usize> {
+        self.dispatch_counted(source, QueueVerb::EnqueueAndPlay, shuffle)
+            .await
     }
 
     // =========================================================================
@@ -2530,7 +2400,6 @@ impl AppService {
                 return Ok(AutoplayOutcome::NothingFound);
             }
             let appended = qm.append_autoplay_songs(fresh);
-            self.queue_service.refresh_from_locked_manager(&qm).await;
             (
                 appended.entry_ids.first().copied(),
                 appended.entry_ids.len(),
@@ -2755,13 +2624,11 @@ impl AppService {
             let removed = qm.remove_entries_by_ids(&entry_ids);
             removed.and(qm.insert_after_current(extracted))
         };
-        self.queue_service.refresh_from_queue().await;
         effect.apply_to(&self.audio_engine()).await;
     }
 
     /// Sort the queue physically by `mode` + `ascending`, persist the new
-    /// sort prefs, refresh the reactive projection, and discharge the
-    /// resulting `NextTrackResetEffect`. `Random` falls through to
+    /// sort prefs, and discharge the resulting `NextTrackResetEffect`. `Random` falls through to
     /// `shuffle_queue` (which doesn't persist).
     pub async fn sort_queue(&self, mode: QueueSortMode, ascending: bool) -> Result<()> {
         self.reorder_queue(mode, ascending).await;
@@ -2777,20 +2644,17 @@ impl AppService {
 
     /// The reorder behind [`Self::sort_queue`] and
     /// [`Self::shuffle_queue_randomly`]: sort the queue rows under the queue
-    /// lock, refresh the reactive projection, then discharge the reset
-    /// against the engine.
+    /// lock, then discharge the reset against the engine.
     async fn reorder_queue(&self, mode: QueueSortMode, ascending: bool) {
         let effect = {
             let qm_arc = self.queue_service.queue_manager();
             let mut qm = qm_arc.lock().await;
             qm.sort_queue(mode, ascending)
         };
-        self.queue_service.refresh_from_queue().await;
         effect.apply_to(&self.audio_engine()).await;
     }
 
-    /// Clear the queue: empty the queue model and refresh the projection,
-    /// stop the engine and drop its source unless a station owns it, and
+    /// Clear the queue: empty the queue model, stop the engine and drop its source unless a station owns it, and
     /// point the navigator at no song. Discharges the `NextTrackResetEffect`
     /// produced by `set_queue` so a previously prepared gapless decoder
     /// doesn't outlive the cleared queue.
@@ -2961,14 +2825,16 @@ impl AppService {
 impl AppService {
     /// Signal everything to stop before the process exits.
     ///
-    /// Fans out to:
+    /// Saves the queue first (the engine lock can be held for a whole HTTP
+    /// probe, and quit bounds this call), then fans out to:
     /// 1. `CustomAudioEngine::request_shutdown` — supersedes the decode-loop
     ///    generation counter, joins the render thread, and stops the renderer.
     ///    The engine mutex is held only for the duration of this synchronous
     ///    call; no network I/O occurs here.
     /// 2. `TaskManager::shutdown_all` — fires the shared `CancellationToken` and
     ///    waits for the tracked tasks up to `TASK_DRAIN_BUDGET`, then stops
-    ///    waiting.
+    ///    waiting. The queue's writer saves what is unsaved as it ends.
+    /// 3. One more queue flush, for anything marked after the writer ended.
     ///
     /// The caller is responsible for wrapping this in a `tokio::time::timeout`
     /// longer than `TASK_DRAIN_BUDGET` (the quit path's `QUIT_BUDGET`) so a slow
@@ -2979,6 +2845,9 @@ impl AppService {
     /// is a no-op when already cancelled; `shutdown_all` with nothing in flight
     /// returns 0 at once.
     pub async fn request_shutdown(&self) {
+        // The queue first: the engine lock below can be held for a whole
+        // HTTP probe (a hard load), and quit gives this call 750 ms.
+        self.queue_service.flush().await;
         debug!(" [APP SERVICE] request_shutdown: locking audio engine");
         let engine_arc = self.audio_engine();
         let mut engine = engine_arc.lock().await;
@@ -2991,6 +2860,9 @@ impl AppService {
             .shutdown_all(crate::services::task_manager::TASK_DRAIN_BUDGET)
             .await;
         debug!(" [APP SERVICE] request_shutdown: {clean} tasks finished cleanly");
+        // The queue's writer flushed as the drain cancelled it; save what a
+        // task marked after that too.
+        self.queue_service.flush().await;
     }
 }
 
@@ -3259,6 +3131,71 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
     }
 
+    /// Quit saves the queue: the writer flushes as the shutdown cancels it,
+    /// well inside the drain budget, and a change marked after that is
+    /// flushed too.
+    #[tokio::test(start_paused = true)]
+    async fn request_shutdown_saves_the_queue() {
+        let (app, db_path) = test_app().await;
+        let songs = ["q1", "q2"]
+            .iter()
+            .map(|id| crate::types::song::Song::test_default(id, id))
+            .collect();
+        drop(app.queue().set_queue(songs, Some(1)).await);
+
+        let started = tokio::time::Instant::now();
+        app.request_shutdown().await;
+        assert!(
+            started.elapsed() < crate::services::queue::SAVE_DELAY,
+            "{:?}",
+            started.elapsed()
+        );
+        let saved =
+            crate::services::queue::QueueManager::new(app.storage().clone()).expect("reload");
+        assert_eq!(saved.song_ids_snapshot(), ["q1", "q2"]);
+
+        app.queue()
+            .queue_manager()
+            .lock()
+            .await
+            .increment_song_play_count("q2");
+        app.request_shutdown().await;
+        let saved =
+            crate::services::queue::QueueManager::new(app.storage().clone()).expect("reload");
+        assert_eq!(saved.get_song("q2").and_then(|s| s.play_count), Some(1));
+
+        drop(app);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// Quit saves the queue before it waits for the engine: a hard load can
+    /// hold the engine lock for a whole HTTP probe, past quit's 750 ms.
+    #[tokio::test(start_paused = true)]
+    async fn quit_saves_the_queue_before_it_waits_for_the_engine() {
+        let (app, db_path) = test_app().await;
+        let songs = ["e1", "e2"]
+            .iter()
+            .map(|id| crate::types::song::Song::test_default(id, id))
+            .collect();
+        drop(app.queue().set_queue(songs, Some(0)).await);
+
+        let engine = app.audio_engine();
+        let held = engine.lock().await;
+        let quit = tokio::time::timeout(
+            std::time::Duration::from_millis(750),
+            app.request_shutdown(),
+        )
+        .await;
+        assert!(quit.is_err(), "the engine lock outlasts the quit budget");
+        drop(held);
+
+        let saved =
+            crate::services::queue::QueueManager::new(app.storage().clone()).expect("reload");
+        assert_eq!(saved.song_ids_snapshot(), ["e1", "e2"]);
+        drop(app);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
     async fn live_queue_ids(app: &AppService) -> Vec<String> {
         app.queue().queue_manager().lock().await.song_ids_snapshot()
     }
@@ -3289,13 +3226,16 @@ mod tests {
             live_queue_ids(&app).await.is_empty(),
             "the other server starts empty"
         );
-        assert!(app.queue().get_songs().is_empty(), "the queue view follows");
+        assert!(
+            app.queue().rows().await.is_empty(),
+            "the queue view follows"
+        );
         assert_eq!(app.playback().current_song_id().await, None);
 
         resume_as(&app, local, "Foogs").await;
         app.claim_queue_for_session().await.expect("claim local");
         assert_eq!(live_queue_ids(&app).await, ["l1", "l2"]);
-        assert_eq!(app.queue().get_songs().len(), 2);
+        assert_eq!(app.queue().rows().await.len(), 2);
         assert_eq!(
             app.playback().current_song_id().await.as_deref(),
             Some("l2"),
@@ -3553,9 +3493,10 @@ mod tests {
             .collect()
     }
 
-    fn dispatch_queue_ids(app: &AppService) -> Vec<String> {
+    async fn dispatch_queue_ids(app: &AppService) -> Vec<String> {
         app.queue_service
-            .get_songs()
+            .rows()
+            .await
             .iter()
             .map(|s| s.id.clone())
             .collect()
@@ -3598,7 +3539,7 @@ mod tests {
         .await
         .expect("enqueue dispatch");
 
-        assert_eq!(dispatch_queue_ids(&app), vec!["a", "b"]);
+        assert_eq!(dispatch_queue_ids(&app).await, vec!["a", "b"]);
 
         drop(app);
         let _ = std::fs::remove_file(&db_path);
@@ -3629,7 +3570,10 @@ mod tests {
             .await
             .expect("batch insert");
         assert_eq!(inserted, 3);
-        assert_eq!(dispatch_queue_ids(&app), vec!["a", "x", "y", "z", "b"]);
+        assert_eq!(
+            dispatch_queue_ids(&app).await,
+            vec!["a", "x", "y", "z", "b"]
+        );
 
         drop(app);
         let _ = std::fs::remove_file(&db_path);
@@ -3653,7 +3597,7 @@ mod tests {
         .await
         .expect("insert dispatch");
 
-        assert_eq!(dispatch_queue_ids(&app), vec!["a", "x", "y", "b"]);
+        assert_eq!(dispatch_queue_ids(&app).await, vec!["a", "x", "y", "b"]);
 
         drop(app);
         let _ = std::fs::remove_file(&db_path);
@@ -3700,7 +3644,7 @@ mod tests {
         storage.fail_writes_for_test(true);
         let _ = app.remove_queue_entries(&[b_entry], None).await;
 
-        assert_eq!(dispatch_queue_ids(&app), vec!["a", "c"]);
+        assert_eq!(dispatch_queue_ids(&app).await, vec!["a", "c"]);
         assert!(
             !engine_arc.lock().await.is_next_track_prepared().await,
             "the removed row must not stay prepared as the next track"
@@ -3754,7 +3698,10 @@ mod tests {
             outcome,
             crate::services::playback::ClearQueueOutcome::StationKept
         );
-        assert!(dispatch_queue_ids(&app).is_empty(), "the queue is cleared");
+        assert!(
+            dispatch_queue_ids(&app).await.is_empty(),
+            "the queue is cleared"
+        );
         {
             let engine_arc = app.audio_engine();
             let engine = engine_arc.lock().await;
@@ -3789,7 +3736,10 @@ mod tests {
             outcome,
             crate::services::playback::ClearQueueOutcome::EngineStopped
         );
-        assert!(dispatch_queue_ids(&app).is_empty(), "the queue is cleared");
+        assert!(
+            dispatch_queue_ids(&app).await.is_empty(),
+            "the queue is cleared"
+        );
         {
             let engine_arc = app.audio_engine();
             let engine = engine_arc.lock().await;
@@ -4255,10 +4205,10 @@ mod tests {
         assert_eq!(qm.current_index(), Some(1), "nothing was played");
         drop(qm);
         assert!(
-            app.queue().get_songs()[2..].iter().all(|row| row.autoplay),
+            app.queue().rows().await[2..].iter().all(|row| row.autoplay),
             "the projection flags the new rows"
         );
-        assert!(!app.queue().get_songs()[1].autoplay);
+        assert!(!app.queue().rows().await[1].autoplay);
         assert_eq!(similar_requests(&server), 1);
         drop(app);
         let _ = std::fs::remove_file(&db_path);
@@ -4546,8 +4496,38 @@ mod tests {
         assert_eq!(&left[..2], ["a", "seed"]);
         assert_eq!(left.len(), 3, "the played Autoplay row stays: {left:?}");
         assert!(left[2].starts_with('m'));
-        assert_eq!(app.queue().get_songs().len(), 3, "the projection follows");
+        assert_eq!(app.queue().rows().await.len(), 3, "the projection follows");
         drop(app);
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// A Last.fm scrobble is a form with the session key in it, and a 307 or
+    /// 308 asks the client to send that form again wherever it points.
+    #[tokio::test]
+    async fn a_redirected_scrobble_does_not_take_the_session_key_elsewhere() {
+        use crate::services::api::test_server::ScriptedServer;
+
+        let elsewhere = ScriptedServer::start(|_| (200, "{}".to_owned())).await;
+        // The same machine by another name: another host to the policy.
+        let target = elsewhere.base_url.replace("127.0.0.1", "localhost");
+        let service = ScriptedServer::start_with_headers(
+            vec![("Location".to_owned(), format!("{target}/collect"))],
+            |_| (307, String::new()),
+        )
+        .await;
+
+        let answer = radio_scrobble_client()
+            .post(format!("{}/2.0/", service.base_url))
+            .body("method=track.scrobble&sk=session-key")
+            .send()
+            .await
+            .expect("the redirect itself is the answer");
+
+        assert!(
+            elsewhere.requests().is_empty(),
+            "sent on: {:?}",
+            elsewhere.requests()
+        );
+        assert_eq!(answer.status(), 307, "a failed send, which is retried");
     }
 }

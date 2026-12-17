@@ -1,7 +1,7 @@
 //! Queue view — `impl QueuePage { fn update }`.
 //!
 //! Handler for `QueueMessage`. Queue does not use `impl_expansion_update!`
-//! and does not implement `HasCommonAction` — the queue's action enum
+//! and carries no `CommonViewAction`: the queue's action enum
 //! tracks queue-specific concerns (drag reorder, playlist edit/save, etc.)
 //! that are entirely separate from the library views.
 //!
@@ -12,7 +12,13 @@ use nokkvi_data::backend::queue::QueueSongUIViewData;
 use tracing::{debug, trace};
 
 use super::{QueueAction, QueueContextEntry, QueueMessage, QueuePage};
-use crate::widgets::{SlotListPageAction, drag_column::DragEvent};
+use crate::{
+    views::row_menu::{MenuRow, SongRow, row_action},
+    widgets::{
+        SlotListPageAction, context_menu::LibraryContextEntry, drag_column::DragEvent,
+        slot_list::SlotRows,
+    },
+};
 
 impl QueuePage {
     /// The rows a context-menu action targets (the selection when the
@@ -26,23 +32,45 @@ impl QueuePage {
     fn take_context_entry_ids(
         &mut self,
         clicked_idx: usize,
-        queue_songs: &[QueueSongUIViewData],
+        queue_songs: &(impl SlotRows<QueueSongUIViewData> + ?Sized),
     ) -> Vec<u64> {
         let target_indices = self.common.evaluate_context_menu(clicked_idx);
         self.common.clear_multi_selection();
         target_indices
             .iter()
-            .filter_map(|&idx| queue_songs.get(idx).map(|s| s.entry_id))
+            .filter_map(|&idx| queue_songs.row(idx).map(|s| s.entry_id))
             .collect()
+    }
+
+    /// Resolve a shared library entry clicked on row `clicked_idx`
+    /// (`views::row_menu`): the rows the queue shows, so `queue_songs` is
+    /// the filtered list under a search.
+    fn library_menu_action(
+        &mut self,
+        clicked_idx: usize,
+        entry: LibraryContextEntry,
+        queue_songs: &(impl SlotRows<QueueSongUIViewData> + ?Sized),
+    ) -> QueueAction {
+        let targets = self.common.menu_targets(clicked_idx, entry);
+        let Some(song) = queue_songs.row(clicked_idx) else {
+            return QueueAction::None;
+        };
+        let targets: Vec<MenuRow<'_>> = targets
+            .into_iter()
+            .filter_map(|i| queue_songs.row(i))
+            .map(|song| MenuRow::Song(SongRow::Queued(song)))
+            .collect();
+        row_action(entry, MenuRow::Song(SongRow::Queued(song)), &targets)
+            .map_or(QueueAction::None, QueueAction::Row)
     }
 
     /// Update internal state and return actions for root
     pub fn update(
         &mut self,
         message: QueueMessage,
-        queue_songs: &[QueueSongUIViewData],
+        queue_songs: &(impl SlotRows<QueueSongUIViewData> + ?Sized),
     ) -> (Task<QueueMessage>, QueueAction) {
-        let total_items = queue_songs.len();
+        let total_items = queue_songs.row_count();
         match message {
             QueueMessage::SlotList(msg) => {
                 match self.common.handle(msg, total_items) {
@@ -123,7 +151,7 @@ impl QueuePage {
             QueueMessage::PushQueue => (Task::none(), QueueAction::PushQueue),
             QueueMessage::PullQueue => (Task::none(), QueueAction::PullQueue),
             QueueMessage::ClickSetRating(item_index, rating) => {
-                if let Some(song) = queue_songs.get(item_index) {
+                if let Some(song) = queue_songs.row(item_index) {
                     use nokkvi_data::utils::formatters::compute_rating_toggle;
                     let current = song.rating.unwrap_or(0) as usize;
                     let new_rating = compute_rating_toggle(current, rating);
@@ -136,7 +164,7 @@ impl QueuePage {
                 }
             }
             QueueMessage::ClickToggleStar(item_index) => {
-                if let Some(song) = queue_songs.get(item_index) {
+                if let Some(song) = queue_songs.row(item_index) {
                     (
                         Task::none(),
                         QueueAction::ToggleStar(song.id.clone(), !song.starred),
@@ -253,7 +281,7 @@ impl QueuePage {
                                     .slot_list
                                     .selected_indices
                                     .iter()
-                                    .filter_map(|&i| queue_songs.get(i).map(|s| s.entry_id))
+                                    .filter_map(|&i| queue_songs.row(i).map(|s| s.entry_id))
                                     .collect();
                                 self.drag_source = (!ids.is_empty()).then_some(ids);
                             } else {
@@ -261,7 +289,7 @@ impl QueuePage {
                                 // capture its identity.
                                 self.common.slot_list.set_selected(item_index, total_items);
                                 self.drag_source =
-                                    queue_songs.get(item_index).map(|s| vec![s.entry_id]);
+                                    queue_songs.row(item_index).map(|s| vec![s.entry_id]);
                             }
                         } else {
                             // Picked an empty/padding slot — nothing to drag.
@@ -307,68 +335,6 @@ impl QueuePage {
                     Task::none(),
                     QueueAction::PlayNext(self.take_context_entry_ids(clicked_idx, queue_songs)),
                 ),
-                QueueContextEntry::AddToPlaylist => {
-                    let target_indices = self.common.evaluate_context_menu(clicked_idx);
-                    self.common.clear_multi_selection();
-                    let target_songs: Vec<String> = target_indices
-                        .iter()
-                        .filter_map(|&idx| queue_songs.get(idx).map(|s| s.id.clone()))
-                        .collect();
-                    if target_songs.is_empty() {
-                        (Task::none(), QueueAction::None)
-                    } else {
-                        (Task::none(), QueueAction::AddToPlaylist(target_songs))
-                    }
-                }
-                QueueContextEntry::AddToMix => {
-                    let target_indices = self.common.evaluate_context_menu(clicked_idx);
-                    self.common.clear_multi_selection();
-                    // Queue rows are concrete songs — rebuild a playable Song
-                    // from the row projection (streaming keys on the id).
-                    let seeds: Vec<nokkvi_data::types::trawl::TrawlSeed> = target_indices
-                        .iter()
-                        .filter_map(|&idx| queue_songs.get(idx))
-                        .map(|row| {
-                            let song = nokkvi_data::types::song::Song {
-                                id: row.id.clone(),
-                                title: row.title.clone(),
-                                artist: row.artist.clone(),
-                                artist_id: Some(row.artist_id.clone()),
-                                album: row.album.clone(),
-                                album_id: Some(row.album_id.clone()),
-                                // Keeps the song's own cover once queued again.
-                                cover_art: row.own_cover.clone(),
-                                duration: row.duration_seconds,
-                                genre: (!row.genre.is_empty()).then(|| row.genre.clone()),
-                                starred: row.starred,
-                                rating: row.rating,
-                                play_count: row.play_count,
-                                updated_at: row.updated_at.clone(),
-                                ..Default::default()
-                            };
-                            nokkvi_data::types::trawl::TrawlSeed::from_song(song)
-                        })
-                        .collect();
-                    if seeds.is_empty() {
-                        (Task::none(), QueueAction::None)
-                    } else {
-                        (Task::none(), QueueAction::AddToMix(seeds))
-                    }
-                }
-                QueueContextEntry::InstantMix => {
-                    let target_indices = self.common.evaluate_context_menu(clicked_idx);
-                    self.common.clear_multi_selection();
-                    let rows = target_indices
-                        .iter()
-                        .filter_map(|&idx| queue_songs.get(idx))
-                        .map(|row| (row.id.clone(), row.title.clone()))
-                        .collect();
-                    (
-                        Task::none(),
-                        crate::app_message::MixRequest::for_queue_rows(rows)
-                            .map_or(QueueAction::None, QueueAction::InstantMix),
-                    )
-                }
                 QueueContextEntry::Separator => (Task::none(), QueueAction::None),
                 // A whole-queue action: neither the clicked row nor the
                 // selection narrows it, and the selection's indices shift.
@@ -380,21 +346,21 @@ impl QueuePage {
                 QueueContextEntry::OpenBrowsingPanel => {
                     (Task::none(), QueueAction::OpenBrowsingPanel)
                 }
-                QueueContextEntry::GetInfo => (Task::none(), QueueAction::ShowInfo(clicked_idx)),
-                QueueContextEntry::ShowInFolder => {
-                    (Task::none(), QueueAction::ShowInFolder(clicked_idx))
-                }
-                QueueContextEntry::FindSimilar => {
-                    (Task::none(), QueueAction::FindSimilar(clicked_idx))
-                }
-                QueueContextEntry::TopSongs => (Task::none(), QueueAction::TopSongs(clicked_idx)),
-                QueueContextEntry::SimilarArtists => {
-                    (Task::none(), QueueAction::SimilarArtists(clicked_idx))
-                }
+                QueueContextEntry::Library(entry) => (
+                    Task::none(),
+                    self.library_menu_action(clicked_idx, entry, queue_songs),
+                ),
             },
             QueueMessage::EditPlaylist => (Task::none(), QueueAction::EditPlaylist),
             QueueMessage::QuickSavePlaylist => (Task::none(), QueueAction::SaveAsPlaylist),
             QueueMessage::EnterTheater => (Task::none(), QueueAction::EnterTheater),
+            QueueMessage::SetBarOverCover(on) => (Task::none(), QueueAction::SetBarOverCover(on)),
+            QueueMessage::SetBarOverCoverStyle(style) => {
+                (Task::none(), QueueAction::SetBarOverCoverStyle(style))
+            }
+            QueueMessage::SetBarOverCoverAutoHide(on) => {
+                (Task::none(), QueueAction::SetBarOverCoverAutoHide(on))
+            }
             QueueMessage::Milkdrop(control) => (Task::none(), QueueAction::Milkdrop(control)),
             QueueMessage::RefreshArtwork(album_id) => {
                 (Task::none(), QueueAction::RefreshArtwork(album_id))

@@ -23,8 +23,26 @@ pub(super) struct UiModeFlags {
     pub(super) rounded_mode: AtomicU8,
     /// Track info display mode (`TrackInfoDisplay` discriminant)
     pub(super) track_info_display: AtomicU8,
+    /// Whether a pane of the layout draws the metadata strip right now, so
+    /// no bar carries it (see [`strip_in_pane`])
+    pub(super) strip_in_pane: AtomicBool,
+    /// The player bar's shape (`PlayerBarStyle` discriminant)
+    pub(super) player_bar_style: AtomicU8,
+    /// Whether a pane of the layout draws the seek bar right now, so the
+    /// player bar carries none (see [`seek_in_pane`])
+    pub(super) seek_in_pane: AtomicBool,
+    /// Whether the player bar is lifted off its dock to show over a cover
+    /// (Over the Cover), so it takes no room (see [`bar_lifted`])
+    #[cfg_attr(
+        test,
+        expect(dead_code, reason = "the test build keeps the flag per thread")
+    )]
+    pub(super) bar_lifted: AtomicBool,
     /// Navigation layout (`NavLayout` discriminant: Top / Side / None)
     pub(super) nav_layout: AtomicU8,
+    /// Whether a pane of the layout draws the navigation right now, so no
+    /// docked bar does (see [`nav_in_pane`])
+    pub(super) nav_in_pane: AtomicBool,
     /// Navigation display (`NavDisplayMode` discriminant)
     pub(super) nav_display_mode: AtomicU8,
     /// Target row height for slot lists (`SlotRowHeight` discriminant)
@@ -50,6 +68,8 @@ pub(super) struct UiModeFlags {
     pub(super) autohide_toolbar_grip: AtomicBool,
     /// What the collapsed auto-hide toolbar shows (Hairline / Hidden / Count strip)
     pub(super) autohide_collapsed_appearance: AtomicU8,
+    /// The view-header toolbar's size (Full / Compact)
+    pub(super) toolbar_style: AtomicU8,
     /// Whether the mini-player bar shows the volume slider (mini-player mode only)
     pub(super) mini_player_show_volume: AtomicBool,
     /// Whether the mini-player bar shows the mode toggles / kebab menu
@@ -96,6 +116,13 @@ pub(super) struct UiModeFlags {
     /// Cover picture or black backdrop on the now-playing panels
     /// (`ArtworkCover` discriminant)
     pub(super) artwork_cover: AtomicU8,
+    /// How a pane layout's Cover and Now Playing panes size the cover
+    /// (`CoverPaneFit` discriminant)
+    pub(super) cover_pane_fit: AtomicU8,
+    /// How Theater Mode sizes the cover (`CoverPaneFit` discriminant)
+    pub(super) theater_cover_fit: AtomicU8,
+    /// Whether a Native Shape cover's edges stretch across the backdrop
+    pub(super) cover_extend_edges: AtomicBool,
     /// Which cover a song shows (`TrackArtwork` discriminant)
     pub(super) track_artwork: AtomicU8,
     /// Artwork column width as fraction of window width (f32 bits, 0.05..=0.80)
@@ -113,11 +140,17 @@ pub(super) struct UiModeFlags {
 
 pub(super) static UI_MODE: UiModeFlags = UiModeFlags {
     light_mode: AtomicBool::new(false),
-    // RoundedMode::Off (not the enum's `#[default]`). PlayerSettings load
-    // corrects this to the user's preference on first dump.
+    // What a process holds before `apply_settings_look` runs: the launch
+    // applies config.toml's look over the shipped one before the window
+    // opens, and every settings load applies it again.
     rounded_mode: AtomicU8::new(RoundedMode::Off as u8),
     track_info_display: AtomicU8::new(TrackInfoDisplay::Off as u8),
+    strip_in_pane: AtomicBool::new(false),
+    player_bar_style: AtomicU8::new(PlayerBarStyle::Standard as u8),
+    seek_in_pane: AtomicBool::new(false),
+    bar_lifted: AtomicBool::new(false),
     nav_layout: AtomicU8::new(NavLayout::Top as u8),
+    nav_in_pane: AtomicBool::new(false),
     nav_display_mode: AtomicU8::new(NavDisplayMode::TextOnly as u8),
     slot_row_height: AtomicU8::new(SlotRowHeight::Default as u8),
     opacity_gradient: AtomicBool::new(true),
@@ -130,6 +163,7 @@ pub(super) static UI_MODE: UiModeFlags = UiModeFlags {
     autohide_toolbar_height: AtomicU8::new(6),
     autohide_toolbar_grip: AtomicBool::new(true),
     autohide_collapsed_appearance: AtomicU8::new(CollapsedAppearance::Hairline as u8),
+    toolbar_style: AtomicU8::new(ToolbarStyle::Full as u8),
     mini_player_show_volume: AtomicBool::new(true),
     mini_player_show_modes: AtomicBool::new(true),
     mini_player_show_artwork: AtomicBool::new(true),
@@ -150,6 +184,9 @@ pub(super) static UI_MODE: UiModeFlags = UiModeFlags {
     artwork_column_mode: AtomicU8::new(ArtworkColumnMode::Auto as u8),
     artwork_column_stretch_fit: AtomicU8::new(ArtworkStretchFit::Cover as u8),
     artwork_cover: AtomicU8::new(ArtworkCover::Show as u8),
+    cover_pane_fit: AtomicU8::new(CoverPaneFit::Native as u8),
+    theater_cover_fit: AtomicU8::new(CoverPaneFit::Native as u8),
+    cover_extend_edges: AtomicBool::new(true),
     track_artwork: AtomicU8::new(TrackArtwork::AlbumCover as u8),
     // Initial values mirror the data-crate defaults in
     // `nokkvi_data::types::player_settings::artwork`. `f32::to_bits` is `const`
@@ -191,6 +228,141 @@ pub(crate) fn set_track_info_display(mode: TrackInfoDisplay) {
     debug!(" Track info display changed: {}", mode);
 }
 
+/// Test shorthand for one of the six looks the bar had while the mini
+/// player was a choice of the strip's place: a place sets the strip there
+/// under the Standard bar, and `MiniPlayer` sets the Mini Player style with
+/// no strip (what the settings loader makes of that old value). Tests that
+/// walk the six, or that set one and put the old one back, use it, so each
+/// call leaves both globals agreeing.
+#[cfg(test)]
+pub(crate) fn set_strip_or_mini(mode: TrackInfoDisplay) {
+    if mode == TrackInfoDisplay::MiniPlayer {
+        set_track_info_display(TrackInfoDisplay::Off);
+        set_player_bar_style(PlayerBarStyle::MiniPlayer);
+    } else {
+        set_track_info_display(mode);
+        set_player_bar_style(PlayerBarStyle::Standard);
+    }
+}
+
+/// Whether a pane of the layout draws the metadata strip right now (the
+/// Metadata Strip panel, ui-layout-bars.md). The strip is drawn in one place,
+/// so while this is set no bar carries it, whatever the strip mode says: the
+/// three predicates below all answer "no strip here", and the bars' heights
+/// follow them.
+#[inline]
+pub(crate) fn strip_in_pane() -> bool {
+    UI_MODE.strip_in_pane.load(Ordering::Relaxed)
+}
+
+/// Say whether a pane draws the metadata strip. `Nokkvi::sync_strip_host`
+/// is the one caller: it knows when the panel's pane is on screen.
+#[inline]
+pub(crate) fn set_strip_in_pane(in_pane: bool) {
+    UI_MODE.strip_in_pane.store(in_pane, Ordering::Relaxed);
+}
+
+/// Whether a pane of the pane layout draws the seek bar right now (its Seek
+/// Bar panel is on screen). The seek bar is drawn in one place, so the player
+/// bar then carries none: its row keeps the transport and the modes, and the
+/// mini player loses the scrub row and its height
+/// (`widgets::player_bar::player_bar_height`).
+#[inline]
+pub(crate) fn seek_in_pane() -> bool {
+    UI_MODE.seek_in_pane.load(Ordering::Relaxed)
+}
+
+/// Say whether a pane draws the seek bar. `Nokkvi::sync_seek_host` is the one
+/// caller: it knows when the panel's pane is on screen.
+#[inline]
+pub(crate) fn set_seek_in_pane(in_pane: bool) {
+    UI_MODE.seek_in_pane.store(in_pane, Ordering::Relaxed);
+}
+
+/// Whether the player bar is lifted off its dock right now (Over the Cover,
+/// `Nokkvi::bar_place`): it takes no room from the content area and is drawn
+/// over a cover, or floating over the window's bottom edge. The reserve
+/// (`widgets::player_bar::player_bar_reserve`) is zero while it is set, and a
+/// Standard bar carries its metadata strip above its controls
+/// ([`player_bar_strip_edge`]).
+///
+/// The test build keeps it per thread (each test runs on its own): a test
+/// that lifts the bar changes every page's room, and the suite's slot-count
+/// tests read that room while the Over the Cover tests run beside them.
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn bar_lifted() -> bool {
+    UI_MODE.bar_lifted.load(Ordering::Relaxed)
+}
+
+/// Say whether the player bar is lifted. `Nokkvi::sync_bar_host` is the one
+/// caller.
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn set_bar_lifted(lifted: bool) {
+    UI_MODE.bar_lifted.store(lifted, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    static BAR_LIFTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`bar_lifted`], per test thread.
+#[cfg(test)]
+pub(crate) fn bar_lifted() -> bool {
+    BAR_LIFTED.with(std::cell::Cell::get)
+}
+
+/// [`set_bar_lifted`], per test thread.
+#[cfg(test)]
+pub(crate) fn set_bar_lifted(lifted: bool) {
+    BAR_LIFTED.with(|flag| flag.set(lifted));
+}
+
+/// The edge of the player bar the strip mode puts the metadata strip on,
+/// whether or not a pane has taken the strip from the bar. The pane layout
+/// sizes its grid by this (the strip's height comes off the bar while the
+/// panes are drawn); everything that draws asks [`player_bar_strip_edge`].
+#[inline]
+pub(crate) fn player_bar_strip_mode_edge() -> Option<PlayerBarStripEdge> {
+    // The mini player names the song itself: it carries no strip, whatever
+    // the strip's place says.
+    if is_mini_player() {
+        return None;
+    }
+    match track_info_display() {
+        TrackInfoDisplay::PlayerBar => Some(PlayerBarStripEdge::Below),
+        TrackInfoDisplay::PlayerBarAbove => Some(PlayerBarStripEdge::Above),
+        TrackInfoDisplay::Off
+        | TrackInfoDisplay::TopBar
+        | TrackInfoDisplay::TopBarUnder
+        // Read only: the settings loader turns it into the Mini Player bar
+        // style and no strip (`settle_player_bar_style`).
+        | TrackInfoDisplay::MiniPlayer => None,
+    }
+}
+
+/// Whether the strip mode puts a strip row in the top chrome (under the top
+/// nav bar, or above the content where there is none), whether or not a
+/// pane has taken the strip, for a navigation that is the top bar
+/// (`top_nav`) or is not. The grid-side twin of [`show_top_bar_strip`] and
+/// [`show_top_bar_under_strip`]: the pane grid is measured with the strip
+/// host and the navigation it will have once it is drawn
+/// (`Nokkvi::grid_nav_layout`), never with what is drawn right now.
+#[inline]
+pub(crate) fn top_strip_row_mode(top_nav: bool) -> bool {
+    match track_info_display() {
+        TrackInfoDisplay::TopBarUnder => true,
+        TrackInfoDisplay::TopBar => !top_nav,
+        TrackInfoDisplay::Off
+        | TrackInfoDisplay::PlayerBar
+        | TrackInfoDisplay::PlayerBarAbove
+        // Read only, as above.
+        | TrackInfoDisplay::MiniPlayer => false,
+    }
+}
+
 /// Which edge of the player bar's control row carries the metadata strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlayerBarStripEdge {
@@ -202,20 +374,59 @@ pub(crate) enum PlayerBarStripEdge {
 }
 
 /// The edge of the player bar's control row the metadata strip docks on, or
-/// `None` when the active strip mode puts no strip in the player bar.
+/// `None` when the player bar carries no strip: the active strip mode puts
+/// none there, or a pane of the layout draws the strip ([`strip_in_pane`]).
 ///
-/// **Single source of truth** — the match is exhaustive, so a new
+/// **Single source of truth** — the match (in
+/// [`player_bar_strip_mode_edge`]) is exhaustive, so a new
 /// `TrackInfoDisplay` variant has to say whether the player bar carries it.
+///
+/// A lifted bar ([`bar_lifted`]) names the song it plays over a cover: the
+/// Standard bar carries the strip above its controls whatever the strip mode
+/// says, unless the strip is drawn elsewhere on screen (a Metadata Strip
+/// pane, or the top chrome's strip row). The mini player names it itself.
 #[inline]
 pub(crate) fn player_bar_strip_edge() -> Option<PlayerBarStripEdge> {
-    match track_info_display() {
-        TrackInfoDisplay::PlayerBar => Some(PlayerBarStripEdge::Below),
-        TrackInfoDisplay::PlayerBarAbove => Some(PlayerBarStripEdge::Above),
-        TrackInfoDisplay::Off
-        | TrackInfoDisplay::TopBar
-        | TrackInfoDisplay::TopBarUnder
-        | TrackInfoDisplay::MiniPlayer => None,
+    if bar_lifted() {
+        return lifted_strip_edge();
     }
+    docked_player_bar_strip_edge()
+}
+
+/// The edge [`player_bar_strip_edge`] answers for the bar docked, whether or
+/// not it is lifted right now: what the pane grid measures the bar with.
+#[inline]
+pub(crate) fn docked_player_bar_strip_edge() -> Option<PlayerBarStripEdge> {
+    if strip_in_pane() {
+        return None;
+    }
+    player_bar_strip_mode_edge()
+}
+
+/// The strip edge of a lifted bar (see [`player_bar_strip_edge`]).
+#[inline]
+fn lifted_strip_edge() -> Option<PlayerBarStripEdge> {
+    if strip_in_pane() || is_mini_player() {
+        return None;
+    }
+    match track_info_display() {
+        // The top chrome's strip row (or the strip inline in the top bar)
+        // names the song already: the strip is drawn in one place.
+        TrackInfoDisplay::TopBar | TrackInfoDisplay::TopBarUnder => None,
+        TrackInfoDisplay::Off
+        | TrackInfoDisplay::PlayerBar
+        | TrackInfoDisplay::PlayerBarAbove
+        // Read only, as above.
+        | TrackInfoDisplay::MiniPlayer => Some(PlayerBarStripEdge::Above),
+    }
+}
+
+/// Whether the lifted bar names what plays: the mini player always does, the
+/// Standard bar while it carries the strip ([`lifted_strip_edge`]). A song
+/// that changes by itself brings the lifted bar up only then.
+#[inline]
+pub(crate) fn lifted_bar_names_song() -> bool {
+    is_mini_player() || lifted_strip_edge().is_some()
 }
 
 /// Whether the player bar carries the metadata strip, on either edge of its
@@ -242,6 +453,7 @@ pub(crate) fn show_top_bar_strip() -> bool {
         track_info_display(),
         TrackInfoDisplay::TopBar | TrackInfoDisplay::TopBarUnder,
     ) && !is_top_nav()
+        && !strip_in_pane()
 }
 
 /// Whether the player-bar-styled metadata strip should be rendered directly
@@ -251,7 +463,7 @@ pub(crate) fn show_top_bar_strip() -> bool {
 /// active. The other layouts route through [`show_top_bar_strip`] instead.
 #[inline]
 pub(crate) fn show_top_bar_under_strip() -> bool {
-    track_info_display() == TrackInfoDisplay::TopBarUnder && is_top_nav()
+    track_info_display() == TrackInfoDisplay::TopBarUnder && is_top_nav() && !strip_in_pane()
 }
 
 // ============================================================================
@@ -268,32 +480,40 @@ atomic_u8_enum! {
     } default Top
 }
 
-/// Returns true if side navigation layout is active
+/// Returns true if the sidebar is drawn: the Nav Layout setting says Side
+/// and no pane of the layout draws the navigation ([`nav_in_pane`]).
 #[inline]
 pub(crate) fn is_side_nav() -> bool {
-    UI_MODE.nav_layout.load(Ordering::Relaxed) == NavLayout::Side as u8
+    nav_layout() == NavLayout::Side && !nav_in_pane()
 }
 
-/// Returns true if the minimalist (no-chrome) layout is active
+/// Returns true if no navigation bar is drawn: the Nav Layout setting says
+/// None (the minimalist layout), or a pane of the layout draws the
+/// navigation ([`nav_in_pane`]).
 #[inline]
 pub(crate) fn is_none_nav() -> bool {
-    UI_MODE.nav_layout.load(Ordering::Relaxed) == NavLayout::None as u8
+    nav_layout() == NavLayout::None || nav_in_pane()
 }
 
-/// Returns true if the top-bar navigation layout is active (the default)
+/// Returns true if the top bar is drawn: the Nav Layout setting says Top
+/// (the default) and no pane of the layout draws the navigation
+/// ([`nav_in_pane`]).
 #[inline]
 pub(crate) fn is_top_nav() -> bool {
-    UI_MODE.nav_layout.load(Ordering::Relaxed) == NavLayout::Top as u8
+    nav_layout() == NavLayout::Top && !nav_in_pane()
 }
 
-/// Current navigation layout — bytes round-trip through `NavLayout::from_u8`
-/// (unknown bytes fall back to `Top`, the declared default; see the
-/// `atomic_u8_enum!` macro's defensive-fallback contract).
+/// The Nav Layout SETTING, whatever is drawn. Bytes round-trip through
+/// `NavLayout::from_u8` (unknown bytes fall back to `Top`, the declared
+/// default; see the `atomic_u8_enum!` macro's defensive-fallback contract).
 ///
-/// Test-only: production code uses `is_top_nav()` / `is_side_nav()` /
-/// `is_none_nav()` directly; the enum-shaped reader is here so chrome-math
-/// tests can save/restore the active variant in a single hop.
-#[cfg(test)]
+/// What is drawn asks `is_top_nav()` / `is_side_nav()` / `is_none_nav()`,
+/// which a Navigation pane on screen overrides. This reader is for what
+/// names the setting itself (the Settings row, the layout editor's
+/// Navigation choices), for the pane grid's own measure
+/// (`Nokkvi::grid_nav_layout`, which must not depend on whether the panes
+/// are drawn), and for chrome-math tests saving and restoring it in a
+/// single hop.
 #[inline]
 pub(crate) fn nav_layout() -> NavLayout {
     NavLayout::from_u8(UI_MODE.nav_layout.load(Ordering::Relaxed))
@@ -304,6 +524,23 @@ pub(crate) fn nav_layout() -> NavLayout {
 pub(crate) fn set_nav_layout(layout: NavLayout) {
     UI_MODE.nav_layout.store(layout.to_u8(), Ordering::Relaxed);
     debug!(" Nav layout changed: nav_layout={}", layout);
+}
+
+/// Whether a pane of the pane layout draws the navigation right now (its
+/// Navigation panel is on screen, ui-layout-bars.md). The navigation is drawn
+/// in one place, so the top bar and the sidebar are then gone whatever the Nav
+/// Layout setting says: `is_top_nav()` and `is_side_nav()` answer no and
+/// `is_none_nav()` yes, and everything built on them follows.
+#[inline]
+pub(crate) fn nav_in_pane() -> bool {
+    UI_MODE.nav_in_pane.load(Ordering::Relaxed)
+}
+
+/// Say whether a pane draws the navigation. `Nokkvi::sync_nav_host` is the
+/// one caller: it knows when the panel's pane is on screen.
+#[inline]
+pub(crate) fn set_nav_in_pane(in_pane: bool) {
+    UI_MODE.nav_in_pane.store(in_pane, Ordering::Relaxed);
 }
 
 // ============================================================================
@@ -511,6 +748,37 @@ pub(crate) fn set_autohide_collapsed_appearance(mode: CollapsedAppearance) {
         .store(mode.to_u8(), Ordering::Relaxed);
 }
 
+use nokkvi_data::types::player_settings::ToolbarStyle;
+
+atomic_u8_enum! {
+    ToolbarStyle {
+        Full,
+        Compact,
+    } default Full
+}
+
+/// Whether every view header is the one-line Compact toolbar: a strip of
+/// fixed height that carries the controls itself, so nothing collapses or
+/// reveals and Auto-hide does not apply.
+#[inline]
+pub(crate) fn is_toolbar_compact() -> bool {
+    ToolbarStyle::from_u8(UI_MODE.toolbar_style.load(Ordering::Relaxed)) == ToolbarStyle::Compact
+}
+
+/// The view-header toolbar's size.
+#[inline]
+pub(crate) fn toolbar_style() -> ToolbarStyle {
+    ToolbarStyle::from_u8(UI_MODE.toolbar_style.load(Ordering::Relaxed))
+}
+
+/// Set the view-header toolbar's size.
+#[inline]
+pub(crate) fn set_toolbar_style(style: ToolbarStyle) {
+    UI_MODE
+        .toolbar_style
+        .store(style.to_u8(), Ordering::Relaxed);
+}
+
 use nokkvi_data::types::player_settings::ScrollbarVisibility;
 
 atomic_u8_enum! {
@@ -622,6 +890,42 @@ pub(crate) fn set_mini_player_show_artwork(shown: bool) {
 }
 
 // ============================================================================
+// Player Bar Style
+// ============================================================================
+
+use nokkvi_data::types::player_settings::PlayerBarStyle;
+
+atomic_u8_enum! {
+    PlayerBarStyle {
+        Standard,
+        MiniPlayer,
+    } default Standard
+}
+
+/// The player bar's shape (the Player Bar Style setting).
+#[inline]
+pub(crate) fn player_bar_style() -> PlayerBarStyle {
+    PlayerBarStyle::from_u8(UI_MODE.player_bar_style.load(Ordering::Relaxed))
+}
+
+#[inline]
+pub(crate) fn set_player_bar_style(style: PlayerBarStyle) {
+    UI_MODE
+        .player_bar_style
+        .store(style.to_u8(), Ordering::Relaxed);
+}
+
+/// Whether the player bar is the mini player: a cover and the song's three
+/// lines beside the transport, the seek bar a row of its own.
+///
+/// **Single source of truth**: the mini player was a choice of the Metadata
+/// Strip before, and `track_info_display() == MiniPlayer` no longer says so.
+#[inline]
+pub(crate) fn is_mini_player() -> bool {
+    player_bar_style() == PlayerBarStyle::MiniPlayer
+}
+
+// ============================================================================
 // Seek Bar Style
 // ============================================================================
 
@@ -666,10 +970,10 @@ pub(crate) fn set_mini_player_seekbar_style(style: SeekbarStyle) {
 }
 
 /// The seek bar look the player bar draws right now: the mini player's in
-/// MiniPlayer mode, the normal bar's everywhere else.
+/// the Mini Player bar style, the Standard bar's otherwise.
 #[inline]
 pub(crate) fn active_seekbar_style() -> SeekbarStyle {
-    if track_info_display() == TrackInfoDisplay::MiniPlayer {
+    if is_mini_player() {
         mini_player_seekbar_style()
     } else {
         seekbar_style()
@@ -873,7 +1177,7 @@ pub(crate) fn set_playlists_artwork_overlay(enabled: bool) {
 use nokkvi_data::types::player_settings::{
     ARTWORK_AUTO_MAX_PCT_MAX, ARTWORK_AUTO_MAX_PCT_MIN, ARTWORK_COLUMN_WIDTH_PCT_MAX,
     ARTWORK_COLUMN_WIDTH_PCT_MIN, ARTWORK_VERTICAL_HEIGHT_PCT_MAX, ARTWORK_VERTICAL_HEIGHT_PCT_MIN,
-    ArtworkColumnMode, ArtworkCover, ArtworkStretchFit, TrackArtwork,
+    ArtworkColumnMode, ArtworkCover, ArtworkStretchFit, CoverPaneFit, TrackArtwork,
 };
 
 // Encoding NOTE: the bytes are the enum's declaration discriminants and are
@@ -906,6 +1210,14 @@ atomic_u8_enum! {
         HideInTheater,
         HideEverywhere,
     } default Show
+}
+
+atomic_u8_enum! {
+    CoverPaneFit {
+        Native,
+        Crop,
+        Stretch,
+    } default Native
 }
 
 atomic_u8_enum! {
@@ -956,6 +1268,48 @@ pub(crate) fn set_artwork_cover(cover: ArtworkCover) {
     UI_MODE
         .artwork_cover
         .store(cover.to_u8(), Ordering::Relaxed);
+}
+
+/// Returns the Cover Pane Fit setting (how a pane layout's Cover and Now
+/// Playing panes size the cover).
+#[inline]
+pub(crate) fn cover_pane_fit() -> CoverPaneFit {
+    CoverPaneFit::from_u8(UI_MODE.cover_pane_fit.load(Ordering::Relaxed))
+}
+
+/// Set the Cover Pane Fit setting.
+#[inline]
+pub(crate) fn set_cover_pane_fit(fit: CoverPaneFit) {
+    UI_MODE.cover_pane_fit.store(fit.to_u8(), Ordering::Relaxed);
+}
+
+/// Returns the Theater Cover Fit setting (how Theater Mode sizes the
+/// cover).
+#[inline]
+pub(crate) fn theater_cover_fit() -> CoverPaneFit {
+    CoverPaneFit::from_u8(UI_MODE.theater_cover_fit.load(Ordering::Relaxed))
+}
+
+/// Set the Theater Cover Fit setting.
+#[inline]
+pub(crate) fn set_theater_cover_fit(fit: CoverPaneFit) {
+    UI_MODE
+        .theater_cover_fit
+        .store(fit.to_u8(), Ordering::Relaxed);
+}
+
+/// Returns the Extend Cover Edges setting: whether a cover drawn at Native
+/// Shape (a cover pane, Theater Mode) has its outer edges stretched across
+/// the backdrop beside it (`widgets::cover_edge_fill`).
+#[inline]
+pub(crate) fn cover_extend_edges() -> bool {
+    UI_MODE.cover_extend_edges.load(Ordering::Relaxed)
+}
+
+/// Set the Extend Cover Edges setting.
+#[inline]
+pub(crate) fn set_cover_extend_edges(enabled: bool) {
+    UI_MODE.cover_extend_edges.store(enabled, Ordering::Relaxed);
 }
 
 /// Returns the Track Artwork setting (which cover a song shows), for the

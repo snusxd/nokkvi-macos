@@ -1,14 +1,14 @@
 //! Genre data loading and component message handlers
 
 use iced::Task;
-use nokkvi_data::backend::genres::GenreUIViewData;
+use nokkvi_data::{backend::genres::GenreUIViewData, types::batch::BatchItem};
 use tracing::debug;
 
 use crate::{
     Nokkvi, View,
-    app_message::{ArtworkMessage, CollageTarget, FindMessage, Message, NavigationMessage},
-    update::GenresTarget,
-    views::{self, GenresAction, GenresMessage, HasCommonAction},
+    app_message::{ArtworkMessage, CollageTarget, Message, NavigationMessage},
+    update::{GenresTarget, components::RowItems},
+    views::{self, GenresAction, GenresMessage},
 };
 
 impl Nokkvi {
@@ -130,7 +130,7 @@ impl Nokkvi {
     }
 
     pub(crate) fn handle_genres(&mut self, msg: views::GenresMessage) -> Task<Message> {
-        if let Some(task) = crate::update::dispatch_view_chrome(self, &msg, crate::View::Genres) {
+        if let Some(task) = crate::update::dispatch_view_chrome(self, &msg, View::Genres) {
             return task;
         }
         // Capture child album ids before consuming `msg` so we can fan out
@@ -169,123 +169,58 @@ impl Nokkvi {
             );
         }
 
-        // User-driven changes supersede any in-flight find-and-expand chain.
-        if matches!(
-            action,
-            GenresAction::SearchChanged(_)
-                | GenresAction::SortModeChanged(_)
-                | GenresAction::SortOrderChanged(_)
-                | GenresAction::RefreshViewData
-        ) {
-            self.cancel_pending_expand();
-        }
-
-        // Handle common actions (SearchChanged, SortModeChanged, SortOrderChanged)
-        if let Some(task) = self.handle_common_view_action(
-            action.as_common(),
-            Message::LoadGenres,
-            "persist_genres_prefs",
-            self.genres_page.common.current_sort_mode,
-            self.genres_page.common.sort_ascending,
-            |shell, vt, asc| async move { shell.settings().set_genres_prefs(vt, asc).await },
-        ) {
-            return task;
-        }
-
         match action {
-            GenresAction::PlayGenre(genre, force) => {
-                // Browsing panel: redirect play → add to queue (insert at
-                // drag-drop position when one is pending, else append). An
-                // add, so it runs before the play prologue.
-                let genre_ref = &genre;
-                if let Some(task) = self.redirect_play_to_queue_in_browsing_panel(
-                    |app| {
-                        let label = format!("Added '{}' to queue", genre_ref.name);
-                        let genre = genre_ref.clone();
-                        app.shell_fire_and_forget_task(
-                            move |shell| async move { shell.add_genre_to_queue(&genre).await },
-                            label,
-                            "add genre to queue",
-                        )
-                    },
-                    |app, pos| {
-                        let label =
-                            format!("Inserted '{}' at position {}", genre_ref.name, pos + 1);
-                        let genre = genre_ref.clone();
-                        app.shell_fire_and_forget_task(
-                            move |shell| async move {
-                                shell.insert_genre_at_position(&genre, pos).await
-                            },
-                            label,
-                            "insert genre to queue",
-                        )
-                    },
-                ) {
-                    return task;
+            GenresAction::Common(common) => {
+                // A search, sort or refresh supersedes an in-flight
+                // find-and-expand chain.
+                if common.reloads() {
+                    self.cancel_pending_expand();
                 }
-                // Both branches play. Append and Play keeps the queue and
-                // anything still filling it, so it only guards; the replacing
-                // play runs the whole prologue inside `queue_play_task`.
-                use nokkvi_data::types::player_settings::EnterBehavior;
-                if self.settings.enter_behavior == EnterBehavior::AppendAndPlay {
-                    self.guard_play_action();
-                    self.clear_active_playlist();
-                    let label = format!("Playing '{}'", genre.name);
-                    let shuffle = self.activate_shuffle_directive(force, false);
-                    return self.shell_fire_and_forget_task(
-                        move |shell| async move { shell.add_genre_and_play(&genre, shuffle).await },
-                        label,
-                        "append genre and play",
-                    );
-                }
-                // PlayAll / PlaySingle: replace queue with genre
-                let shuffle = self.activate_shuffle_directive(force, false);
-                return self.queue_play_task(
-                    move |shell| async move { shell.play_genre(&genre, shuffle).await },
-                    || Message::Navigation(NavigationMessage::SwitchView(View::Queue)),
-                    "Failed to play genre".into(),
+                return self.handle_common_view_action(
+                    common,
+                    Message::LoadGenres,
+                    "persist_genres_prefs",
+                    self.genres_page.common.current_sort_mode,
+                    self.genres_page.common.sort_ascending,
+                    |shell, vt, asc| async move { shell.settings().set_genres_prefs(vt, asc).await },
                 );
             }
-            GenresAction::PlayBatch(payload, force) => {
-                self.genres_page
-                    .common
-                    .slot_list
-                    .clear_selection_indices_only();
-                return self.play_batch_task(payload, force);
+            GenresAction::PlayGenre(genre, force) => {
+                let items = RowItems::row(BatchItem::Genre(genre.clone()), genre.name.clone());
+                return self.activate_row_task(View::Genres, items, force, move |app, _| {
+                    let shuffle = app.activate_shuffle_directive(force, false);
+                    app.queue_play_task(
+                        move |shell| async move { shell.play_genre(&genre, shuffle).await },
+                        || Message::Navigation(NavigationMessage::QueueAfterPlay),
+                        "Failed to play genre".into(),
+                    )
+                });
             }
             GenresAction::PlaySelection(payload, force) => {
                 self.genres_page
                     .common
                     .slot_list
                     .clear_selection_indices_only();
-                return self.play_selection_task(payload, force);
+                return self.play_selection_task(View::Genres, payload, force);
             }
-            GenresAction::AddBatchToQueue(payload) => {
-                return self.add_or_insert_batch_to_queue_task(payload);
-            }
+            GenresAction::Row(action) => return self.handle_row_action(action),
             GenresAction::PlayAlbum(album_id, force) => {
-                // Browsing panel: redirect play → add to queue, before the
-                // play prologue since it is an add.
-                if self.library_play_adds_to_queue() {
-                    let name = self
-                        .genres_page
-                        .expansion
-                        .children
-                        .iter()
-                        .find(|a| a.id == album_id)
-                        .map_or_else(|| "album".to_string(), |a| a.name.clone());
-                    return self.shell_fire_and_forget_task(
-                        move |shell| async move { shell.add_album_to_queue(&album_id).await },
-                        format!("Added '{name}' to queue"),
-                        "add album to queue from genre",
-                    );
-                }
-                let shuffle = self.activate_shuffle_directive(force, false);
-                return self.queue_play_task(
-                    move |shell| async move { shell.play_album(&album_id, shuffle).await },
-                    || Message::Navigation(NavigationMessage::SwitchView(View::Queue)),
-                    "Failed to play album from genre".into(),
-                );
+                let name = self
+                    .genres_page
+                    .expansion
+                    .children
+                    .iter()
+                    .find(|a| a.id == album_id)
+                    .map_or_else(|| "album".to_string(), |a| a.name.clone());
+                let items = RowItems::row(BatchItem::Album(album_id.clone()), name);
+                return self.activate_row_task(View::Genres, items, force, move |app, _| {
+                    let shuffle = app.activate_shuffle_directive(force, false);
+                    app.queue_play_task(
+                        move |shell| async move { shell.play_album(&album_id, shuffle).await },
+                        || Message::Navigation(NavigationMessage::QueueAfterPlay),
+                        "Failed to play album from genre".into(),
+                    )
+                });
             }
 
             GenresAction::ExpandGenre(genre_id) => {
@@ -392,47 +327,10 @@ impl Nokkvi {
             GenresAction::ToggleStar(item_id, kind, star) => {
                 return self.toggle_star_with_revert_task(item_id, kind, star);
             }
-            GenresAction::AddBatchToMix(seeds) => {
-                return self.add_seeds_to_mix(seeds);
-            }
-            GenresAction::InstantMix(request) => {
-                return self.start_instant_mix(request);
-            }
-            GenresAction::AddBatchToPlaylist(payload) => {
-                return self.handle_add_batch_to_playlist(payload);
-            }
-            GenresAction::PlayNextBatch(payload) => {
-                return self.play_next_batch_task(payload);
-            }
-            GenresAction::FindSimilar(id, seed_name) => {
-                return Task::done(Message::Find(FindMessage::Similar { id, seed_name }));
-            }
-            GenresAction::ShowInfo(item) => {
-                return self.update(Message::InfoModal(
-                    crate::widgets::info_modal::InfoModalMessage::Open(item),
-                ));
-            }
-            GenresAction::ShowAlbumInFolder(album_id) => {
-                return self.show_album_in_folder_task(album_id);
-            }
-            GenresAction::ShowSongInFolder(path) => {
-                return self.handle_show_in_folder(path);
-            }
             GenresAction::ColumnVisibilityChanged(col, value) => {
                 return self.persist_column_visibility(col, value);
             }
-            // Common actions: `handle_common_view_action` above returned early for
-            // each of these. `None` has nothing to do.
-            GenresAction::SearchChanged(_)
-            | GenresAction::SortModeChanged(_)
-            | GenresAction::SortOrderChanged(_)
-            | GenresAction::RefreshViewData
-            | GenresAction::CenterOnPlaying
-            | GenresAction::NavigateAndFilter(..)
-            | GenresAction::NavigateAndExpandArtist(_)
-            | GenresAction::SimilarArtists(_)
-            | GenresAction::NavigateAndExpandAlbum(_)
-            | GenresAction::None => {}
+            GenresAction::None => {}
         }
 
         self.append_expansion_album_prefetch(cmd.map(Message::Genres), expansion_album_ids)

@@ -37,6 +37,9 @@ use crate::{
 mod artwork_prefetch;
 pub(crate) mod cover_job;
 pub(crate) mod custom_artwork;
+mod playing;
+mod row_activation;
+mod row_menu;
 // Canonical artwork-prefetch helpers live in the `artwork_prefetch` submodule
 // (the one path-reached unit here); re-exported so call sites keep using
 // `components::<fn>` unchanged.
@@ -44,6 +47,18 @@ pub(crate) mod custom_artwork;
 // besides its callers inside `artwork_prefetch`, the playlist custom-cover
 // prefetch (`update/playlist_artwork.rs`) routes through it too.
 pub(crate) use artwork_prefetch::should_refetch;
+pub(crate) use playing::{Playing, PlayingSong, PlayingText};
+pub(crate) use row_activation::{ReplaceWith, RowItems};
+
+/// The prologue a queue play runs ([`Nokkvi::queue_play_task`] and its
+/// siblings): every play runs `guard_play_action` first.
+#[derive(Debug, Clone, Copy)]
+enum PlayPrologue {
+    /// The play replaces the queue: `enter_new_playback_context` too.
+    Replace,
+    /// Append & Play keeps the queue: only its Playing From header goes.
+    Append,
+}
 
 /// Drop iced keyboard focus everywhere by focusing a sentinel Id no widget
 /// owns — `operation::focus` unfocuses every non-matching focusable. The
@@ -202,7 +217,8 @@ impl Nokkvi {
     /// queue mode so the upcoming queue play leaves the app in queue mode.
     /// Every call is a new play attempt, so a play calls it once:
     /// [`Self::queue_play_task`] runs it for every queue-replacing play, and
-    /// an Append and Play branch (which keeps the queue) calls it alone.
+    /// [`Self::queue_append_play_task`] for an Append & Play (which keeps the
+    /// queue).
     ///
     /// Nothing blocks a play any more: the playlist editor
     /// (`View::PlaylistEditor`) owns a track buffer fully decoupled from the
@@ -238,10 +254,11 @@ impl Nokkvi {
 
     /// Reset state tied to the *previous* playback context.
     ///
-    /// Call from play handlers that mutate the queue (replace, append-and-play,
-    /// roulette pick, batch play). Skip from `QueueAction::PlaySong` — that
-    /// path only moves the current-track pointer and must preserve the loaded
-    /// playlist header.
+    /// Run by the queue-replacing plays' prologue ([`Self::queue_play_task`]
+    /// and its siblings). Not by an Append & Play, which keeps the queue and
+    /// whatever is still filling it, and not by `QueueAction::PlaySong`, which
+    /// only moves the current-track pointer and must keep the loaded-playlist
+    /// header.
     pub(crate) fn enter_new_playback_context(&mut self) {
         self.cancel_progressive_queue_load();
         self.clear_active_playlist();
@@ -309,40 +326,6 @@ impl Nokkvi {
         Task::none()
     }
 
-    /// Play an entity by parsing an index string, looking up the item, and calling a shell method.
-    /// Used by albums and artists (parse index → get ID → shell → SwitchView).
-    ///
-    /// The play replaces the queue, so it goes through [`Self::queue_play_task`]
-    /// (play prologue + radio hand-back on failure). `items` borrows the list
-    /// only for the lookup, before that `&mut self` call.
-    pub(crate) fn play_entity_task<T, F, Fut>(
-        &mut self,
-        items: impl FnOnce(&Self) -> &[T],
-        index_str: &str,
-        entity_name: &'static str,
-        get_id: impl FnOnce(&T) -> String,
-        play_fn: F,
-    ) -> Task<Message>
-    where
-        F: FnOnce(nokkvi_data::backend::app_service::AppService, String) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = anyhow::Result<()>> + Send,
-    {
-        let Some(id) = index_str
-            .parse::<usize>()
-            .ok()
-            .and_then(|index| items(self).get(index))
-            .map(get_id)
-        else {
-            return Task::none();
-        };
-        debug!(" Playing {}: {}", entity_name, id);
-        self.queue_play_task(
-            move |shell| async move { play_fn(shell, id).await },
-            || Message::Navigation(NavigationMessage::SwitchView(View::Queue)),
-            format!("Failed to play {entity_name}"),
-        )
-    }
-
     /// A queue-replacing play: the play prologue
     /// ([`Self::guard_play_action`] + [`Self::enter_new_playback_context`]),
     /// the backend call, then `on_ok` or the `failure` toast. A play that
@@ -369,8 +352,8 @@ impl Nokkvi {
     /// the prologue would otherwise erase: the Playing From header a playlist
     /// play sets (`enter_new_playback_context` clears it). Every
     /// queue-replacing play goes through one of the two
-    /// (`the_play_prologue_is_not_copied`); a play that only appends
-    /// (Append and Play) calls [`Self::guard_play_action`] alone.
+    /// (`the_play_prologue_is_not_copied`); a play that appends (Append &
+    /// Play) goes through [`Self::queue_append_play_task`].
     pub(crate) fn queue_play_task_with<P, F, Fut>(
         &mut self,
         prepare: impl FnOnce(&mut Self) -> P,
@@ -383,7 +366,42 @@ impl Nokkvi {
         F: FnOnce(nokkvi_data::backend::app_service::AppService, P) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = anyhow::Result<()>> + Send,
     {
-        self.queue_play_task_inner(prepare, play, on_ok, failure, std::convert::identity)
+        self.queue_play_task_inner(
+            PlayPrologue::Replace,
+            prepare,
+            play,
+            move |()| on_ok(),
+            failure,
+            std::convert::identity,
+        )
+    }
+
+    /// An Append & Play (Enter / Click Behavior): a play that keeps the
+    /// queue, so its prologue is the guard alone ([`PlayPrologue::Append`]:
+    /// a running Songs load keeps filling the queue), with the attempt
+    /// bookkeeping and the radio hand-back on failure every queue play has.
+    /// `on_ok` gets what the play answered (the batch appends count the
+    /// songs they added). The row route's append
+    /// (`Nokkvi::activate_row_task`) is its one caller.
+    pub(crate) fn queue_append_play_task<T, F, Fut>(
+        &mut self,
+        play: F,
+        on_ok: impl FnOnce(T) -> Message + Send + 'static,
+        failure: String,
+    ) -> Task<Message>
+    where
+        T: Send + 'static,
+        F: FnOnce(nokkvi_data::backend::app_service::AppService) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = anyhow::Result<T>> + Send,
+    {
+        self.queue_play_task_inner(
+            PlayPrologue::Append,
+            |_| (),
+            move |shell, ()| play(shell),
+            on_ok,
+            failure,
+            std::convert::identity,
+        )
     }
 
     /// [`Self::queue_play_task`] for a caller that must hear back however
@@ -403,26 +421,41 @@ impl Nokkvi {
         F: FnOnce(nokkvi_data::backend::app_service::AppService) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = anyhow::Result<()>> + Send,
     {
-        self.queue_play_task_inner(|_| (), move |shell, ()| play(shell), on_ok, failure, settle)
+        self.queue_play_task_inner(
+            PlayPrologue::Replace,
+            |_| (),
+            move |shell, ()| play(shell),
+            move |()| on_ok(),
+            failure,
+            settle,
+        )
     }
 
-    /// The one body of the queue-replacing play builders: the prologue, the
-    /// play, and the outcome message handed through `settle`.
-    fn queue_play_task_inner<P, F, Fut>(
+    /// The one body of the queue play builders: the prologue, the play, and
+    /// the outcome message handed through `settle`.
+    fn queue_play_task_inner<P, T, F, Fut>(
         &mut self,
+        prologue: PlayPrologue,
         prepare: impl FnOnce(&mut Self) -> P,
         play: F,
-        on_ok: impl FnOnce() -> Message + Send + 'static,
+        on_ok: impl FnOnce(T) -> Message + Send + 'static,
         failure: String,
         settle: impl FnOnce(Message) -> Message + Send + 'static,
     ) -> Task<Message>
     where
         P: Send + 'static,
+        T: Send + 'static,
         F: FnOnce(nokkvi_data::backend::app_service::AppService, P) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = anyhow::Result<()>> + Send,
+        Fut: std::future::Future<Output = anyhow::Result<T>> + Send,
     {
         self.guard_play_action();
-        self.enter_new_playback_context();
+        match prologue {
+            PlayPrologue::Replace => self.enter_new_playback_context(),
+            // The queue stays, and so does a Songs load still filling it;
+            // the Playing From header goes, since the queue no longer
+            // matches the playlist it names.
+            PlayPrologue::Append => self.clear_active_playlist(),
+        }
         let prepared = prepare(self);
         let attempt = self.playback.play_attempt.current();
         // Only the play whose own guard left the station may bring it back:
@@ -437,15 +470,15 @@ impl Nokkvi {
         self.shell_task(
             move |shell| async move {
                 let result = play(shell.clone(), prepared).await;
-                let station_still_on = match (&result, left_station_url) {
-                    (Err(_), Some(url)) => shell.engine_source_is(&url).await,
+                let station_still_on = match (result.is_err(), left_station_url) {
+                    (true, Some(url)) => shell.engine_source_is(&url).await,
                     _ => false,
                 };
                 (result, station_still_on)
             },
             move |(result, station_still_on)| {
                 settle(match result {
-                    Ok(()) => on_ok(),
+                    Ok(value) => on_ok(value),
                     Err(e) => Self::queue_play_failure_message(
                         &e,
                         &failure,
@@ -454,127 +487,6 @@ impl Nokkvi {
                 })
             },
         )
-    }
-
-    /// Add an entity to queue by parsing an index string, looking up the item, and calling a shell method.
-    /// Used by albums, artists, genres, playlists (all follow: parse index → get ID → shell → LoadQueue).
-    pub(crate) fn add_entity_to_queue_task<T, F, Fut>(
-        &self,
-        items: &[T],
-        index_str: &str,
-        entity_name: &'static str,
-        get_id: impl FnOnce(&T) -> String,
-        get_name: impl FnOnce(&T) -> String,
-        add_fn: F,
-    ) -> Task<Message>
-    where
-        F: FnOnce(nokkvi_data::backend::app_service::AppService, String) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = anyhow::Result<()>> + Send,
-    {
-        if let Ok(index) = index_str.parse::<usize>()
-            && let Some(item) = items.get(index)
-        {
-            let id = get_id(item);
-            let name = get_name(item);
-            debug!(
-                " Adding {} '{}' to queue: index {}",
-                entity_name, name, index
-            );
-            return self.shell_task(
-                move |shell| async move { add_fn(shell, id).await },
-                move |result| match result {
-                    Ok(()) => {
-                        info!(" Added {} '{}' to queue", entity_name, name);
-                        Message::Toast(crate::app_message::ToastMessage::PushThen(
-                            nokkvi_data::types::toast::Toast::new(
-                                format!("Added '{name}' to queue"),
-                                nokkvi_data::types::toast::ToastLevel::Success,
-                            ),
-                            Box::new(Message::LoadQueue),
-                        ))
-                    }
-                    Err(e) => {
-                        if let Some(msg) = session_expired_message(&e) {
-                            return msg;
-                        }
-                        error!(" Failed to add {} to queue: {}", entity_name, e);
-                        Message::Toast(crate::app_message::ToastMessage::Push(
-                            nokkvi_data::types::toast::Toast::new(
-                                format!("Failed to add {entity_name} to queue: {e}"),
-                                nokkvi_data::types::toast::ToastLevel::Error,
-                            ),
-                        ))
-                    }
-                },
-            );
-        }
-        Task::none()
-    }
-
-    /// Insert an entity into the queue at a specific position.
-    /// Same as `add_entity_to_queue_task` but inserts at `position` instead of appending.
-    /// Used when a cross-pane drag drop targets a specific queue slot.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors add_entity_to_queue_task's arguments plus the insert position"
-    )]
-    pub(crate) fn insert_entity_to_queue_at_position_task<T, F, Fut>(
-        &self,
-        items: &[T],
-        index_str: &str,
-        entity_name: &'static str,
-        position: usize,
-        get_id: impl FnOnce(&T) -> String,
-        get_name: impl FnOnce(&T) -> String,
-        insert_fn: F,
-    ) -> Task<Message>
-    where
-        F: FnOnce(nokkvi_data::backend::app_service::AppService, String, usize) -> Fut
-            + Send
-            + 'static,
-        Fut: std::future::Future<Output = anyhow::Result<()>> + Send,
-    {
-        if let Ok(index) = index_str.parse::<usize>()
-            && let Some(item) = items.get(index)
-        {
-            let id = get_id(item);
-            let name = get_name(item);
-            debug!(
-                " Inserting {} '{}' at queue position {}: index {}",
-                entity_name, name, position, index
-            );
-            return self.shell_task(
-                move |shell| async move { insert_fn(shell, id, position).await },
-                move |result| match result {
-                    Ok(()) => {
-                        info!(
-                            " Inserted {} '{}' at queue position {}",
-                            entity_name, name, position
-                        );
-                        Message::Toast(crate::app_message::ToastMessage::PushThen(
-                            nokkvi_data::types::toast::Toast::new(
-                                format!("Inserted '{name}' at position {}", position + 1),
-                                nokkvi_data::types::toast::ToastLevel::Success,
-                            ),
-                            Box::new(Message::LoadQueue),
-                        ))
-                    }
-                    Err(e) => {
-                        if let Some(msg) = session_expired_message(&e) {
-                            return msg;
-                        }
-                        error!(" Failed to insert {} to queue: {}", entity_name, e);
-                        Message::Toast(crate::app_message::ToastMessage::Push(
-                            nokkvi_data::types::toast::Toast::new(
-                                format!("Failed to add {entity_name} to queue: {e}"),
-                                nokkvi_data::types::toast::ToastLevel::Error,
-                            ),
-                        ))
-                    }
-                },
-            );
-        }
-        Task::none()
     }
 
     /// Persist view preferences (sort mode + sort order) and return a load task.
@@ -610,7 +522,7 @@ impl Nokkvi {
     /// ```ignore
     /// self.shell_action_task(
     ///     move |shell| async move { shell.play_genre(&name).await },
-    ///     Message::Navigation(NavigationMessage::SwitchView(View::Queue)),
+    ///     Message::Navigation(NavigationMessage::QueueAfterPlay),
     ///     "play genre",
     /// )
     /// ```
@@ -805,11 +717,9 @@ impl Nokkvi {
         )
     }
 
-    /// Handle the common view actions (SearchChanged, SortModeChanged, SortOrderChanged, None)
-    /// that are identical across all 5 non-Queue views.
-    ///
-    /// Returns `Some(task)` if the action was handled, `None` if it's view-specific
-    /// and the caller should continue with its own match arms.
+    /// Run a library view's common action (`XAction::Common`): the same
+    /// for Albums, Artists, Genres, Playlists and Songs, given the view's
+    /// reload message and how it saves its sort.
     pub(crate) fn handle_common_view_action<F, Fut>(
         &self,
         common_action: views::CommonViewAction,
@@ -818,7 +728,7 @@ impl Nokkvi {
         sort_mode: crate::widgets::view_header::SortMode,
         sort_ascending: bool,
         persist_fn: F,
-    ) -> Option<Task<Message>>
+    ) -> Task<Message>
     where
         F: FnOnce(
                 nokkvi_data::backend::app_service::AppService,
@@ -831,114 +741,84 @@ impl Nokkvi {
         Fut: std::future::Future<Output = anyhow::Result<()>> + Send,
     {
         match common_action {
-            views::CommonViewAction::SearchChanged => Some(Task::done(reload_msg)),
+            views::CommonViewAction::SearchChanged => Task::done(reload_msg),
             views::CommonViewAction::SortModeChanged(new_sort_mode) => {
                 let pf = persist_fn;
-                Some(self.persist_view_prefs(
-                    persist_name,
-                    new_sort_mode,
-                    sort_ascending,
-                    reload_msg,
-                    pf,
-                ))
+                self.persist_view_prefs(persist_name, new_sort_mode, sort_ascending, reload_msg, pf)
             }
             views::CommonViewAction::SortOrderChanged(ascending) => {
                 let pf = persist_fn;
-                Some(self.persist_view_prefs(persist_name, sort_mode, ascending, reload_msg, pf))
+                self.persist_view_prefs(persist_name, sort_mode, ascending, reload_msg, pf)
             }
             views::CommonViewAction::RefreshViewData => {
                 // Return the reload message to bust the cache and refetch from source
-                Some(Task::done(reload_msg))
+                Task::done(reload_msg)
             }
-            views::CommonViewAction::CenterOnPlaying => Some(Task::done(Message::Hotkey(
+            views::CommonViewAction::CenterOnPlaying => Task::done(Message::Hotkey(
                 crate::app_message::HotkeyMessage::CenterOnPlaying,
-            ))),
+            )),
             views::CommonViewAction::NavigateAndFilter(view, filter) => {
-                if self.browsing_panel.is_some() && self.current_view == crate::View::Queue {
-                    let browse_view = match view {
-                        crate::View::Albums => Some(crate::views::BrowsingView::Albums),
-                        crate::View::Songs => Some(crate::views::BrowsingView::Songs),
-                        crate::View::Artists => Some(crate::views::BrowsingView::Artists),
-                        crate::View::Genres => Some(crate::views::BrowsingView::Genres),
-                        crate::View::Queue
-                        | crate::View::Playlists
-                        | crate::View::Radios
-                        | crate::View::Harbour
-                        | crate::View::Settings
-                        | crate::View::PlaylistEditor => None,
-                    };
-                    if browse_view.is_some() {
-                        return Some(Task::done(Message::Navigation(
-                            NavigationMessage::NavigateAndFilter {
-                                view,
-                                filter,
-                                for_browsing_pane: true,
-                            },
-                        )));
-                    }
-                }
-                Some(Task::done(Message::Navigation(
-                    NavigationMessage::NavigateAndFilter {
+                if self.jump_lands_in_browsing_pane(view) {
+                    return Task::done(Message::Navigation(NavigationMessage::NavigateAndFilter {
                         view,
                         filter,
-                        for_browsing_pane: false,
-                    },
-                )))
+                        for_browsing_pane: true,
+                    }));
+                }
+                Task::done(Message::Navigation(NavigationMessage::NavigateAndFilter {
+                    view,
+                    filter,
+                    for_browsing_pane: false,
+                }))
             }
             views::CommonViewAction::NavigateAndExpandAlbum(album_id) => {
-                if self.browsing_panel.is_some() && self.current_view == crate::View::Queue {
-                    return Some(Task::done(Message::Navigation(NavigationMessage::Expand(
+                if self.jump_lands_in_browsing_pane(crate::View::Albums) {
+                    return Task::done(Message::Navigation(NavigationMessage::Expand(
                         crate::state::PendingExpand::Album {
                             album_id,
                             for_browsing_pane: true,
                         },
-                    ))));
+                    )));
                 }
-                Some(Task::done(Message::Navigation(NavigationMessage::Expand(
+                Task::done(Message::Navigation(NavigationMessage::Expand(
                     crate::state::PendingExpand::Album {
                         album_id,
                         for_browsing_pane: false,
                     },
-                ))))
+                )))
             }
             views::CommonViewAction::NavigateAndExpandArtist(artist_id) => {
-                if self.browsing_panel.is_some() && self.current_view == crate::View::Queue {
-                    return Some(Task::done(Message::Navigation(NavigationMessage::Expand(
+                if self.jump_lands_in_browsing_pane(crate::View::Artists) {
+                    return Task::done(Message::Navigation(NavigationMessage::Expand(
                         crate::state::PendingExpand::Artist {
                             artist_id,
                             for_browsing_pane: true,
                         },
-                    ))));
+                    )));
                 }
-                Some(Task::done(Message::Navigation(NavigationMessage::Expand(
+                Task::done(Message::Navigation(NavigationMessage::Expand(
                     crate::state::PendingExpand::Artist {
                         artist_id,
                         for_browsing_pane: false,
                     },
-                ))))
+                )))
             }
             views::CommonViewAction::NavigateAndExpandGenre(genre_name) => {
-                if self.browsing_panel.is_some() && self.current_view == crate::View::Queue {
-                    return Some(Task::done(Message::Navigation(NavigationMessage::Expand(
+                if self.jump_lands_in_browsing_pane(crate::View::Genres) {
+                    return Task::done(Message::Navigation(NavigationMessage::Expand(
                         crate::state::PendingExpand::Genre {
                             genre_name,
                             for_browsing_pane: true,
                         },
-                    ))));
+                    )));
                 }
-                Some(Task::done(Message::Navigation(NavigationMessage::Expand(
+                Task::done(Message::Navigation(NavigationMessage::Expand(
                     crate::state::PendingExpand::Genre {
                         genre_name,
                         for_browsing_pane: false,
                     },
-                ))))
-            }
-            views::CommonViewAction::SimilarArtists(artist) => {
-                Some(Task::done(Message::SimilarArtistsModal(
-                    crate::widgets::similar_artists_modal::SimilarArtistsModalMessage::Open(artist),
                 )))
             }
-            views::CommonViewAction::None | views::CommonViewAction::ViewSpecific => None,
         }
     }
 
@@ -1223,87 +1103,31 @@ impl Nokkvi {
         )
     }
 
-    /// Redirect a play action to a queue-add task when the browsing panel is open.
-    ///
-    /// All five library views (Albums, Artists, Genres, Playlists, Songs) share
-    /// the same play-redirect shape inside split-view: when `browsing_panel` is
-    /// present, instead of replacing the queue, they enqueue the entity — at a
-    /// drag-drop target position if one is pending, else appended to the end.
-    /// Per-entity differences (id parsing, name lookup, async backend call)
-    /// stay in the caller's `add_task` / `insert_task` closures, so this helper
-    /// owns only the shared shape:
-    /// - Returns `None` unless the split view is on screen
-    ///   ([`Self::library_play_adds_to_queue`]; caller proceeds with
-    ///   normal play flow).
-    /// - Returns `Some(insert_task(pos))` when a drag-drop position is pending
-    ///   (consumes it via `take()`).
-    /// - Otherwise returns `Some(add_task())`.
-    ///
-    /// **Contract**: call this BEFORE the play prologue
-    /// (`guard_play_action` + `enter_new_playback_context`). The redirect is
-    /// an add to the queue, so like Add to Queue it leaves radio mode and the
-    /// loaded-playlist header alone; only a real play runs the prologue.
-    pub(crate) fn redirect_play_to_queue_in_browsing_panel<A, I>(
-        &mut self,
-        add_task: A,
-        insert_task: I,
-    ) -> Option<Task<Message>>
-    where
-        A: FnOnce(&mut Self) -> Task<Message>,
-        I: FnOnce(&mut Self, usize) -> Task<Message>,
-    {
-        if !self.library_play_adds_to_queue() {
-            return None;
-        }
-        if let Some(pos) = self.cross_pane_drag.pending_queue_insert_position.take() {
-            return Some(insert_task(self, pos));
-        }
-        Some(add_task(self))
-    }
-
-    /// Whether a library play is redirected to an add: only while the split
-    /// view is on screen, where the library pages sit in the browsing pane
-    /// beside the queue (or a Tracks editor session). The panel itself
-    /// survives a switch to another view, so `browsing_panel.is_some()` alone
-    /// would turn Enter in a full library view into an add.
-    pub(crate) fn library_play_adds_to_queue(&self) -> bool {
+    /// Whether a play in `view`'s library page is redirected to an add: only
+    /// while the split view is on screen, where the library pages sit in the
+    /// browsing pane beside the queue (or a Tracks editor session). The panel
+    /// itself survives a switch to another view, so `browsing_panel.is_some()`
+    /// alone would turn Enter in a full library view into an add. With panes
+    /// up a library view can be on screen in a pane of its own beside the
+    /// split view, and plays as it does anywhere: only the panel's own tab
+    /// adds.
+    pub(crate) fn library_play_adds_to_queue(&self, view: crate::View) -> bool {
         self.split_view_active()
+            && (!self.layout_active()
+                || self
+                    .browsing_panel
+                    .as_ref()
+                    .is_some_and(|panel| panel.active_view.view() == Some(view)))
     }
 
-    /// Enqueue a batch, inserting at a drag-drop position when one is pending.
-    ///
-    /// Takes `cross_pane_drag.pending_queue_insert_position` via `take()` — the
-    /// position is consumed even when the insert path is not taken, so callers
-    /// must not pre-take it.
+    /// Enqueue a batch (Shift+A, a row menu's Add to Queue), inserting at a
+    /// drag-drop position when one is pending: the row route's add body
+    /// ([`Self::add_or_insert_to_queue_task`]), whose toast counts songs.
     pub(crate) fn add_or_insert_batch_to_queue_task(
         &mut self,
         payload: nokkvi_data::types::batch::BatchPayload,
     ) -> Task<Message> {
-        if let Some(pos) = self.cross_pane_drag.pending_queue_insert_position.take() {
-            // While a playlist edit session is active the drop target is the
-            // editor's LEFT pane, so resolve the dragged item(s) into editor
-            // view-data rows and splice them into the editor buffer at the drop
-            // slot — the live queue / engine / redb are never touched (plan
-            // §5.6). Resolving is async because building rows needs the
-            // server_url/credential for artwork URLs, mirroring the queue
-            // insert path's data flow.
-            if self.playlist_editor.is_some() {
-                return self.shell_task(
-                    move |shell| async move { shell.resolve_batch_for_editor(payload).await },
-                    move |result| Self::editor_batch_resolved_message(result, pos),
-                );
-            }
-            return self.shell_labeled_queue_task(
-                move |shell| async move { shell.insert_batch_at_position(payload, pos).await },
-                move |count| songs_inserted_text(count, pos),
-                "insert batch to queue",
-            );
-        }
-        self.shell_labeled_queue_task(
-            move |shell| async move { shell.add_batch_to_queue(payload).await },
-            songs_added_text,
-            "add batch to queue",
-        )
+        self.add_or_insert_to_queue_task(RowItems::batch(payload))
     }
 
     /// Map a batch dropped into the playlist editor, resolved into editor
@@ -1347,34 +1171,37 @@ impl Nokkvi {
         }
     }
 
-    /// Enter / Ctrl+Enter on a multi-selection in a library view. From the
-    /// split view's library pane it adds the selection to the queue, as Enter
-    /// on a single row there does; anywhere else it replaces the queue with
-    /// the selection and plays.
+    /// Enter / Ctrl+Enter on a multi-selection in a library view (and on an
+    /// artist's release-type section header, which stands for its albums):
+    /// the row route ([`Self::activate_row_task`]) with the selection as
+    /// the item, so it adds from the split view's library pane, appends and
+    /// plays under Append & Play, and replaces the queue otherwise.
     pub(crate) fn play_selection_task(
         &mut self,
+        view: crate::View,
         payload: nokkvi_data::types::batch::BatchPayload,
         force: bool,
     ) -> Task<Message> {
-        if self.library_play_adds_to_queue() {
-            return self.add_or_insert_batch_to_queue_task(payload);
-        }
-        self.play_batch_task(payload, force)
+        let replace_with = payload.clone();
+        self.activate_row_task(view, RowItems::batch(payload), force, move |app, _| {
+            app.play_batch_task(replace_with, force)
+        })
     }
 
     /// Replace the queue with a batch and navigate to the Queue view.
     ///
-    /// Sibling of [`Self::add_or_insert_batch_to_queue_task`] /
-    /// [`Self::play_next_batch_task`] for the third batch-action shape:
-    /// queue replacement + navigation, used by the five library views'
-    /// PlayBatch arms and Harbour. The queue is being replaced, so the helper
-    /// runs the play prologue itself ([`Self::guard_play_action`] +
+    /// Sibling of [`Self::add_or_insert_batch_to_queue_task`] for the
+    /// queue-replacing batch shape: queue replacement + navigation, used by
+    /// the row menus' Shuffle Play, a multi-selection's Enter and Harbour.
+    /// The queue is being replaced, so the helper runs the play prologue
+    /// itself ([`Self::guard_play_action`] +
     /// [`Self::enter_new_playback_context`]) and uses `shell_task` +
     /// `Navigation::SwitchView(Queue)` on success.
     ///
-    /// Callers should clear their per-view `selected_indices` BEFORE invoking
-    /// this helper (selection state is per-view and not accessible from here).
-    /// Similar plays through [`Self::play_batch_in_place_task`] instead.
+    /// The selection is the caller's to clear (it is per-view): a row
+    /// menu's resolve already did, a multi-selection's Enter clears it in
+    /// the root handler. Similar's Replace Queue with All Found plays
+    /// through [`Self::play_batch_in_place_task`] instead.
     pub(crate) fn play_batch_task(
         &mut self,
         payload: nokkvi_data::types::batch::BatchPayload,
@@ -1388,7 +1215,7 @@ impl Nokkvi {
         debug!(" Playing batch of {} items (shuffle={:?})", len, shuffle);
         self.queue_play_task(
             move |shell| async move { shell.play_batch(payload, shuffle).await },
-            || Message::Navigation(NavigationMessage::SwitchView(View::Queue)),
+            || Message::Navigation(NavigationMessage::QueueAfterPlay),
             "Failed to play batch".to_string(),
         )
     }
@@ -1470,21 +1297,6 @@ impl Nokkvi {
             self.toast_success(format!("Added {} to the mix", Noun::SEED.count(added)));
         }
         Task::none()
-    }
-
-    /// Fire a play-next-batch task, warning if shuffle is active.
-    pub(crate) fn play_next_batch_task(
-        &mut self,
-        payload: nokkvi_data::types::batch::BatchPayload,
-    ) -> Task<Message> {
-        if self.modes.random {
-            self.toast_warn("Shuffle is on — next tracks will be random, not these");
-        }
-        self.shell_fire_and_forget_task(
-            move |shell| async move { shell.play_next_batch(payload).await },
-            "Added batch to play next".to_string(),
-            "play next batch",
-        )
     }
 
     /// Fresh-fetch a song by id and open the Get Info modal with the full
@@ -1650,20 +1462,16 @@ impl Nokkvi {
     /// Whether the currently playing track is starred.
     /// Used to render the star/unstar label in the strip context menu.
     pub(crate) fn is_current_track_starred(&self) -> bool {
-        let Some(song_id) = &self.scrobble.current_song_id else {
-            return false;
-        };
-        self.library
-            .queue_songs
-            .iter()
-            .find(|s| &s.id == song_id)
-            .is_some_and(|s| s.starred)
+        self.playing()
+            .song()
+            .and_then(|song| self.queue_row(song))
+            .is_some_and(|row| row.starred)
     }
 
     /// Toggle star on the currently playing track via the strip context menu.
     /// Uses the existing `star_item_task` pattern with optimistic update.
     pub(crate) fn handle_toggle_star_for_playing_track(&mut self) -> Task<Message> {
-        let Some(song_id) = self.scrobble.current_song_id.clone() else {
+        let Some(song_id) = self.playing().song_id().map(str::to_owned) else {
             self.toast_warn("No track is currently playing");
             return Task::none();
         };
@@ -1725,43 +1533,65 @@ impl Nokkvi {
 
     /// Open Find Similar tab for the currently playing track.
     pub(crate) fn handle_find_similar_for_playing_track(&mut self) -> Task<Message> {
-        let Some(song_id) = self.scrobble.current_song_id.clone() else {
-            self.toast_warn("No track is currently playing");
-            return Task::none();
-        };
-        Task::done(Message::Find(FindMessage::Similar {
-            id: song_id,
-            seed_name: self.playback.title.clone(),
-        }))
+        match self.find_similar_for_playing() {
+            Ok(ask) => Task::done(Message::Find(ask)),
+            Err(why) => {
+                self.toast_warn(why);
+                Task::none()
+            }
+        }
+    }
+
+    /// What Find Similar asks for the playing track, or why it asks nothing.
+    /// A station has no song to seed it (the queue song behind it is not
+    /// playing).
+    pub(crate) fn find_similar_for_playing(&self) -> Result<FindMessage, &'static str> {
+        match self.playing() {
+            Playing::Song(song) => Ok(FindMessage::Similar {
+                id: song.song_id.to_owned(),
+                seed_name: self.playing_text().title.to_owned(),
+            }),
+            Playing::Station(_) => Err("Find Similar is not available during radio playback"),
+            Playing::Nothing => Err("No track is currently playing"),
+        }
     }
 
     /// Open Top Songs tab for the currently playing track's artist.
     pub(crate) fn handle_find_top_songs_for_playing_track(&mut self) -> Task<Message> {
-        let artist = self.playback.artist.clone();
-        if artist.is_empty() {
-            self.toast_warn("No artist metadata for currently playing track");
-            return Task::none();
+        match self.top_songs_for_playing() {
+            Ok(ask) => Task::done(Message::Find(ask)),
+            Err(why) => {
+                self.toast_warn(why);
+                Task::none()
+            }
         }
-        // A station's ICY artist names no library artist; a queue track's row
-        // carries the id the server can look up unambiguously.
-        let artist_id = if self.active_playback.is_radio() {
-            None
-        } else {
-            self.scrobble
-                .current_song_id
-                .as_deref()
-                .and_then(|sid| self.library.queue_songs.iter().find(|s| s.id == sid))
-                .map(|s| s.artist_id.clone())
-        };
-        Task::done(Message::Find(FindMessage::TopSongs {
-            artist_name: artist,
+    }
+
+    /// What Top Songs asks for the playing track's artist, or why it asks
+    /// nothing.
+    /// The artist is the one the player bar shows ([`Self::playing_text`]):
+    /// a station's is its stream's ICY artist, which names no library
+    /// artist, so it goes by name; a queue song's row carries the id the
+    /// server can look up unambiguously.
+    pub(crate) fn top_songs_for_playing(&self) -> Result<FindMessage, &'static str> {
+        let artist = self.playing_text().artist;
+        if artist.is_empty() {
+            return Err("No artist metadata for currently playing track");
+        }
+        let artist_id = self
+            .playing()
+            .song()
+            .and_then(|song| self.queue_row(song))
+            .map(|row| row.artist_id.clone());
+        Ok(FindMessage::TopSongs {
+            artist_name: artist.to_owned(),
             artist_id,
-        }))
+        })
     }
 
     /// Open the currently playing track's folder in the file manager.
     pub(crate) fn handle_show_in_folder_for_playing_track(&mut self) -> Task<Message> {
-        let Some(song_id) = self.scrobble.current_song_id.clone() else {
+        let Some(song_id) = self.playing().song_id().map(str::to_owned) else {
             self.toast_warn("No track is currently playing");
             return Task::none();
         };
@@ -1778,7 +1608,8 @@ impl Nokkvi {
     pub(crate) fn strip_navigate(&mut self, view: View, center_on_playing: bool) -> Task<Message> {
         let switch = self.handle_switch_view(view);
         if center_on_playing {
-            let center = self.handle_center_on_playing();
+            // The view just opened, whichever pane has the keyboard.
+            let center = self.center_on_playing_in(Some(self.current_view));
             Task::batch([switch, center])
         } else {
             switch
@@ -1787,9 +1618,15 @@ impl Nokkvi {
 
     /// Copy "Artist — Title" to clipboard and show a toast.
     pub(crate) fn strip_copy_track_info(&mut self) -> Task<Message> {
-        let info = format!("{} — {}", self.playback.artist, self.playback.title);
+        let info = self.copy_track_info_text();
         self.toast_info("Copied to clipboard");
         iced::clipboard::write(info).map(|_| Message::NoOp)
+    }
+
+    /// What Copy Track Info puts on the clipboard: what the player bar shows
+    /// ([`Self::playing_text`], a station's stream track or its name).
+    pub(crate) fn copy_track_info_text(&self) -> String {
+        self.playing_text().line()
     }
 
     // -----------------------------------------------------------------
@@ -1871,6 +1708,8 @@ impl Nokkvi {
             pending_expand: _,
             roulette: _,
             theater: _,
+            // Its holds and motion; the next session's bar starts hidden.
+            lifted_bar: _,
             // Renderer, picker and cover; the preset library stays.
             milkdrop: _,
             dynamic_accent: _,
@@ -1879,6 +1718,9 @@ impl Nokkvi {
             // The fill in flight, the retry gate, the pending resume and the
             // ran-out count, which the backend restarts at 0 with each login.
             autoplay: _,
+            // The playing song's rows and the fetch for them (its answer is
+            // dropped with the session).
+            track_info: _,
             // The root modals, through `ActiveModal::STACK`.
             text_input_dialog: _,
             info_modal: _,
@@ -1892,6 +1734,8 @@ impl Nokkvi {
             tab_drag_took_escape: _,
             browsing_panel: _,
             pane_focus: _,
+            // The panes stay (an interface preference); the editor closes.
+            layout: _,
             cross_pane_drag: _,
             start_view_applied: _,
             suppress_next_auto_center: _,
@@ -1966,6 +1810,7 @@ impl Nokkvi {
         // Theater Mode never survives to the Login screen (logout or session
         // expiry); its layout must not greet the next login.
         let exit_theater = self.exit_theater();
+        self.lifted_bar = crate::state::LiftedBarState::default();
         // The MilkDrop renderer and cover belong to the session; drop them.
         self.milkdrop_release();
         self.milkdrop_clear_cover();
@@ -1977,6 +1822,7 @@ impl Nokkvi {
         // Autoplay's fill, retries, pending resume and ran-out count belong to
         // the session (its fill result is dropped with the session).
         self.autoplay = crate::state::AutoplayState::default();
+        self.track_info = crate::state::TrackInfoState::default();
         self.song_notifier = crate::state::SongNotifier::default();
         // Phase 1: cache the storage handle for re-login, then build a single
         // async teardown Task that — in this strict order — (1) stops the audio
@@ -2009,6 +1855,7 @@ impl Nokkvi {
             let engine = shell.audio_engine();
             let storage = shell.storage().clone();
             let auth = shell.auth().clone();
+            let queue = shell.queue().clone();
             // Whatever starts the next session waits for this teardown
             // (`AccountsState::teardown_finished`). The sender lives exactly
             // as long as the teardown's future.
@@ -2026,6 +1873,12 @@ impl Nokkvi {
                 async move {
                     // Dropped when this future ends, which releases the waiters.
                     let _teardown_done = teardown_done;
+                    // Save the queue before anything that can wait (the
+                    // draft's DELETE, the engine stop behind a hard load's
+                    // probe): a quit meanwhile ends the process with this
+                    // future, and the app service is already gone, so quit
+                    // saves nothing itself.
+                    queue.flush().await;
                     if let Some((draft_id, shell)) = draft_cleanup {
                         if let Ok(api) = shell.playlists_api().await
                             && let Err(e) = api.delete_playlist(&draft_id).await
@@ -2075,7 +1928,11 @@ impl Nokkvi {
                         tracing::warn!(" [SESSION-RESET] Failed to settle the saved session: {e}");
                     }
                     let accounts = nokkvi_data::accounts::load(&storage);
-                    // (4) Nothing this session left running may save from here
+                    // (4) The queue's writer flushed as the drain cancelled
+                    // it; save what a task marked after that too, while this
+                    // session's storage still takes writes.
+                    queue.flush().await;
+                    // (5) Nothing this session left running may save from here
                     // on: an iced task still holding its backend (a queue add
                     // waiting on the server, a settings write) would otherwise
                     // put this account's queue or settings under the next
@@ -2186,6 +2043,7 @@ impl Nokkvi {
         // With the panel gone, focus goes back to the queue pane, as at every
         // other place the panel closes.
         self.pane_focus = crate::state::PaneFocus::Queue;
+        self.layout.editing = false;
         self.cross_pane_drag = crate::state::CrossPaneDragUi::default();
         // A sort dropdown / hover lock set at logout or session-expiry would
         // otherwise survive into the next session: the pick_list / header

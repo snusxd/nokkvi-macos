@@ -66,6 +66,7 @@ pub(super) fn make_playback_update() -> PlaybackStateUpdate {
         art_url: None,
         cover: crate::services::mpris_art_writer::CoverFile::None,
         engine_on_item: true,
+        engine_loaded: true,
         announced_row_gone: None,
         read_at: std::time::Instant::now(),
         random: true,
@@ -238,14 +239,14 @@ fn playback_state_updated_maps_fields() {
 fn playback_state_updated_detects_song_change() {
     let mut app = test_app();
     // Simulate first song playing
-    app.scrobble.current_song_id = Some("old_song".to_string());
+    app.scrobble.tracked_song_id = Some("old_song".to_string());
     app.scrobble.listening_time = 10.0;
 
     let update = make_playback_update(); // song_id = "song_1" (different)
     let _ = app.handle_playback_state_updated(update);
 
     // Scrobble state should be reset for new song
-    assert_eq!(app.scrobble.current_song_id.as_deref(), Some("song_1"));
+    assert_eq!(app.scrobble.tracked_song_id.as_deref(), Some("song_1"));
     assert_eq!(app.scrobble.listening_time, 0.0);
     assert!(!app.scrobble.submitted);
 }
@@ -274,7 +275,7 @@ fn now_playing_warm_needed_when_album_cold_in_both_lrus() {
     // The gray-box repro: playing track's album is in NEITHER LRU.
     let mut app = test_app();
     app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Alb")];
-    app.scrobble.current_song_id = Some("s1".to_string());
+    app.scrobble.tracked_song_id = Some("s1".to_string());
 
     assert_eq!(
         app.now_playing_artwork_to_warm(),
@@ -287,7 +288,7 @@ fn now_playing_warm_needed_when_album_cold_in_both_lrus() {
 fn now_playing_warm_skipped_when_large_artwork_cached() {
     let mut app = test_app();
     app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Alb")];
-    app.scrobble.current_song_id = Some("s1".to_string());
+    app.scrobble.tracked_song_id = Some("s1".to_string());
     app.artwork
         .large_artwork
         .put("album_s1".to_string(), blank_artwork_handle());
@@ -305,7 +306,7 @@ fn now_playing_warm_skipped_when_only_mini_cached() {
     // naive large-only gate would wrongly re-fetch here.
     let mut app = test_app();
     app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Alb")];
-    app.scrobble.current_song_id = Some("s1".to_string());
+    app.scrobble.tracked_song_id = Some("s1".to_string());
     app.artwork
         .album_art
         .put("album_s1".to_string(), blank_artwork_handle());
@@ -322,7 +323,7 @@ fn now_playing_warm_none_for_radio_playback() {
 
     let mut app = test_app();
     app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Alb")];
-    app.scrobble.current_song_id = Some("s1".to_string());
+    app.scrobble.tracked_song_id = Some("s1".to_string());
     app.active_playback = ActivePlayback::Radio(RadioPlaybackState {
         station: nokkvi_data::types::radio_station::RadioStation {
             id: "r1".into(),
@@ -346,7 +347,7 @@ fn now_playing_warm_none_for_radio_playback() {
 fn now_playing_warm_none_without_current_song() {
     let app = test_app();
     assert!(
-        app.scrobble.current_song_id.is_none(),
+        app.scrobble.tracked_song_id.is_none(),
         "precondition: no current song"
     );
     assert!(app.now_playing_artwork_to_warm().is_none());
@@ -354,11 +355,11 @@ fn now_playing_warm_none_without_current_song() {
 
 #[test]
 fn now_playing_warm_none_when_song_absent_from_queue() {
-    // Guards against warming (or panicking) when current_song_id is not yet
+    // Guards against warming (or panicking) when tracked_song_id is not yet
     // projected into queue_songs.
     let mut app = test_app();
     app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Alb")];
-    app.scrobble.current_song_id = Some("missing".to_string());
+    app.scrobble.tracked_song_id = Some("missing".to_string());
 
     assert!(app.now_playing_artwork_to_warm().is_none());
 }
@@ -367,18 +368,18 @@ fn now_playing_warm_none_when_song_absent_from_queue() {
 fn song_change_resolves_new_cold_album_for_warm() {
     // Integration smoke: the warm seam composes with real post-song-change
     // handler state. After handle_playback_state_updated lands a new song,
-    // current_song_id is the LANDED track (reset_for_new_song) and — with that
+    // tracked_song_id is the LANDED track (reset_for_new_song) and — with that
     // track's album cold in both LRUs — now_playing_artwork_to_warm() names that
     // album, the value the warm block dispatches on. (The async fetch needs
     // app_service, absent in test_app(), so the LRU stays cold; the per-predicate
     // resolution rules are pinned by the now_playing_warm_* unit tests above.)
     let mut app = test_app();
     app.library.queue_songs = vec![make_queue_song("song_1", "T", "A", "Alb")];
-    app.scrobble.current_song_id = Some("old_song".to_string());
+    app.scrobble.tracked_song_id = Some("old_song".to_string());
 
     let _ = app.handle_playback_state_updated(make_playback_update()); // song_id = "song_1"
 
-    assert_eq!(app.scrobble.current_song_id.as_deref(), Some("song_1"));
+    assert_eq!(app.scrobble.tracked_song_id.as_deref(), Some("song_1"));
     assert_eq!(
         app.now_playing_artwork_to_warm(),
         Some("album_song_1".to_string()),
@@ -395,7 +396,7 @@ fn focus_mirror_refreshes_on_same_index_entry_id_swap() {
     // allocates a new entry_id at that row.
     app.queue_current.index = Some(0);
     app.queue_current.entry_id = Some(99);
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
 
     let mut update = make_playback_update();
     update.current_index = Some(0);
@@ -414,7 +415,7 @@ fn focus_mirror_refreshes_on_same_index_entry_id_swap() {
 #[test]
 fn playback_state_updated_same_song_no_reset() {
     let mut app = test_app();
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
     app.scrobble.listening_time = 50.0;
     app.scrobble.last_position = 50.0;
 
@@ -430,7 +431,7 @@ fn playback_state_updated_same_song_no_reset() {
 #[test]
 fn playback_state_tracks_listening_time_forward() {
     let mut app = test_app();
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
     app.scrobble.last_position = 10.0;
     app.scrobble.listening_time = 0.0;
 
@@ -446,7 +447,7 @@ fn playback_state_tracks_listening_time_forward() {
 #[test]
 fn playback_state_ignores_seek_for_listening_time() {
     let mut app = test_app();
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
     app.scrobble.last_position = 10.0;
     app.scrobble.listening_time = 5.0;
 
@@ -660,10 +661,8 @@ fn sfx_volume_changed_clamps_above_one() {
 #[test]
 fn crossfade_toggle_flips_state() {
     let mut app = test_app();
-    assert!(
-        !app.settings.crossfade_enabled,
-        "crossfade should default to false"
-    );
+    // A fresh install has it on; start from off.
+    app.settings.crossfade_enabled = false;
 
     let _ = app.handle_toggle_crossfade();
     assert!(
@@ -1325,7 +1324,7 @@ fn theme_sub_list_click_recenters_then_activates() {
 #[test]
 fn font_sub_list_search_filters_after_rename() {
     use crate::{
-        views::settings::{FontSubListState, SettingsMessage},
+        views::settings::{FontRow, FontSubListState, SettingsMessage},
         widgets::SlotListView,
     };
 
@@ -1334,11 +1333,10 @@ fn font_sub_list_search_filters_after_rename() {
     let mut page = crate::views::SettingsPage::new();
     let data = make_settings_view_data();
 
-    let fonts = vec![
-        "Iced Default (SansSerif)".to_string(),
-        "DejaVu Sans Mono".to_string(),
-        "Arial".to_string(),
-    ];
+    let fonts = FontRow::rows(
+        vec!["DejaVu Sans Mono".to_string(), "Arial".to_string()],
+        Some("Noto Sans".to_string()),
+    );
     page.font_sub_list = Some(FontSubListState {
         filtered_fonts: fonts.clone(),
         all_fonts: fonts,
@@ -1359,9 +1357,54 @@ fn font_sub_list_search_filters_after_rename() {
     assert_eq!(fsw.search_query, "mono");
     assert_eq!(
         fsw.filtered_fonts,
-        vec!["DejaVu Sans Mono".to_string()],
+        vec![FontRow::family("DejaVu Sans Mono".to_string())],
         "case-insensitive substring filter keeps only the mono font"
     );
+}
+
+#[test]
+fn font_picker_stores_the_built_in_and_system_choices_by_value() {
+    use crate::{
+        views::{
+            SettingsAction,
+            settings::{FontRow, FontSubListState, SettingsMessage},
+        },
+        widgets::SlotListView,
+    };
+
+    // Rows lead with the built-in font, then the System Font, then the families;
+    // selecting one stores its value, never its label.
+    let rows = FontRow::rows(vec!["Arial".to_string()], Some("Noto Sans".to_string()));
+    let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        vec!["Built-in (Fira Sans)", "System Font (Noto Sans)", "Arial"]
+    );
+
+    let data = make_settings_view_data();
+    for (offset, expected) in [(0, ""), (1, "system"), (2, "Arial")] {
+        let mut page = crate::views::SettingsPage::new();
+        let mut slot_list = SlotListView::new();
+        slot_list.set_offset(offset, rows.len());
+        page.font_sub_list = Some(FontSubListState {
+            filtered_fonts: rows.clone(),
+            all_fonts: rows.clone(),
+            search_query: String::new(),
+            slot_list,
+            parent_offset: 0,
+        });
+        let action = page.update(SettingsMessage::EditActivate, &data);
+        match action {
+            SettingsAction::WriteFontFamily(family) => assert_eq!(family, expected),
+            other => panic!("row {offset} should write the font family, got {other:?}"),
+        }
+        assert!(page.font_sub_list.is_none(), "selecting closes the picker");
+    }
+
+    // Without a fontconfig answer there is no System Font row.
+    let rows = FontRow::rows(vec!["Arial".to_string()], None);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].value, "");
 }
 
 #[test]
@@ -1407,7 +1450,7 @@ fn settings_nav_routes_to_theme_picker_not_background() {
 fn song_change_scrobbles_short_prev_before_long_next() {
     let mut app = test_app();
     // Previous song "A": 30s long, listened 27s (>= 90%), not yet submitted.
-    app.scrobble.current_song_id = Some("A".to_string());
+    app.scrobble.tracked_song_id = Some("A".to_string());
     app.scrobble.current_song_duration = 30;
     app.scrobble.listening_time = 27.0;
     app.scrobble.submitted = false;
@@ -1428,10 +1471,10 @@ fn song_change_scrobbles_short_prev_before_long_next() {
     update.duration = 360;
     let _ = app.handle_playback_state_updated(update);
 
-    // The fallback ran and reset for B (current_song_id advanced). Had the
+    // The fallback ran and reset for B (tracked_song_id advanced). Had the
     // fallback used the clobbered playback.duration (360s), A would have been
     // judged against 360*0.9 and dropped; current_song_duration pins it to 30.
-    assert_eq!(app.scrobble.current_song_id.as_deref(), Some("B"));
+    assert_eq!(app.scrobble.tracked_song_id.as_deref(), Some("B"));
     assert_eq!(app.scrobble.current_song_duration, 360);
 }
 
@@ -1442,7 +1485,7 @@ fn song_change_scrobbles_short_prev_before_long_next() {
 #[test]
 fn small_forward_seek_does_not_credit_listening_time() {
     let mut app = test_app();
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
     app.scrobble.last_position = 10.0;
     app.scrobble.listening_time = 5.0;
 
@@ -1473,7 +1516,7 @@ fn small_forward_seek_does_not_credit_listening_time() {
 
 #[test]
 fn stale_tick_does_not_revert_optimistic_random() {
-    let mut app = test_app();
+    let mut app = home_app();
     let before = app.modes.random;
     let _ = app.handle_toggle_random();
     assert_eq!(app.modes.random, !before, "optimistic flip");
@@ -1495,7 +1538,7 @@ fn stale_tick_does_not_revert_optimistic_random() {
 
 #[test]
 fn stale_tick_does_not_revert_optimistic_consume() {
-    let mut app = test_app();
+    let mut app = home_app();
     let before = app.modes.consume;
     let _ = app.handle_toggle_consume();
     assert_eq!(app.modes.consume, !before);
@@ -1514,7 +1557,7 @@ fn stale_tick_does_not_revert_optimistic_consume() {
 
 #[test]
 fn stale_tick_does_not_revert_optimistic_repeat() {
-    let mut app = test_app();
+    let mut app = home_app();
     // off -> repeat one
     let _ = app.handle_toggle_repeat();
     assert!(app.modes.repeat);
@@ -1543,11 +1586,41 @@ fn optimistic_repeat_cycle_matches_the_backend_cycle() {
     use nokkvi_data::types::queue::RepeatMode;
 
     for mode in [RepeatMode::None, RepeatMode::Track, RepeatMode::Playlist] {
-        let mut app = test_app();
+        let mut app = home_app();
         app.modes.set_repeat_mode(mode);
         let _ = app.handle_toggle_repeat();
         assert_eq!(app.modes.repeat_mode(), mode.next(), "cycle from {mode:?}");
     }
+}
+
+/// Nobody is logged in, so `shell_task` drops the commit and no result ever
+/// comes back to lower the gate: raised here, it kept the mode buttons off the
+/// backend's modes for the whole next session (`nokkvi shuffle` on the login
+/// screen, then a login).
+#[test]
+fn mode_changes_before_a_login_do_nothing_and_leave_the_gate_down() {
+    use nokkvi_data::types::queue::RepeatMode;
+
+    let mut app = test_app();
+    assert_eq!(app.screen, crate::Screen::Login);
+
+    let _ = app.handle_toggle_random();
+    let _ = app.handle_toggle_repeat();
+    let _ = app.handle_set_repeat_mode(RepeatMode::Playlist);
+    let _ = app.handle_toggle_consume();
+
+    assert_eq!(app.pending_mode_commits, 0);
+    assert!(!app.modes.random && !app.modes.consume);
+    assert_eq!(app.modes.repeat_mode(), RepeatMode::None);
+    assert!(app.toast.toasts.is_empty(), "{:?}", app.toast.toasts);
+
+    // The session that follows shows the modes the backend plays by.
+    app.screen = crate::Screen::Home;
+    let mut update = make_playback_update();
+    update.random = true;
+    update.consume = true;
+    let _ = app.handle_playback_state_updated(update);
+    assert!(app.modes.random && app.modes.consume);
 }
 
 // ============================================================================
@@ -1555,7 +1628,7 @@ fn optimistic_repeat_cycle_matches_the_backend_cycle() {
 // ============================================================================
 
 fn radio_test_app() -> crate::Nokkvi {
-    let mut app = test_app();
+    let mut app = home_app();
     let station = nokkvi_data::types::radio_station::RadioStation {
         id: "r".into(),
         name: "n".into(),
@@ -1597,7 +1670,7 @@ fn radio_active_mode_toggles_are_noops() {
 
 #[test]
 fn non_radio_mode_toggles_still_flip() {
-    let mut app = test_app();
+    let mut app = home_app();
     let random = app.modes.random;
     let consume = app.modes.consume;
 
@@ -1788,7 +1861,7 @@ fn seek_applied_error_clears_the_flag_without_moving_the_clock() {
 #[test]
 fn a_tick_from_an_older_seek_epoch_keeps_its_position_to_itself() {
     let mut app = test_app();
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
     app.scrobble.last_position = 42.0;
     app.scrobble.listening_time = 5.0;
     app.playback.position = 42;
@@ -1825,7 +1898,7 @@ fn a_tick_from_an_older_seek_epoch_keeps_its_position_to_itself() {
 #[test]
 fn a_tick_from_the_current_seek_epoch_applies() {
     let mut app = test_app();
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
     app.playback.position = 42;
     app.seek.epoch = crate::state::StaleDropGen::at(7);
 
@@ -1845,7 +1918,7 @@ fn a_small_backward_seek_credits_no_listening_time() {
     // and delivered after it reads `old_pos - target` — a positive delta under
     // the 10 s backstop — and used to credit it.
     let mut app = test_app();
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
     app.scrobble.listening_time = 5.0;
     app.playback.position = 100;
 
@@ -1873,7 +1946,7 @@ fn no_listening_time_is_credited_while_a_seek_is_in_flight() {
     // A tick can land between the engine finishing a seek and `SeekApplied`
     // arriving — same epoch, but the base is still the pre-seek one.
     let mut app = test_app();
-    app.scrobble.current_song_id = Some("song_1".to_string());
+    app.scrobble.tracked_song_id = Some("song_1".to_string());
     app.scrobble.last_position = 42.0;
     app.scrobble.listening_time = 5.0;
     assert_eq!(

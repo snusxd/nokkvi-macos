@@ -3,10 +3,10 @@
 use std::collections::HashSet;
 
 use iced::Task;
-use nokkvi_data::backend::playlists::PlaylistUIViewData;
+use nokkvi_data::{backend::playlists::PlaylistUIViewData, types::batch::BatchItem};
 use tracing::{debug, error, info};
 
-use super::components::session_expired_message;
+use super::components::{RowItems, session_expired_message};
 use crate::{
     Nokkvi, View,
     app_message::{
@@ -15,7 +15,7 @@ use crate::{
     },
     state::{AppendPlan, DuplicatePolicy, PendingAppend, plan_append},
     update::PlaylistsTarget,
-    views::{self, HasCommonAction, PlaylistsAction, PlaylistsMessage},
+    views::{self, PlaylistsAction, PlaylistsMessage},
 };
 
 /// What an add to a playlist did.
@@ -371,114 +371,63 @@ impl Nokkvi {
     }
 
     pub(crate) fn handle_playlists(&mut self, msg: views::PlaylistsMessage) -> Task<Message> {
-        if let Some(task) = crate::update::dispatch_view_chrome(self, &msg, crate::View::Playlists)
-        {
+        if let Some(task) = crate::update::dispatch_view_chrome(self, &msg, View::Playlists) {
             return task;
         }
         let (cmd, action) =
             self.playlists_page
                 .update(msg, self.library.playlists.len(), &self.library.playlists);
 
-        // Handle common actions (SearchChanged, SortModeChanged, SortOrderChanged)
-        if let Some(task) = self.handle_common_view_action(
-            action.as_common(),
-            Message::LoadPlaylists,
-            "persist_playlists_prefs",
-            self.playlists_page.common.current_sort_mode,
-            self.playlists_page.common.sort_ascending,
-            |shell, vt, asc| async move { shell.settings().set_playlists_prefs(vt, asc).await },
-        ) {
-            return task;
-        }
-
         match action {
-            views::PlaylistsAction::PlayPlaylist(playlist_id, force) => {
-                // Browsing panel: redirect play → add to queue, before the
-                // play prologue since it is an add. Playlists has no
-                // cross-pane-drag insert variant today, so the redirect is
-                // unconditional (we do NOT consume
-                // `cross_pane_drag.pending_queue_insert_position` to preserve
-                // the pre-helper behavior).
-                if self.library_play_adds_to_queue() {
-                    let name = self
-                        .library
-                        .playlists
-                        .iter()
-                        .find(|p| p.id == playlist_id)
-                        .map_or_else(|| "playlist".to_string(), |p| p.name.clone());
-                    return self.shell_fire_and_forget_task(
-                        move |shell| async move { shell.add_playlist_to_queue(&playlist_id).await },
-                        format!("Added '{name}' to queue"),
-                        "add playlist to queue",
-                    );
-                }
-                // Both branches play. Append and Play keeps the queue and
-                // anything still filling it, so it only guards; the replacing
-                // play runs the whole prologue inside `queue_play_task_with`.
-                use nokkvi_data::types::player_settings::EnterBehavior;
-                if self.settings.enter_behavior == EnterBehavior::AppendAndPlay {
-                    self.guard_play_action();
-                    let name = self
-                        .library
-                        .playlists
-                        .iter()
-                        .find(|p| p.id == playlist_id)
-                        .map_or_else(|| "playlist".to_string(), |p| p.name.clone());
-                    let shuffle = self.activate_shuffle_directive(force, false);
-                    self.clear_active_playlist();
-                    return self.shell_fire_and_forget_task(
-                        move |shell| async move {
-                            shell.add_playlist_and_play(&playlist_id, shuffle).await
-                        },
-                        format!("Playing '{name}'"),
-                        "append playlist and play",
-                    );
-                }
-                // PlayAll / PlaySingle: replace queue with playlist. The queue
-                // header's "Playing From" context is set after the prologue
-                // (which clears it) and before the play.
-                let header_id = playlist_id.clone();
-                return self.queue_play_task_with(
-                    move |app| {
-                        app.active_playlist_info = app
-                            .library
-                            .playlists
-                            .iter()
-                            .find(|p| p.id == header_id)
-                            .map(crate::state::ActivePlaylistContext::from_playlist);
-                        app.persist_active_playlist_info();
-                        app.activate_shuffle_directive(force, false)
-                    },
-                    move |shell, shuffle| async move {
-                        shell.play_playlist(&playlist_id, shuffle).await
-                    },
-                    || Message::Navigation(NavigationMessage::SwitchView(View::Queue)),
-                    "Failed to play playlist".into(),
+            views::PlaylistsAction::Common(common) => {
+                return self.handle_common_view_action(
+                    common,
+                    Message::LoadPlaylists,
+                    "persist_playlists_prefs",
+                    self.playlists_page.common.current_sort_mode,
+                    self.playlists_page.common.sort_ascending,
+                    |shell, vt, asc| async move { shell.settings().set_playlists_prefs(vt, asc).await },
                 );
             }
-            views::PlaylistsAction::PlayBatch(payload, force) => {
-                self.playlists_page
-                    .common
-                    .slot_list
-                    .clear_selection_indices_only();
-                return self.play_batch_task(payload, force);
+            views::PlaylistsAction::PlayPlaylist(playlist_id, force) => {
+                let name = self
+                    .library
+                    .playlists
+                    .iter()
+                    .find(|p| p.id == playlist_id)
+                    .map_or_else(|| "playlist".to_string(), |p| p.name.clone());
+                let items = RowItems::row(BatchItem::Playlist(playlist_id.clone()), name);
+                return self.activate_row_task(View::Playlists, items, force, move |app, _| {
+                    // The queue header's "Playing From" context is set after
+                    // the prologue (which clears it) and before the play.
+                    let header_id = playlist_id.clone();
+                    app.queue_play_task_with(
+                        move |app| {
+                            app.active_playlist_info = app
+                                .library
+                                .playlists
+                                .iter()
+                                .find(|p| p.id == header_id)
+                                .map(crate::state::ActivePlaylistContext::from_playlist);
+                            app.persist_active_playlist_info();
+                            app.activate_shuffle_directive(force, false)
+                        },
+                        move |shell, shuffle| async move {
+                            shell.play_playlist(&playlist_id, shuffle).await
+                        },
+                        || Message::Navigation(NavigationMessage::QueueAfterPlay),
+                        "Failed to play playlist".into(),
+                    )
+                });
             }
             views::PlaylistsAction::PlaySelection(payload, force) => {
                 self.playlists_page
                     .common
                     .slot_list
                     .clear_selection_indices_only();
-                return self.play_selection_task(payload, force);
+                return self.play_selection_task(View::Playlists, payload, force);
             }
-            views::PlaylistsAction::AddBatchToMix(seeds) => {
-                return self.add_seeds_to_mix(seeds);
-            }
-            views::PlaylistsAction::InstantMix(request) => {
-                return self.start_instant_mix(request);
-            }
-            views::PlaylistsAction::AddBatchToQueue(payload) => {
-                return self.add_or_insert_batch_to_queue_task(payload);
-            }
+            views::PlaylistsAction::Row(action) => return self.handle_row_action(action),
             views::PlaylistsAction::ExpandPlaylist(playlist_id) => {
                 // Load tracks for the playlist and send them back to the view
                 let id = playlist_id.clone();
@@ -499,29 +448,40 @@ impl Nokkvi {
                 );
             }
             views::PlaylistsAction::PlayPlaylistFromTrack(playlist_id, track_idx, force) => {
-                // Mirror the album-sibling prologue (`AlbumsAction::PlayAlbumFromTrack`):
-                // The queue header's "Playing From" context is set after the
-                // prologue (which clears it) and before the play.
-                let header_id = playlist_id.clone();
-                return self.queue_play_task_with(
-                    move |app| {
-                        app.active_playlist_info = app
-                            .library
-                            .playlists
-                            .iter()
-                            .find(|p| p.id == header_id)
-                            .map(crate::state::ActivePlaylistContext::from_playlist);
-                        app.persist_active_playlist_info();
-                        app.activate_shuffle_directive(force, true)
-                    },
-                    move |shell, shuffle| async move {
-                        shell
-                            .play_playlist_from_track(&playlist_id, track_idx, shuffle)
-                            .await
-                    },
-                    || Message::Navigation(NavigationMessage::SwitchView(View::Queue)),
-                    "Failed to play playlist from track".into(),
+                // The item is the track itself: Append & Play adds that one
+                // track, Play All plays its playlist from it.
+                let Some(track) = self.playlists_page.expansion.children.get(track_idx) else {
+                    return Task::none();
+                };
+                let items = RowItems::row(
+                    BatchItem::Song(Box::new(track.clone().into())),
+                    track.title.clone(),
                 );
+                return self.activate_row_task(View::Playlists, items, force, move |app, _| {
+                    // The queue header's "Playing From" context is set after
+                    // the prologue (which clears it) and before the play, as
+                    // for the album sibling (`AlbumsAction::PlayAlbumFromTrack`).
+                    let header_id = playlist_id.clone();
+                    app.queue_play_task_with(
+                        move |app| {
+                            app.active_playlist_info = app
+                                .library
+                                .playlists
+                                .iter()
+                                .find(|p| p.id == header_id)
+                                .map(crate::state::ActivePlaylistContext::from_playlist);
+                            app.persist_active_playlist_info();
+                            app.activate_shuffle_directive(force, true)
+                        },
+                        move |shell, shuffle| async move {
+                            shell
+                                .play_playlist_from_track(&playlist_id, track_idx, shuffle)
+                                .await
+                        },
+                        || Message::Navigation(NavigationMessage::QueueAfterPlay),
+                        "Failed to play playlist from track".into(),
+                    )
+                });
             }
 
             views::PlaylistsAction::LoadArtwork(playlist_index_str) => {
@@ -540,12 +500,6 @@ impl Nokkvi {
                     |p| p.rating,
                 );
                 return self.set_item_rating_task(item_id, kind, new_rating, current);
-            }
-            PlaylistsAction::PlayNextBatch(payload) => {
-                return self.play_next_batch_task(payload);
-            }
-            PlaylistsAction::AddBatchToPlaylist(payload) => {
-                return self.handle_add_batch_to_playlist(payload);
             }
             PlaylistsAction::RemoveTrackFromPlaylist {
                 playlist_id,
@@ -714,11 +668,6 @@ impl Nokkvi {
                     playlist_public,
                 }));
             }
-            PlaylistsAction::ShowInfo(item) => {
-                return self.update(Message::InfoModal(
-                    crate::widgets::info_modal::InfoModalMessage::Open(item),
-                ));
-            }
             PlaylistsAction::SetCustomArtwork(playlist_id, playlist_name) => {
                 return self.handle_set_playlist_artwork(playlist_id, playlist_name);
             }
@@ -741,13 +690,6 @@ impl Nokkvi {
                         .await
                 });
             }
-            views::PlaylistsAction::NavigateAndFilter(view, filter) => {
-                return Task::done(Message::Navigation(NavigationMessage::NavigateAndFilter {
-                    view,
-                    filter,
-                    for_browsing_pane: false,
-                }));
-            }
             views::PlaylistsAction::OpenDefaultPlaylistPicker => {
                 return Task::done(Message::DefaultPlaylistPicker(
                     crate::widgets::default_playlist_picker::DefaultPlaylistPickerMessage::Open,
@@ -761,15 +703,7 @@ impl Nokkvi {
             views::PlaylistsAction::ColumnVisibilityChanged(col, value) => {
                 return self.persist_column_visibility(col, value);
             }
-            // Common actions: `handle_common_view_action` above returned early for
-            // each of these. `None` has nothing to do.
-            views::PlaylistsAction::SearchChanged(_)
-            | views::PlaylistsAction::SortModeChanged(_)
-            | views::PlaylistsAction::SortOrderChanged(_)
-            | views::PlaylistsAction::RefreshViewData
-            | views::PlaylistsAction::NavigateAndExpandArtist(_)
-            | views::PlaylistsAction::SimilarArtists(_)
-            | views::PlaylistsAction::None => {}
+            views::PlaylistsAction::None => {}
         }
 
         cmd.map(Message::Playlists)

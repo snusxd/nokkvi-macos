@@ -433,7 +433,7 @@ fn the_landing_goes_to_the_queue_only_while_the_user_stayed() {
     assert_eq!(toast.level, ToastLevel::Success);
     assert!(matches!(
         *next,
-        Message::Navigation(NavigationMessage::SwitchView(View::Queue))
+        Message::Navigation(NavigationMessage::QueueAfterPlay)
     ));
 
     let moved_on = ticket.landed_message(View::Settings, false);
@@ -569,7 +569,7 @@ fn a_request_names_one_row_and_counts_several() {
 fn the_playing_track_mixes_from_the_queue_song_and_a_station_has_none() {
     let mut app = test_app();
     play_queue_song(&mut app, "q1", "Night Drive");
-    app.scrobble.current_song_id = Some("q1".into());
+    app.scrobble.tracked_song_id = Some("q1".into());
     app.playback.title = "Night Drive".into();
 
     let _ = app.instant_mix_for_playing_track();
@@ -580,7 +580,7 @@ fn the_playing_track_mixes_from_the_queue_song_and_a_station_has_none() {
 
     let mut app = test_app();
     seed_radio_playback(&mut app);
-    app.scrobble.current_song_id = Some("q1".into());
+    app.scrobble.tracked_song_id = Some("q1".into());
     let _ = app.instant_mix_for_playing_track();
     assert!(!app.harbour.instant_mix_building);
     assert_eq!(last_toast(&app).0, "No track is currently playing");

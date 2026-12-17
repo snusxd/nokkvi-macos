@@ -1,12 +1,15 @@
 //! Interface tab setting entries — navigation, lists, player bar, font, and
 //! metadata strip.
 //!
-//! 25 rows come from `define_settings!` via `build_interface_tab_settings_items`
-//! (3 Navigation + 7 Slot List + 3 Player Bar + 1 Font & Icons (`icon_set`) +
-//! 5 Metadata Strip + 5 Artwork Column: mode dropdown, `artwork_cover`
-//! dropdown, `cover_beat_strength` dropdown, `artwork_auto_max_pct` slider,
-//! `artwork_vertical_height_pct` slider + 2 Theater: `theater_controls`
-//! dropdown, `theater_window_fullscreen` toggle). The Slot List count includes the
+//! 30 rows come from `define_settings!` via `build_interface_tab_settings_items`
+//! (4 Navigation + 7 Slot List + 3 Player Bar + 2 Font & Icons (`ui_scale`
+//! slider, `icon_set`) +
+//! 5 Metadata Strip + 6 Artwork Column: mode dropdown, `artwork_cover`
+//! dropdown, `cover_pane_fit` dropdown, `cover_extend_edges` toggle,
+//! `artwork_auto_max_pct` slider,
+//! `artwork_vertical_height_pct` slider + 3 Theater: `theater_cover_fit` dropdown,
+//! `theater_controls` dropdown,
+//! `theater_window_fullscreen` toggle). The Slot List count includes the
 //! `scrollbar_visibility` dropdown plus the three auto-hide sub-controls
 //! (`autohide_collapsed_appearance` / `autohide_toolbar_height` /
 //! `autohide_toolbar_grip`), which are inserted beneath the Auto-hide Toolbar
@@ -18,8 +21,15 @@
 //! ToggleSet (`__toggle_mini_player_controls` → the data-only
 //! `general.mini_player_show_artwork` / `_show_volume` / `_show_modes`
 //! settings) is hand-inserted beneath the mini Seekbar Style row only when
-//! `TrackInfoDisplay::MiniPlayer` is the active strip mode. Section headers, the
-//! three ToggleSet rows (`__toggle_artwork_overlays`, `__toggle_strip_fields`,
+//! the Player Bar Style is Mini Player. Over the Cover's macro rows
+//! (`general.player_bar_over_cover_style`, then
+//! `general.player_bar_card_surface` and `general.player_bar_card_position`
+//! for the Card style only, then `general.player_bar_over_cover_auto_hide`)
+//! are inserted beneath its toggle only while it is on. Section headers, the
+//! seven ToggleSet rows (`__toggle_nav_tabs`, `__toggle_nav_buttons`,
+//! `__toggle_bar_modes_queue`, `__toggle_bar_modes_audio` (the player bar's
+//! mode buttons: one list, `player_bar_menu_modes`, like the nav's hidden
+//! items), `__toggle_artwork_overlays`, `__toggle_strip_fields`,
 //! `__toggle_mini_player_controls`), the Reset Tab Order action row, the
 //! theme-routed `font_family` text row, and
 //! the conditional `general.artwork_column_stretch_fit` knob (shown when
@@ -30,13 +40,46 @@
 pub(crate) use nokkvi_data::types::settings_data::InterfaceSettingsData;
 use nokkvi_data::{
     services::settings_tables::interface::build_interface_tab_settings_items,
-    types::player_settings::{ArtworkColumnMode, ArtworkStretchFit, TrackInfoDisplay},
+    types::player_settings::{
+        ArtworkColumnMode, ArtworkStretchFit, OverCoverStyle, PlayerBarStyle,
+    },
 };
 
 use super::{
     items::{ActivateKind, MacroRows, SettingItem, SettingMeta, SettingsEntry},
     sentinel::SentinelKind,
 };
+use crate::widgets::{
+    nav_bar::{NavHidden, NavItem, NavTabOrder},
+    player_bar::{KEBAB_GROUPS, MenuModes, ModeId},
+};
+
+/// One badge of the Visible Tabs / Visible Buttons rows: the item's name, the
+/// key its click writes through (`NavItem::setting_key`), and on while the
+/// bars show the item.
+fn nav_badge(item: NavItem, hidden: &NavHidden) -> (String, String, bool) {
+    (
+        item.label().to_string(),
+        item.setting_key().to_string(),
+        !hidden.hides(item),
+    )
+}
+
+/// The badges of one Mode Buttons row: each mode's name, the key its click
+/// writes through (`ModeId::setting_key`), and on while the player bar shows
+/// its button (off = kept in the bar's overflow menu only).
+fn mode_badges(modes: &[ModeId], in_menu: MenuModes) -> Vec<(String, String, bool)> {
+    modes
+        .iter()
+        .map(|mode| {
+            (
+                mode.name().to_string(),
+                mode.setting_key().to_string(),
+                !in_menu.contains(*mode),
+            )
+        })
+        .collect()
+}
 
 /// Build settings entries for the Interface tab.
 pub(crate) fn build_interface_items(data: &InterfaceSettingsData) -> Vec<SettingsEntry> {
@@ -49,17 +92,19 @@ pub(crate) fn build_interface_items(data: &InterfaceSettingsData) -> Vec<Setting
     const ARTWORK_COL: &str = "assets/icons/panel-right-open.svg";
     const THEATER: &str = "assets/icons/maximize-2.svg";
 
-    let font_display = if data.font_family.is_empty() {
-        "(system default)"
-    } else {
-        data.font_family.as_ref()
-    };
+    let font_display = crate::theme::font_family_label(&data.font_family);
+
+    // The tabs' order and the hidden items as the bars read them.
+    let nav_tab_order = NavTabOrder::from_keys(&data.nav_tab_order);
+    let nav_hidden = NavHidden::from_keys(&data.nav_hidden_items);
+    // The mode buttons the player bar keeps in its overflow menu only.
+    let menu_modes = MenuModes::from_keys(&data.player_bar_menu_modes);
 
     let mut macro_rows = MacroRows::new(build_interface_tab_settings_items(data));
-    // Reads `data.track_info_display` rather than the live theme atomic, so the
-    // MiniPlayer-only rows are deterministic in tests.
-    let is_mini_player = TrackInfoDisplay::from_label(data.track_info_display.as_ref())
-        == TrackInfoDisplay::MiniPlayer;
+    // Reads `data.player_bar_style` rather than the live theme atomic, so the
+    // mini player's rows are deterministic in tests.
+    let is_mini_player =
+        PlayerBarStyle::from_label(data.player_bar_style.as_ref()) == PlayerBarStyle::MiniPlayer;
 
     let mut items: Vec<SettingsEntry> = vec![
         // --- Navigation ---
@@ -69,7 +114,36 @@ pub(crate) fn build_interface_items(data: &InterfaceSettingsData) -> Vec<Setting
         },
         macro_rows.take("general.nav_layout"),
         macro_rows.take("general.nav_display_mode"),
-        macro_rows.take("general.now_playing_sidebar"),
+        // One badge per tab, in the order the bars draw them; the two
+        // buttons get a row of their own, since nine badges overrun the
+        // detail pane in a narrow window (the badges never wrap).
+        SettingItem::toggle_set(
+            SettingMeta::new("__toggle_nav_tabs", "Visible Tabs", "Navigation").with_subtitle(
+                "The tabs the top bar, the sidebar and a Navigation pane show. A hidden tab \
+                 keeps its place in the order, and its view still opens from its hotkey. \
+                 Right-click a tab to hide it.",
+            ),
+            nav_tab_order
+                .views()
+                .iter()
+                .map(|view| nav_badge(NavItem::Tab(*view), &nav_hidden))
+                .collect(),
+        ),
+        SettingItem::toggle_set(
+            SettingMeta::new("__toggle_nav_buttons", "Visible Buttons", "Navigation")
+                .with_subtitle(
+                    "Harbour: the longship button that opens Harbour · Library Picker: chooses \
+                     which libraries are listed, on servers with more than one; hiding it \
+                     keeps the libraries chosen. The app menu button always stays. Right-click \
+                     the Harbour button to hide it or to move it to the other end; in a \
+                     Navigation pane, drag it among the tabs.",
+                ),
+            vec![
+                nav_badge(NavItem::Harbour, &nav_hidden),
+                nav_badge(NavItem::Libraries, &nav_hidden),
+            ],
+        ),
+        macro_rows.take("general.nav_menu_at_end"),
         macro_rows.take("general.number_keys_follow_tab_order"),
         SettingItem::text(
             SettingMeta::new(
@@ -78,12 +152,27 @@ pub(crate) fn build_interface_items(data: &InterfaceSettingsData) -> Vec<Setting
                 "Navigation",
             )
             .with_subtitle(
-                "Puts the tabs back in their original order. Drag a tab along the top bar or \
-                 sidebar to move it.",
+                "Puts the tabs back in their original order, with Harbour after them. Drag a \
+                 tab along the top bar, the sidebar or a Navigation pane to move it.",
             ),
             "Press Enter",
             "Press Enter",
         ),
+        SettingItem::text(
+            SettingMeta::new(
+                SentinelKind::EditLayout.to_key(),
+                "Edit Layout…",
+                "Navigation",
+            )
+            .with_subtitle(
+                "Splits the window into panes. The main view keeps following the tabs; the \
+                 queue, a library view or Now Playing can be pinned beside it, or pick a \
+                 built-in layout. Ctrl+L opens it from any view.",
+            ),
+            "Press Enter",
+            "Press Enter",
+        ),
+        macro_rows.take("general.lock_pane_sizes"),
         // --- Slot List ---
         SettingsEntry::Header {
             label: "Slot List",
@@ -92,34 +181,73 @@ pub(crate) fn build_interface_items(data: &InterfaceSettingsData) -> Vec<Setting
         macro_rows.take("general.slot_row_height"),
         macro_rows.take("general.slot_text_links"),
         macro_rows.take("general.scrollbar_visibility"),
-        macro_rows.take("general.autohide_toolbar"),
+        macro_rows.take("general.toolbar_style"),
         // --- Player Bar ---
         SettingsEntry::Header {
             label: "Player Bar",
             icon: PLAYER_BAR,
         },
+        // The bar's shape first: the mini player was a choice of the Metadata
+        // Strip row once, though it changes the bar and places no strip.
+        macro_rows.take("general.player_bar_style"),
+        // Where the bar lives, beside what it looks like.
+        macro_rows.take("general.player_bar_over_cover"),
         macro_rows.take("general.horizontal_volume"),
         // One "Seekbar Style" row, editing whichever bar is on screen: the mini
-        // player's value in MiniPlayer mode, the normal bar's otherwise. Both
+        // player's value in the Mini Player style, the Standard bar's otherwise. Both
         // rows are taken unconditionally so consumption stays data-independent.
         {
             let bar = macro_rows.take("general.seekbar_style");
             let mini = macro_rows.take("general.mini_player_seekbar_style");
             if is_mini_player { mini } else { bar }
         },
+        // The bar's mode buttons, one badge each, in the two groups its
+        // overflow menu lists them in (ten badges overrun the detail pane in
+        // a narrow window: the badges never wrap).
+        SettingItem::toggle_set(
+            SettingMeta::new(
+                "__toggle_bar_modes_queue",
+                "Queue Mode Buttons",
+                "Player Bar",
+            )
+            .with_subtitle(
+                "The player bar's buttons for Shuffle, Repeat, Consume and Autoplay. A \
+                     button turned off here leaves the bar and stays in the bar's overflow \
+                     menu (the three dots), where it still shows whether it is on and still \
+                     toggles. Turn every button off, in this row and the next, to keep only \
+                     the menu.",
+            ),
+            mode_badges(KEBAB_GROUPS[0], menu_modes),
+        ),
+        SettingItem::toggle_set(
+            SettingMeta::new(
+                "__toggle_bar_modes_audio",
+                "Audio Mode Buttons",
+                "Player Bar",
+            )
+            .with_subtitle(
+                "The same for Crossfade, Bit-Perfect, EQ, Visualizer, SFX and Lyrics. A \
+                     narrow bar still folds the buttons that are on into the menu, the \
+                     rightmost first; with fewer buttons on, the rest stay in the bar in a \
+                     narrower window.",
+            ),
+            mode_badges(KEBAB_GROUPS[1], menu_modes),
+        ),
+        macro_rows.take("general.player_bar_show_active_modes"),
         // The MiniPlayer-only "Visible Controls" ToggleSet is conditionally
         // appended below (only in MiniPlayer mode) — see the trailing block.
-        // --- Font & Icons (font row theme-routed + hand-written; icon set is a
-        //     macro row) ---
+        // --- Font & Icons (font row theme-routed + hand-written; the
+        //     Interface Scale and icon set are macro rows) ---
         SettingsEntry::Header {
             label: "Font & Icons",
             icon: FONT,
         },
+        macro_rows.take("general.ui_scale"),
         SettingItem::text(
             SettingMeta::new("font_family", "Font Family", "Font & Icons")
                 .with_subtitle("Enter to browse installed fonts"),
-            font_display,
-            "(system default)",
+            &font_display,
+            crate::theme::BUILT_IN_FONT_LABEL,
         )
         .with_enter_hint()
         .with_activate(ActivateKind::FontPicker),
@@ -205,6 +333,8 @@ pub(crate) fn build_interface_items(data: &InterfaceSettingsData) -> Vec<Setting
         macro_rows.take("general.artwork_column_mode"),
         macro_rows.take("general.artwork_cover"),
         macro_rows.take("general.cover_beat_strength"),
+        macro_rows.take("general.cover_pane_fit"),
+        macro_rows.take("general.cover_extend_edges"),
         macro_rows.take("general.artwork_auto_max_pct"),
         macro_rows.take("general.artwork_vertical_height_pct"),
         // --- Theater ---
@@ -212,6 +342,7 @@ pub(crate) fn build_interface_items(data: &InterfaceSettingsData) -> Vec<Setting
             label: "Theater",
             icon: THEATER,
         },
+        macro_rows.take("general.theater_cover_fit"),
         macro_rows.take("general.theater_controls"),
         macro_rows.take("general.theater_window_fullscreen"),
     ];
@@ -219,11 +350,11 @@ pub(crate) fn build_interface_items(data: &InterfaceSettingsData) -> Vec<Setting
     // MiniPlayer-only controls: the volume slider and the mode-toggle / kebab
     // menu can each be hidden independently in the mini-player bar, so a
     // "Visible Controls" ToggleSet (mirroring the metadata strip's "Visible
-    // Fields") is shown only when MiniPlayer is the active metadata-strip mode.
+    // Fields") is shown only while the Player Bar Style is Mini Player.
     // Inserted directly beneath `horizontal_volume` in the Player Bar section.
     // The two settings are data-only (no standalone macro row); the ToggleSet
     // references their keys + current values directly. Reads
-    // `data.track_info_display` (mirroring the `artwork_column_mode` conditional
+    // `data.player_bar_style` (mirroring the `artwork_column_mode` conditional
     // below) rather than the live theme atomic, so the gate is deterministic in
     // tests.
     if is_mini_player {
@@ -261,6 +392,32 @@ pub(crate) fn build_interface_items(data: &InterfaceSettingsData) -> Vec<Setting
         items.insert(insert_at, controls_row);
     }
 
+    // Over the Cover's own rows sit right under its toggle and show only
+    // while it is on: what it draws over the cover, then, for the Card style
+    // only, what the card is drawn on and where it sits, then whether it
+    // hides when idle (both styles). Taken unconditionally and pushed conditionally
+    // (`MacroRows::finish`). Reads `data` rather than `Nokkvi.settings`, so
+    // the gate is deterministic in tests.
+    let over_cover_style_row = macro_rows.take("general.player_bar_over_cover_style");
+    let card_surface_row = macro_rows.take("general.player_bar_card_surface");
+    let card_position_row = macro_rows.take("general.player_bar_card_position");
+    let auto_hide_row = macro_rows.take("general.player_bar_over_cover_auto_hide");
+    if data.player_bar_over_cover {
+        let insert_at = items
+            .iter()
+            .position(|e| {
+                matches!(e, SettingsEntry::Item(it) if it.key.as_ref() == "general.player_bar_over_cover")
+            })
+            .map_or(items.len(), |pos| pos + 1);
+        let card = OverCoverStyle::from_label(data.player_bar_over_cover_style.as_ref())
+            == OverCoverStyle::Card;
+        let rows = std::iter::once(over_cover_style_row)
+            .chain(card.then_some(card_surface_row))
+            .chain(card.then_some(card_position_row))
+            .chain(std::iter::once(auto_hide_row));
+        items.splice(insert_at..insert_at, rows);
+    }
+
     // Stretched-only knob: image fit applies only when the column is
     // stretched (horizontal or vertical).
     if ArtworkColumnMode::from_label(data.artwork_column_mode.as_ref()).is_stretched() {
@@ -286,23 +443,34 @@ pub(crate) fn build_interface_items(data: &InterfaceSettingsData) -> Vec<Setting
     // The three rows are taken unconditionally and pushed conditionally so
     // `finish()` can assert full consumption regardless of data — rows not
     // pushed just drop, emitting the same UI as before.
+    //
+    // Auto-hide itself belongs to the Full toolbar: the Compact one is a strip
+    // of fixed height with nothing to hide, so its row (and the refinements)
+    // show only under Full, right after the Toolbar Style row.
+    let autohide_row = macro_rows.take("general.autohide_toolbar");
     let appearance_row = macro_rows.take("general.autohide_collapsed_appearance");
     let height_row = macro_rows.take("general.autohide_toolbar_height");
     let grip_row = macro_rows.take("general.autohide_toolbar_grip");
-    if data.autohide_toolbar {
-        use nokkvi_data::types::player_settings::CollapsedAppearance;
+    {
+        use nokkvi_data::types::player_settings::{CollapsedAppearance, ToolbarStyle};
+        let full = ToolbarStyle::from_label(data.toolbar_style.as_ref()) == ToolbarStyle::Full;
         let insert_at = items
             .iter()
             .position(|e| {
-                matches!(e, SettingsEntry::Item(it) if it.key.as_ref() == "general.autohide_toolbar")
+                matches!(e, SettingsEntry::Item(it) if it.key.as_ref() == "general.toolbar_style")
             })
             .map_or(items.len(), |pos| pos + 1);
-        items.insert(insert_at, appearance_row);
-        if CollapsedAppearance::from_label(data.autohide_collapsed_appearance.as_ref())
-            == CollapsedAppearance::Hairline
-        {
-            items.insert(insert_at + 1, height_row);
-            items.insert(insert_at + 2, grip_row);
+        if full {
+            items.insert(insert_at, autohide_row);
+            if data.autohide_toolbar {
+                items.insert(insert_at + 1, appearance_row);
+                if CollapsedAppearance::from_label(data.autohide_collapsed_appearance.as_ref())
+                    == CollapsedAppearance::Hairline
+                {
+                    items.insert(insert_at + 2, height_row);
+                    items.insert(insert_at + 3, grip_row);
+                }
+            }
         }
     }
 
@@ -312,13 +480,25 @@ pub(crate) fn build_interface_items(data: &InterfaceSettingsData) -> Vec<Setting
 
 #[cfg(test)]
 mod tests {
-    use nokkvi_data::types::player_settings::TrackInfoDisplay;
+    use nokkvi_data::types::player_settings::{PlayerBarStyle, TrackInfoDisplay};
 
     use super::{InterfaceSettingsData, SettingsEntry, build_interface_items};
+    use crate::{
+        views::settings::items::SettingValue,
+        widgets::nav_bar::{NavItem, NavView},
+    };
 
     fn data_for(mode: &'static str) -> InterfaceSettingsData {
         InterfaceSettingsData {
             track_info_display: mode.into(),
+            ..Default::default()
+        }
+    }
+
+    /// The Mini Player bar style, whatever the strip's place.
+    fn mini_data() -> InterfaceSettingsData {
+        InterfaceSettingsData {
+            player_bar_style: PlayerBarStyle::MiniPlayer.as_label().into(),
             ..Default::default()
         }
     }
@@ -329,13 +509,199 @@ mod tests {
             .position(|e| matches!(e, SettingsEntry::Item(it) if it.key.as_ref() == key))
     }
 
+    /// The badges of the ToggleSet row `key`: `(label, badge key, on)`.
+    fn badges(items: &[SettingsEntry], key: &str) -> Vec<(String, String, bool)> {
+        let row = items
+            .iter()
+            .find_map(|e| match e {
+                SettingsEntry::Item(it) if it.key.as_ref() == key => Some(it),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the {key} row"));
+        let SettingValue::ToggleSet(badges) = &row.value else {
+            panic!("{key} is a ToggleSet");
+        };
+        badges.clone()
+    }
+
+    #[test]
+    fn the_mode_buttons_rows_list_every_mode_with_the_menu_ones_off() {
+        let data = InterfaceSettingsData {
+            player_bar_menu_modes: strings(&["repeat", "sfx", "lyrics"]),
+            ..InterfaceSettingsData::default()
+        };
+        let items = build_interface_items(&data);
+        let row = |key: &str| -> Vec<(String, bool)> {
+            badges(&items, key)
+                .into_iter()
+                .map(|(label, _, on)| (label, on))
+                .collect()
+        };
+        let named = |pairs: &[(&str, bool)]| -> Vec<(String, bool)> {
+            pairs
+                .iter()
+                .map(|(l, on)| ((*l).to_string(), *on))
+                .collect()
+        };
+        assert_eq!(
+            row("__toggle_bar_modes_queue"),
+            named(&[
+                ("Shuffle", true),
+                ("Repeat", false),
+                ("Consume", true),
+                ("Autoplay", true)
+            ])
+        );
+        assert_eq!(
+            row("__toggle_bar_modes_audio"),
+            named(&[
+                ("Crossfade", true),
+                ("Bit-Perfect", true),
+                ("EQ", true),
+                ("Visualizer", true),
+                ("SFX", false),
+                ("Lyrics", false)
+            ])
+        );
+        // Each badge writes through its own mode's key.
+        for (_, key, _) in badges(&items, "__toggle_bar_modes_audio") {
+            assert!(
+                crate::widgets::player_bar::ModeId::from_setting_key(&key).is_some(),
+                "{key}"
+            );
+        }
+        // Both rows sit in the Player Bar section, after the Seekbar Style.
+        let style = key_pos(&items, "general.seekbar_style").expect("the Seekbar Style row");
+        assert_eq!(key_pos(&items, "__toggle_bar_modes_queue"), Some(style + 1));
+        assert_eq!(key_pos(&items, "__toggle_bar_modes_audio"), Some(style + 2));
+    }
+
+    fn strings(keys: &[&str]) -> Vec<String> {
+        keys.iter().map(|key| (*key).to_string()).collect()
+    }
+
+    /// Visible Tabs: one badge per tab, every one on, in the built-in order
+    /// until the user drags a tab.
+    #[test]
+    fn visible_tabs_has_a_badge_per_tab_all_on_by_default() {
+        let items = build_interface_items(&InterfaceSettingsData::default());
+        let badges = badges(&items, "__toggle_nav_tabs");
+        let labels: Vec<&str> = badges.iter().map(|(label, _, _)| label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Queue",
+                "Albums",
+                "Artists",
+                "Songs",
+                "Genres",
+                "Playlists",
+                "Radio"
+            ]
+        );
+        assert!(badges.iter().all(|(_, _, on)| *on));
+        for ((_, key, _), view) in badges.iter().zip(NavView::ALL) {
+            assert_eq!(key, NavItem::Tab(view).setting_key());
+        }
+    }
+
+    /// The badges follow the user's tab order, and a hidden tab's reads off
+    /// in its place.
+    #[test]
+    fn visible_tabs_follows_the_users_order_and_the_hidden_list() {
+        let items = build_interface_items(&InterfaceSettingsData {
+            nav_tab_order: strings(&["radio", "albums", "queue"]),
+            nav_hidden_items: strings(&["albums", "genres", "harbour"]),
+            ..Default::default()
+        });
+        let shown: Vec<(String, bool)> = badges(&items, "__toggle_nav_tabs")
+            .into_iter()
+            .map(|(label, _, on)| (label, on))
+            .collect();
+        let expect = [
+            ("Radio", true),
+            ("Albums", false),
+            ("Queue", true),
+            ("Artists", true),
+            ("Songs", true),
+            ("Genres", false),
+            ("Playlists", true),
+        ]
+        .map(|(label, on)| (label.to_string(), on));
+        assert_eq!(shown, expect);
+    }
+
+    /// Visible Buttons: the Harbour button and the library picker, and never
+    /// the app menu, which always stays.
+    #[test]
+    fn visible_buttons_lists_harbour_and_the_library_picker() {
+        let items = build_interface_items(&InterfaceSettingsData::default());
+        assert_eq!(
+            badges(&items, "__toggle_nav_buttons"),
+            [
+                (
+                    "Harbour".to_string(),
+                    NavItem::Harbour.setting_key().to_string(),
+                    true
+                ),
+                (
+                    "Library Picker".to_string(),
+                    NavItem::Libraries.setting_key().to_string(),
+                    true
+                ),
+            ]
+        );
+        let items = build_interface_items(&InterfaceSettingsData {
+            nav_hidden_items: strings(&["libraries", "queue"]),
+            ..Default::default()
+        });
+        let on: Vec<bool> = badges(&items, "__toggle_nav_buttons")
+            .into_iter()
+            .map(|(_, _, on)| on)
+            .collect();
+        assert_eq!(on, [true, false]);
+    }
+
+    /// Between them the two rows hold a badge for every item, each once.
+    #[test]
+    fn the_two_rows_cover_every_nav_item_once() {
+        let items = build_interface_items(&InterfaceSettingsData::default());
+        let mut keys: Vec<String> = badges(&items, "__toggle_nav_tabs")
+            .into_iter()
+            .chain(badges(&items, "__toggle_nav_buttons"))
+            .map(|(_, key, _)| key)
+            .collect();
+        keys.sort();
+        let mut all: Vec<String> = NavItem::ALL
+            .map(|item| item.setting_key().to_string())
+            .to_vec();
+        all.sort();
+        assert_eq!(keys, all);
+    }
+
+    /// The rows sit under the bar's layout and style, above the rows about
+    /// the tabs' order.
+    #[test]
+    fn the_visibility_rows_sit_in_the_navigation_section() {
+        let items = build_interface_items(&InterfaceSettingsData::default());
+        let mode = key_pos(&items, "general.nav_display_mode").expect("display mode row");
+        assert_eq!(key_pos(&items, "__toggle_nav_tabs"), Some(mode + 1));
+        assert_eq!(key_pos(&items, "__toggle_nav_buttons"), Some(mode + 2));
+        // Where the two buttons sit, right under which of them show.
+        assert_eq!(key_pos(&items, "general.nav_menu_at_end"), Some(mode + 3));
+        assert_eq!(
+            key_pos(&items, "general.number_keys_follow_tab_order"),
+            Some(mode + 4)
+        );
+    }
+
     /// The MiniPlayer-only "Visible Controls" ToggleSet renders directly after
     /// the mini player's Seekbar Style row, which follows horizontal volume.
     /// Guards the position(...).map_or(append) insert against a silent
     /// append-to-end if either key is ever renamed.
     #[test]
     fn visible_controls_toggleset_sits_after_the_mini_seekbar_style() {
-        let items = build_interface_items(&data_for(TrackInfoDisplay::MiniPlayer.as_label()));
+        let items = build_interface_items(&mini_data());
         let hv =
             key_pos(&items, "general.horizontal_volume").expect("horizontal_volume row present");
         let style = key_pos(&items, "general.mini_player_seekbar_style")
@@ -350,7 +716,7 @@ mod tests {
     /// player's value in MiniPlayer mode, the normal bar's in every other mode.
     #[test]
     fn seekbar_style_row_edits_the_bar_on_screen() {
-        let mini = build_interface_items(&data_for(TrackInfoDisplay::MiniPlayer.as_label()));
+        let mini = build_interface_items(&mini_data());
         assert!(key_pos(&mini, "general.mini_player_seekbar_style").is_some());
         assert!(key_pos(&mini, "general.seekbar_style").is_none());
         for mode in [
@@ -377,7 +743,7 @@ mod tests {
     #[test]
     fn visible_controls_offers_artwork_first() {
         use nokkvi_data::types::setting_value::SettingValue;
-        let items = build_interface_items(&data_for(TrackInfoDisplay::MiniPlayer.as_label()));
+        let items = build_interface_items(&mini_data());
         let row = items
             .iter()
             .find_map(|e| match e {
@@ -401,6 +767,88 @@ mod tests {
         );
     }
 
+    /// The Player Bar section opens with the bar's style, and the Metadata
+    /// Strip row offers places only: the mini player is no place for a strip.
+    #[test]
+    fn the_mini_player_is_a_player_bar_style_not_a_strip_place() {
+        use nokkvi_data::types::setting_value::SettingValue;
+        let items = build_interface_items(&InterfaceSettingsData::default());
+        let style = key_pos(&items, "general.player_bar_style").expect("the style row");
+        let volume = key_pos(&items, "general.horizontal_volume").expect("the volume row");
+        let over = key_pos(&items, "general.player_bar_over_cover").expect("Over the Cover");
+        assert_eq!(style + 1, over, "the style opens the Player Bar section");
+        assert_eq!(
+            over + 1,
+            volume,
+            "where the bar lives, beside what it looks like"
+        );
+        let strip = items
+            .iter()
+            .find_map(|e| match e {
+                SettingsEntry::Item(it) if it.key.as_ref() == "general.track_info_display" => {
+                    Some(it)
+                }
+                _ => None,
+            })
+            .expect("the Metadata Strip row");
+        let SettingValue::Enum { options, .. } = &strip.value else {
+            panic!("the Metadata Strip row is a choice");
+        };
+        assert!(!options.contains(&"Mini Player"), "{options:?}");
+        // A strip place and the mini player together: the mini rows show.
+        let both = InterfaceSettingsData {
+            track_info_display: TrackInfoDisplay::TopBar.as_label().into(),
+            ..mini_data()
+        };
+        let items = build_interface_items(&both);
+        assert!(key_pos(&items, "__toggle_mini_player_controls").is_some());
+    }
+
+    /// Over the Cover's style row shows only while it is on, right under its
+    /// toggle; the Card Surface and Card Position rows follow it only for the
+    /// Card style, then Auto-Hide for both styles.
+    #[test]
+    fn the_over_the_cover_rows_show_under_its_toggle_while_it_is_on() {
+        use nokkvi_data::types::player_settings::OverCoverStyle;
+        const STYLE: &str = "general.player_bar_over_cover_style";
+        const SURFACE: &str = "general.player_bar_card_surface";
+        const POSITION: &str = "general.player_bar_card_position";
+        const AUTO_HIDE: &str = "general.player_bar_over_cover_auto_hide";
+
+        let off = build_interface_items(&InterfaceSettingsData::default());
+        assert!(key_pos(&off, STYLE).is_none(), "off: no style row");
+        assert!(key_pos(&off, SURFACE).is_none(), "off: no surface row");
+        assert!(key_pos(&off, POSITION).is_none(), "off: no position row");
+        assert!(key_pos(&off, AUTO_HIDE).is_none(), "off: no Auto-Hide row");
+
+        let card = build_interface_items(&InterfaceSettingsData {
+            player_bar_over_cover: true,
+            player_bar_over_cover_style: OverCoverStyle::Card.as_label().into(),
+            ..Default::default()
+        });
+        let over = key_pos(&card, "general.player_bar_over_cover").expect("Over the Cover");
+        assert_eq!(key_pos(&card, STYLE), Some(over + 1));
+        assert_eq!(key_pos(&card, SURFACE), Some(over + 2));
+        assert_eq!(key_pos(&card, POSITION), Some(over + 3));
+        assert_eq!(key_pos(&card, AUTO_HIDE), Some(over + 4));
+        assert_eq!(
+            key_pos(&card, "general.horizontal_volume"),
+            Some(over + 5),
+            "the rest of the section follows"
+        );
+
+        let bar = build_interface_items(&InterfaceSettingsData {
+            player_bar_over_cover: true,
+            player_bar_over_cover_style: OverCoverStyle::Bar.as_label().into(),
+            ..Default::default()
+        });
+        let over = key_pos(&bar, "general.player_bar_over_cover").expect("Over the Cover");
+        assert_eq!(key_pos(&bar, STYLE), Some(over + 1));
+        assert!(key_pos(&bar, SURFACE).is_none(), "Bar: no surface row");
+        assert!(key_pos(&bar, POSITION).is_none(), "Bar: no position row");
+        assert_eq!(key_pos(&bar, AUTO_HIDE), Some(over + 2), "both styles hide");
+    }
+
     /// The ToggleSet appears ONLY in MiniPlayer mode.
     #[test]
     fn visible_controls_toggleset_absent_outside_mini_player() {
@@ -414,6 +862,37 @@ mod tests {
             assert!(
                 key_pos(&items, "__toggle_mini_player_controls").is_none(),
                 "{mode:?}: no Visible Controls ToggleSet outside MiniPlayer",
+            );
+        }
+    }
+
+    /// Auto-hide belongs to the Full toolbar: it follows the Toolbar Style row
+    /// under Full, and under Compact neither it nor its refinements show.
+    #[test]
+    fn the_compact_toolbar_hides_the_autohide_rows() {
+        let full = build_interface_items(&InterfaceSettingsData {
+            toolbar_style: "Full".into(),
+            ..Default::default()
+        });
+        let style = key_pos(&full, "general.toolbar_style").expect("style row present");
+        assert_eq!(key_pos(&full, "general.autohide_toolbar"), Some(style + 1));
+
+        let compact = build_interface_items(&InterfaceSettingsData {
+            toolbar_style: "Compact".into(),
+            autohide_toolbar: true,
+            autohide_collapsed_appearance: "Hairline".into(),
+            ..Default::default()
+        });
+        assert!(key_pos(&compact, "general.toolbar_style").is_some());
+        for key in [
+            "general.autohide_toolbar",
+            "general.autohide_collapsed_appearance",
+            "general.autohide_toolbar_height",
+            "general.autohide_toolbar_grip",
+        ] {
+            assert!(
+                key_pos(&compact, key).is_none(),
+                "{key} shows under Compact"
             );
         }
     }

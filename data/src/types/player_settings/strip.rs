@@ -39,8 +39,98 @@ define_labeled_enum! {
         /// rename (the variant used to be called `ProgressTrack` when
         /// it rendered as a scrolling overlay on the progress-bar
         /// track).
+        ///
+        /// **Read only**: the mini player is the player bar's own style now
+        /// ([`PlayerBarStyle::MiniPlayer`]), set apart from where the strip
+        /// goes. The variant stays so a config or saved state from before
+        /// the split still parses; `PersistedPlayerSettings::
+        /// settle_player_bar_style` turns it into the style plus `Off` on
+        /// every load, so nothing past the loader sees it and no Settings
+        /// row offers it ([`TrackInfoDisplay::PLACEMENT_LABELS`]).
         #[serde(alias = "progress_track")]
         MiniPlayer { label: "Mini Player", wire: "mini_player" },
+    }
+}
+
+impl TrackInfoDisplay {
+    /// The choices of the Metadata Strip row: every place the strip can go,
+    /// without the read-only [`Self::MiniPlayer`] (the last variant).
+    pub const PLACEMENT_LABELS: &'static [&'static str] =
+        Self::LABELS.split_at(Self::LABELS.len() - 1).0;
+}
+
+define_labeled_enum! {
+    /// The player bar's shape.
+    ///
+    /// Serializes to snake_case strings in `config.toml` and the redb-backed
+    /// `PersistedPlayerSettings`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum PlayerBarStyle {
+        /// One row: the transport, the seek bar, the mode buttons, the
+        /// volume.
+        #[default]
+        Standard { label: "Standard", wire: "standard" },
+        /// A cover and the title, artist and album beside the transport,
+        /// with the seek bar across the top. It names the song itself, so
+        /// it carries no metadata strip.
+        MiniPlayer { label: "Mini Player", wire: "mini_player" },
+    }
+}
+
+define_labeled_enum! {
+    /// What Over the Cover draws over the cover (`player_bar_over_cover_style`).
+    ///
+    /// Serializes to snake_case strings in `config.toml` and the redb-backed
+    /// `PersistedPlayerSettings`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum OverCoverStyle {
+        /// A panel inset over the cover with the song, the seek bar, the
+        /// transport and the volume.
+        #[default]
+        Card { label: "Card", wire: "card" },
+        /// The player bar itself, across the bottom of the cover.
+        Bar { label: "Bar", wire: "bar" },
+    }
+}
+
+define_labeled_enum! {
+    /// What the Card style of Over the Cover is drawn on
+    /// (`player_bar_card_surface`).
+    ///
+    /// Serializes to snake_case strings in `config.toml` and the redb-backed
+    /// `PersistedPlayerSettings`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum CoverCardSurface {
+        /// A shade of the cover's main colour: dark in dark mode, light in
+        /// light mode.
+        #[default]
+        Tinted { label: "Tinted", wire: "tinted" },
+        /// The theme's own raised surface.
+        Theme { label: "Theme", wire: "theme" },
+    }
+}
+
+define_labeled_enum! {
+    /// Where the Card style of Over the Cover sits on its cover
+    /// (`player_bar_card_position`). Listed top to bottom, as the card sits.
+    /// A floating card (no cover has room) keeps to the bottom whatever this
+    /// says.
+    ///
+    /// Serializes to snake_case strings in `config.toml` and the redb-backed
+    /// `PersistedPlayerSettings`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum CoverCardPosition {
+        /// Along the cover's top edge, sliding out through it.
+        Top { label: "Top", wire: "top" },
+        /// Across the cover's middle, rising into its own slot.
+        Middle { label: "Middle", wire: "middle" },
+        /// Along the cover's bottom edge, sliding out through it.
+        #[default]
+        Bottom { label: "Bottom", wire: "bottom" },
     }
 }
 
@@ -161,6 +251,69 @@ mod tests {
             TrackInfoDisplay::from_label(TrackInfoDisplay::PlayerBarAbove.as_label()),
             TrackInfoDisplay::PlayerBarAbove,
         );
+    }
+
+    /// The Metadata Strip row offers every place and not the mini player,
+    /// which is the Player Bar Style's.
+    #[test]
+    fn the_strip_rows_choices_leave_the_mini_player_out() {
+        assert_eq!(
+            TrackInfoDisplay::PLACEMENT_LABELS,
+            [
+                "Off",
+                "Player Bar",
+                "Player Bar Above",
+                "Top Bar",
+                "Top Bar Under"
+            ]
+        );
+        assert_eq!(PlayerBarStyle::LABELS, ["Standard", "Mini Player"]);
+        assert_eq!(
+            serde_json::to_string(&PlayerBarStyle::MiniPlayer).unwrap(),
+            "\"mini_player\""
+        );
+    }
+
+    /// The Over the Cover enums: their rows' choices in cycle order, the
+    /// defaults a fresh install has, and the wire strings config.toml holds.
+    #[test]
+    fn the_over_the_cover_enums_list_their_choices_and_wire_strings() {
+        assert_eq!(OverCoverStyle::LABELS, ["Card", "Bar"]);
+        assert_eq!(OverCoverStyle::default(), OverCoverStyle::Card);
+        assert_eq!(CoverCardSurface::LABELS, ["Tinted", "Theme"]);
+        assert_eq!(CoverCardSurface::default(), CoverCardSurface::Tinted);
+        assert_eq!(CoverCardPosition::LABELS, ["Top", "Middle", "Bottom"]);
+        assert_eq!(CoverCardPosition::default(), CoverCardPosition::Bottom);
+        for style in [OverCoverStyle::Card, OverCoverStyle::Bar] {
+            let wire = serde_json::to_string(&style).unwrap();
+            assert_eq!(wire, format!("\"{style}\""));
+            assert_eq!(
+                serde_json::from_str::<OverCoverStyle>(&wire).unwrap(),
+                style
+            );
+            assert_eq!(OverCoverStyle::from_label(style.as_label()), style);
+        }
+        for surface in [CoverCardSurface::Tinted, CoverCardSurface::Theme] {
+            let wire = serde_json::to_string(&surface).unwrap();
+            assert_eq!(wire, format!("\"{surface}\""));
+            assert_eq!(
+                serde_json::from_str::<CoverCardSurface>(&wire).unwrap(),
+                surface
+            );
+            assert_eq!(CoverCardSurface::from_label(surface.as_label()), surface);
+        }
+        for (position, wire) in [
+            (CoverCardPosition::Top, "\"top\""),
+            (CoverCardPosition::Middle, "\"middle\""),
+            (CoverCardPosition::Bottom, "\"bottom\""),
+        ] {
+            assert_eq!(serde_json::to_string(&position).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_str::<CoverCardPosition>(wire).unwrap(),
+                position
+            );
+            assert_eq!(CoverCardPosition::from_label(position.as_label()), position);
+        }
     }
 
     /// `MiniPlayer` serializes back as `"mini_player"` (not the alias) so

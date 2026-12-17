@@ -44,37 +44,14 @@ impl Nokkvi {
         let theme_file = crate::theme_config::load_active_theme_file();
         let active_theme_stem = nokkvi_data::services::theme_loader::read_theme_name_from_config();
 
-        let nav_layout_label = if crate::theme::is_side_nav() {
-            "Side"
-        } else if crate::theme::is_none_nav() {
-            "None"
-        } else {
-            "Top"
-        };
+        // The setting itself: a Navigation pane on screen hides the bar it
+        // names, and the row still shows the user's choice.
+        let nav_layout_label = crate::theme::nav_layout().as_label();
 
         let general = GeneralSettingsData {
             server_url: self.login_page.server_url.clone().into(),
             username: self.login_page.username.clone().into(),
-            start_view: self.settings.start_view.clone().into(),
-            stable_viewport: self.settings.stable_viewport,
-            smooth_trackpad_scroll: self.settings.smooth_trackpad_scroll,
-            auto_follow_playing: self.settings.auto_follow_playing,
-            enter_behavior: self.settings.enter_behavior.as_label().into(),
-            enter_shuffle: self.settings.enter_shuffle,
-            harbour_expandable_shelves: self.settings.harbour_expandable_shelves,
-            seek_step_secs: i64::from(self.settings.seek_step_secs),
-            local_music_path: self.settings.local_music_path.clone().into(),
-            verbose_config: self.settings.verbose_config.as_label().into(),
-            library_page_size: self.settings.library_page_size.as_label().into(),
-            artwork_resolution: self.settings.artwork_resolution.as_label().into(),
-            track_artwork: self.settings.track_artwork.as_label().into(),
-            show_album_artists_only: self.settings.show_album_artists_only,
-            similar_artists_online: self.settings.similar_artists_online,
-            similar_artists_deezer: self.settings.similar_artists_deezer,
-            group_artist_albums: self.settings.group_artist_albums,
-            suppress_library_refresh_toasts: self.settings.suppress_library_refresh_toasts,
-            show_tray_icon: self.settings.show_tray_icon,
-            close_to_tray: self.settings.close_to_tray,
+            ..GeneralSettingsData::from_live(&self.settings)
         };
 
         let interface = InterfaceSettingsData {
@@ -89,13 +66,30 @@ impl Nokkvi {
             autohide_collapsed_appearance: crate::theme::autohide_collapsed_appearance()
                 .as_label()
                 .into(),
+            toolbar_style: crate::theme::toolbar_style().as_label().into(),
             mini_player_show_volume: crate::theme::mini_player_show_volume(),
             mini_player_show_modes: crate::theme::mini_player_show_modes(),
             mini_player_show_artwork: crate::theme::mini_player_show_artwork(),
             seekbar_style: crate::theme::seekbar_style().as_label().into(),
+            player_bar_style: crate::theme::player_bar_style().as_label().into(),
             mini_player_seekbar_style: crate::theme::mini_player_seekbar_style().as_label().into(),
             slot_text_links: crate::theme::is_slot_text_links(),
             number_keys_follow_tab_order: self.settings.number_keys_follow_tab_order,
+            nav_tab_order: self.settings.nav_tab_order.clone(),
+            nav_hidden_items: self.settings.nav_hidden_items.clone(),
+            player_bar_menu_modes: self.settings.player_bar_menu_modes.clone(),
+            player_bar_show_active_modes: self.settings.player_bar_show_active_modes,
+            player_bar_over_cover: self.settings.player_bar_over_cover,
+            player_bar_over_cover_style: self
+                .settings
+                .player_bar_over_cover_style
+                .as_label()
+                .into(),
+            player_bar_card_surface: self.settings.player_bar_card_surface.as_label().into(),
+            player_bar_card_position: self.settings.player_bar_card_position.as_label().into(),
+            player_bar_over_cover_auto_hide: self.settings.player_bar_over_cover_auto_hide,
+            lock_pane_sizes: self.settings.lock_pane_sizes,
+            nav_menu_at_end: self.settings.nav_menu_at_end,
             scrollbar_visibility: crate::theme::scrollbar_visibility().as_label().into(),
             icon_set: crate::theme::icon_set().as_label().into(),
             font_size_px: i64::from(crate::theme::font_size_px()),
@@ -119,11 +113,15 @@ impl Nokkvi {
                 .as_label()
                 .into(),
             artwork_cover: crate::theme::artwork_cover().as_label().into(),
+            cover_pane_fit: crate::theme::cover_pane_fit().as_label().into(),
+            theater_cover_fit: crate::theme::theater_cover_fit().as_label().into(),
+            cover_extend_edges: crate::theme::cover_extend_edges(),
             theater_controls: self.settings.theater_controls.as_label().into(),
             theater_window_fullscreen: self.settings.theater_window_fullscreen,
             cover_beat_strength: self.settings.cover_beat_strength.as_label().into(),
             artwork_auto_max_pct: f64::from(crate::theme::artwork_auto_max_pct()),
             artwork_vertical_height_pct: f64::from(crate::theme::artwork_vertical_height_pct()),
+            ui_scale: f64::from(self.ui_scale()),
         };
 
         // Radio-scrobble connection status, resolved from a SINGLE config.toml
@@ -144,60 +142,11 @@ impl Nokkvi {
             });
 
         let playback = PlaybackSettingsData {
-            crossfade_enabled: self.settings.crossfade_enabled,
-            // Flipped synchronously by the player-bar toggle.
-            lyrics_mode: self.settings.lyrics_mode.as_label().into(),
-            lyrics_fetch_online: self.settings.lyrics_fetch_online,
-            lyrics_backdrop_blur: self.settings.lyrics_backdrop_blur.as_label().into(),
-            lyrics_word_highlight: self.settings.lyrics_word_highlight.as_label().into(),
-            lyrics_alignment: self.settings.lyrics_alignment.as_label().into(),
-            lyrics_font_size_px: i64::from(self.settings.lyrics_font_size_px),
-            bit_perfect: self.settings.bit_perfect.as_label().into(),
-            crossfade_duration_secs: i64::from(self.settings.crossfade_duration_secs),
-            crossfade_curve: self.settings.crossfade_curve.as_label().into(),
-            crossfade_min_track_secs: i64::from(self.settings.crossfade_min_track_secs),
-            crossfade_album_gapless: self.settings.crossfade_album_gapless,
-            smooth_track_starts: self.settings.smooth_track_starts,
-            fade_on_pause: self.settings.fade_on_pause,
-            fade_pause_ms: i64::from(self.settings.fade_pause_ms),
-            fade_on_stop: self.settings.fade_on_stop,
-            fade_stop_ms: i64::from(self.settings.fade_stop_ms),
-            fade_radio_transitions: self.settings.fade_radio_transitions,
-            fade_on_skip: self.settings.fade_on_skip.as_label().into(),
-            fade_skip_secs: i64::from(self.settings.fade_skip_secs),
-            skip_silence: self.settings.skip_silence,
-            crossfade_offset_secs: i64::from(self.settings.crossfade_offset_secs),
-            crossfade_bar_snap: self.settings.crossfade_bar_snap,
-            rewind_on_previous: self.settings.rewind_on_previous,
-            autoplay_enabled: self.settings.autoplay_enabled,
-            stream_format: self.settings.stream_format.as_label().into(),
-            stream_max_bitrate: self.settings.stream_max_bitrate.as_label().into(),
-            volume_normalization: self.settings.volume_normalization.as_label().into(),
-            normalization_level: self.settings.normalization_level.as_label().into(),
-            replay_gain_preamp_db: self.settings.replay_gain_preamp_db.round() as i64,
-            replay_gain_fallback_db: self.settings.replay_gain_fallback_db.round() as i64,
-            replay_gain_fallback_to_agc: self.settings.replay_gain_fallback_to_agc,
-            replay_gain_prevent_clipping: self.settings.replay_gain_prevent_clipping,
-            scrobbling_enabled: self.settings.scrobbling_enabled,
-            scrobble_threshold: f64::from(self.settings.scrobble_threshold),
-            radio_scrobbling_enabled: self.settings.radio_scrobbling_enabled,
-            radio_scrobble_threshold_secs: i64::from(self.settings.radio_scrobble_threshold_secs),
-            radio_now_playing_enabled: self.settings.radio_now_playing_enabled,
-            discord_presence: self.settings.discord_presence,
-            discord_app_id: self.settings.discord_app_id.clone().into(),
             listenbrainz_source,
             lastfm_credentials_source,
             lastfm_username: lastfm_username.into(),
-            quick_add_to_playlist: self.settings.quick_add_to_playlist,
-            default_playlist_name: self.settings.default_playlist_name.clone().into(),
-            queue_show_default_playlist: self.settings.queue_show_default_playlist,
-            rating_reminder_enabled: self.settings.rating_reminder_enabled,
-            rating_change_notification_enabled: self.settings.rating_change_notification_enabled,
-            love_change_notification_enabled: self.settings.love_change_notification_enabled,
-            song_change_notification: self.settings.song_change_notification.as_label().into(),
-            rating_reminder_trigger: self.settings.rating_reminder_trigger.as_label().into(),
-            rating_reminder_percent: i64::from(self.settings.rating_reminder_percent),
             server_player_override: self.server_player_override.clone(),
+            ..PlaybackSettingsData::from_live(&self.settings)
         };
 
         crate::views::SettingsViewData {
@@ -448,6 +397,7 @@ impl Nokkvi {
                 self.handle_reset_nav_tab_order();
                 Task::none()
             }
+            crate::views::SettingsAction::EditLayout => self.open_layout_editor(),
             crate::views::SettingsAction::OpenDefaultPlaylistPicker => {
                 Task::done(Message::DefaultPlaylistPicker(
                     crate::widgets::default_playlist_picker::DefaultPlaylistPickerMessage::Open,
@@ -629,7 +579,7 @@ impl Nokkvi {
         // dispatch miss or type error must not leave disk ahead of memory
         // until restart).
         if !is_theme && key_str.starts_with("visualizer.") {
-            return self.handle_visualizer_config_write(key, key_str, value, description);
+            return self.handle_visualizer_config_write(key_str, value, description);
         }
 
         // In `Clean` verbose-config mode the writer adds no `# description`
@@ -653,16 +603,14 @@ impl Nokkvi {
 
     /// A `visualizer.*` config write, dispatch-FIRST: the table setter
     /// mutates the manager's in-memory config (validating and applying
-    /// monstercat↔waves exclusivity); only on success do the config.toml
-    /// writes land — the user's raw primary value plus every secondary key
-    /// the setter actually changed (`visualizer_secondary_writes`
-    /// before/after diff, so the data-crate setter is the single owner of
-    /// the exclusivity rule and config.toml receives BOTH keys — config.toml
-    /// wins on reload). Finishes through the slim
-    /// `apply_visualizer_settings` path.
+    /// monstercat↔waves exclusivity); only on success does the manager write
+    /// `[visualizer]` from memory, key by key, so config.toml gets every key
+    /// the setter changed (the exclusivity companion too: config.toml wins on
+    /// reload) and nothing else in the file moves. A key this write adds gets
+    /// the row's description above it, outside `Clean`. Finishes through the
+    /// slim `apply_visualizer_settings` path.
     fn handle_visualizer_config_write(
         &mut self,
-        key: crate::config_writer::ConfigKey,
         key_str: String,
         value: crate::views::settings::items::SettingValue,
         description: Option<String>,
@@ -671,41 +619,27 @@ impl Nokkvi {
             return Task::none();
         };
         let mgr_arc = shell.settings().settings_manager();
+        let describe = description
+            .as_deref()
+            .filter(|_| self.settings.verbose_config.writes_comments());
+        let path = key_str.strip_prefix("visualizer.").unwrap_or(&key_str);
         let result = {
             let mut mgr = mgr_arc.blocking_lock();
-            let before = mgr.visualizer().clone();
             nokkvi_data::services::settings_tables::dispatch_visualizer_tab_setting(
-                &key_str,
-                value.clone(),
-                &mut mgr,
+                &key_str, value, &mut mgr,
             )
-            .map(|res| res.map(|effect| (effect, before, mgr.visualizer().clone())))
+            .map(|res| {
+                res.map(|effect| {
+                    let written = mgr.write_visualizer_toml(describe.map(|text| (path, text)));
+                    (effect, mgr.visualizer().clone(), written)
+                })
+            })
         };
         match result {
-            Some(Ok((effect, before, after))) => {
-                let comment = if self.settings.verbose_config.writes_comments() {
-                    description.as_deref()
-                } else {
-                    None
-                };
-                // Persist the user's RAW primary value (validate may clamp
-                // in memory; the read side re-applies the same clamp, so
-                // disk and memory stay convergent).
-                if let Err(e) = key.write(&value, comment) {
+            Some(Ok((effect, after, written))) => {
+                if let Err(e) = written {
                     tracing::warn!(" [SETTINGS] Failed to write config: {e}");
                     self.toast_warn(format!("Failed to save setting: {e}"));
-                }
-                for (secondary_key, secondary_value) in
-                    visualizer_secondary_writes(&key_str, &before, &after)
-                {
-                    if let Err(e) =
-                        crate::config_writer::ConfigKey::app_scalar(secondary_key.to_string())
-                            .write(&secondary_value, None)
-                    {
-                        tracing::warn!(
-                            " [SETTINGS] Failed to write exclusivity companion {secondary_key}: {e}"
-                        );
-                    }
                 }
                 let apply_task = self.apply_visualizer_settings(after);
                 let side_task = self.dispatch_settings_side_effect(effect);
@@ -865,6 +799,35 @@ impl Nokkvi {
         // greps the `SettingsManager` source and fails the build if a
         // `pub async fn set_` slips in — when that test trips, audit this
         // dispatch block before relaxing it.
+        //
+        // The Visible Tabs / Visible Buttons badges are not table settings:
+        // together they are one list (`nav_hidden_items`), which
+        // `set_nav_item_hidden` owns, the tab's Hide Tab menu entry beside
+        // them.
+        // The same for the player bar's Mode Buttons badges
+        // (`player_bar_menu_modes`, `set_bar_mode_shown`).
+        if let Some(mode) = crate::widgets::player_bar::ModeId::from_setting_key(&key) {
+            match value {
+                crate::views::settings::items::SettingValue::Bool(shown) => {
+                    self.set_bar_mode_shown(mode, shown);
+                }
+                other => {
+                    tracing::warn!(" [SETTINGS] {key} takes on or off, got {other:?}");
+                }
+            }
+            return Task::none();
+        }
+        if let Some(item) = crate::widgets::nav_bar::NavItem::from_setting_key(&key) {
+            match value {
+                crate::views::settings::items::SettingValue::Bool(shown) => {
+                    self.set_nav_item_hidden(item, !shown);
+                }
+                other => {
+                    tracing::warn!(" [SETTINGS] {key} takes on or off, got {other:?}");
+                }
+            }
+            return Task::none();
+        }
         let Some(shell) = self.app_service.as_ref() else {
             return Task::none();
         };
@@ -1004,51 +967,25 @@ impl Nokkvi {
             }
             SettingsSideEffect::LoadArtists => Task::done(Message::LoadArtists),
             SettingsSideEffect::WriteVerboseConfig { mode } => {
-                use nokkvi_data::types::player_settings::VerboseConfig;
-                // The redb side has already been persisted by the macro's
-                // setter (`set_verbose_config` → `save_redb_only`). We only
-                // own the synchronous TOML write/strip + the deferred
-                // `write_all_toml_public` flush.
-                match mode {
-                    VerboseConfig::On => {
-                        use crate::visualizer_config::SharedVisualizerConfigExt;
-                        let viz_config = self.visualizer_config.snapshot();
-                        if let Err(e) = crate::config_writer::write_full_visualizer(&viz_config) {
-                            tracing::warn!(" [SETTINGS] Failed to write full config: {e}");
-                            self.toast_warn(format!("Failed to write verbose config: {e}"));
-                        } else {
-                            self.toast_success(
-                                "Config expanded — all defaults written".to_string(),
-                            );
-                        }
-                    }
-                    // `Off` keeps the descriptive comments; `Clean` strips them.
-                    VerboseConfig::Off | VerboseConfig::Clean => {
-                        let clear_comments = matches!(mode, VerboseConfig::Clean);
-                        if let Err(e) = crate::config_writer::strip_to_sparse(clear_comments) {
-                            tracing::warn!(" [SETTINGS] Failed to strip config: {e}");
-                            self.toast_warn(format!("Failed to strip config: {e}"));
-                        } else if clear_comments {
-                            self.toast_success(
-                                "Config minimized — non-default values only, no comments"
-                                    .to_string(),
-                            );
-                        } else {
-                            self.toast_success(
-                                "Config stripped — only non-default values remain".to_string(),
-                            );
-                        }
-                    }
+                // The macro's setter already saved the mode to redb
+                // (`set_verbose_config` → `save_redb_only`). config.toml
+                // follows here, every section through the manager's writer,
+                // synchronously so the toast says what happened.
+                let Some(shell) = self.app_service.as_ref() else {
+                    return Task::none();
+                };
+                let result = shell
+                    .settings()
+                    .settings_manager()
+                    .blocking_lock()
+                    .write_all_toml_public();
+                if let Err(e) = &result {
+                    tracing::warn!(" [SETTINGS] Failed to rewrite config.toml: {e}");
                 }
-
-                self.shell_spawn(
-                    "write_all_toml_after_verbose_toggle",
-                    move |shell| async move {
-                        let mgr = shell.settings().settings_manager();
-                        let sm = mgr.lock().await;
-                        sm.write_all_toml_public()
-                    },
-                );
+                match verbose_rewrite_toast(mode, &result) {
+                    Ok(message) => self.toast_success(message),
+                    Err(message) => self.toast_warn(message),
+                }
                 Task::none()
             }
         }
@@ -1088,44 +1025,22 @@ impl Nokkvi {
     }
 }
 
-/// Derive the secondary `[visualizer]` config.toml writes for a primary key
-/// dispatch from the manager state BEFORE and AFTER the setter ran — the
-/// data-crate setter is the single owner of the monstercat↔waves exclusivity
-/// rule; whatever sibling field it changed must ALSO be persisted (invariant:
-/// config.toml wins on reload, so an in-memory-only sibling change would be
-/// resurrected by the next reload/restart).
-///
-/// Scope: only fields whose setters CROSS-MUTATE a sibling (the exclusivity
-/// pair). Plain validate() clamps (e.g. `higher_cutoff_freq` tracking
-/// `lower_cutoff_freq`) are deliberately NOT persisted — the read side
-/// re-derives them from the raw on-disk values, so disk and memory converge
-/// without a write.
-pub(crate) fn visualizer_secondary_writes(
-    primary_key: &str,
-    before: &nokkvi_data::types::visualizer_config::VisualizerConfig,
-    after: &nokkvi_data::types::visualizer_config::VisualizerConfig,
-) -> Vec<(&'static str, crate::views::settings::items::SettingValue)> {
-    use nokkvi_data::types::visualizer_config::keys;
-
-    use crate::views::settings::items::SettingValue;
-
-    let mut writes = Vec::new();
-    if primary_key != keys::WAVES && after.waves != before.waves {
-        writes.push((keys::WAVES, SettingValue::Bool(after.waves)));
+/// What the user is told after a change of `verbose_config` rewrote
+/// config.toml: `Ok` for a success toast, `Err` for a warning.
+pub(crate) fn verbose_rewrite_toast(
+    mode: nokkvi_data::types::player_settings::VerboseConfig,
+    result: &anyhow::Result<()>,
+) -> Result<String, String> {
+    use nokkvi_data::types::player_settings::VerboseConfig;
+    match result {
+        Err(e) => Err(format!("Failed to rewrite config.toml: {e}")),
+        Ok(()) => Ok(match mode {
+            VerboseConfig::On => "Config expanded — all defaults written",
+            VerboseConfig::Off => "Config stripped — only non-default values remain",
+            VerboseConfig::Clean => "Config minimized — non-default values only, no comments",
+        }
+        .to_string()),
     }
-    if primary_key != keys::MONSTERCAT && after.monstercat != before.monstercat {
-        writes.push((
-            keys::MONSTERCAT,
-            SettingValue::Float {
-                val: after.monstercat,
-                min: 0.0,
-                max: 10.0,
-                step: 0.1,
-                unit: "",
-            },
-        ));
-    }
-    writes
 }
 
 /// Whether a Settings-tab write is the Autoplay row turning Autoplay off.

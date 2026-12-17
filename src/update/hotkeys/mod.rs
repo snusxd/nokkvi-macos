@@ -28,7 +28,14 @@ impl Nokkvi {
     /// outlive the split view (another nav view), so the split view being up
     /// is part of the test. Every pane-aware resolver below starts here.
     pub(crate) fn focused_browsing_tab(&self) -> Option<views::BrowsingView> {
-        if self.split_view_active() && self.pane_focus == crate::state::PaneFocus::Browser {
+        // With panes up the split view can be on screen while the keyboard
+        // steers another pane: the browser has the keys only from the pane
+        // the split is in (the queue's, or the editor).
+        let on_split_host = matches!(self.current_view, View::Queue | View::PlaylistEditor);
+        if on_split_host
+            && self.split_view_active()
+            && self.pane_focus == crate::state::PaneFocus::Browser
+        {
             self.browsing_panel.as_ref().map(|panel| panel.active_view)
         } else {
             None
@@ -327,6 +334,7 @@ impl Nokkvi {
             }
             HotkeyMessage::ExpandCenter => self.handle_expand_center(),
             HotkeyMessage::FocusNavigation => self.handle_focus_navigation(),
+            HotkeyMessage::Zoom(step) => self.handle_zoom(step),
             HotkeyMessage::EditCenteredPlaylist => self.handle_edit_centered_playlist(),
             HotkeyMessage::TrawlSaveAsPlaylist => self.handle_trawl_save_as_playlist_hotkey(),
             HotkeyMessage::MoveTrackUp => self.handle_move_track(true),
@@ -710,12 +718,26 @@ impl Nokkvi {
     /// event (typing into a text input), with Escape/Tab/Ctrl+key exceptions.
     /// `unnamed` is the Linux code of a key iced has no name for (bindable as
     /// `KeyCode::Native`).
+    /// A first press of a key ([`Self::handle_key`] with no repeat).
     pub(super) fn handle_raw_key_event(
         &mut self,
         key: iced::keyboard::Key,
         unnamed: Option<u32>,
         modifiers: iced::keyboard::Modifiers,
         status: iced::event::Status,
+    ) -> Task<Message> {
+        self.handle_key(key, unnamed, modifiers, status, false)
+    }
+
+    /// A key press, or with `repeat` one of a held key's repeats (winit's
+    /// flag), through every gate to the action it resolves to.
+    pub(super) fn handle_key(
+        &mut self,
+        key: iced::keyboard::Key,
+        unnamed: Option<u32>,
+        modifiers: iced::keyboard::Modifiers,
+        status: iced::event::Status,
+        repeat: bool,
     ) -> Task<Message> {
         // The login screen owns its own keyboard handling: Tab focus traversal
         // arrives via the `login_events` subscription (main.rs) and Enter via
@@ -859,6 +881,22 @@ impl Nokkvi {
         // Look up the key event against the user's hotkey config once — reused
         // by the modal-open guard below and the final dispatch.
         let resolved_action = self.resolve_hotkey(&key, unnamed, modifiers);
+        // A Ctrl chord a text field took for itself stays the field's: the
+        // pane-focus keys default to Ctrl+Arrow, which in a search box jumps
+        // a word, and must not move the keyboard to another pane as well.
+        if status == iced::event::Status::Captured
+            && resolved_action.is_some_and(|action| {
+                matches!(
+                    action,
+                    HotkeyAction::FocusPaneLeft
+                        | HotkeyAction::FocusPaneRight
+                        | HotkeyAction::FocusPaneUp
+                        | HotkeyAction::FocusPaneDown
+                )
+            })
+        {
+            return Task::none();
+        }
         let resolved = resolved_action.map(crate::hotkeys::action_to_message);
 
         // The modal on top owns the keyboard (`ActiveModal::STACK`). One
@@ -887,10 +925,13 @@ impl Nokkvi {
         // view-hosted, and its own sub-pickers get their modal-grade key
         // ownership inside the intercept.
         // Theater Mode hides the editor, so its grammar stands down there.
-        // The media keys steer playback only, so the rules editor's pickers and
-        // dialogs, which swallow every other key, let them through.
-        let media_key =
-            resolved_action.is_some_and(|a| crate::update::modals::MEDIA_KEY_ACTIONS.contains(&a));
+        // The media keys steer playback only, and the zoom keys scale the
+        // whole window, so the rules editor's pickers and dialogs, which
+        // swallow every other key, let them through.
+        let media_key = resolved_action.is_some_and(|a| {
+            crate::update::modals::MEDIA_KEY_ACTIONS.contains(&a)
+                || crate::update::modals::ZOOM_ACTIONS.contains(&a)
+        });
         if top_modal.is_none()
             && !self.theater.active
             && !media_key
@@ -973,11 +1014,29 @@ impl Nokkvi {
                     let exit = self.exit_theater();
                     return Task::batch([
                         exit,
-                        self.handle_raw_key_event(key, unnamed, modifiers, status),
+                        self.handle_key(key, unnamed, modifiers, status, repeat),
                     ]);
                 }
                 Some(crate::update::theater::TheaterKeyPolicy::Passthrough) | None => {}
             }
+        }
+
+        // The panes are up and none shows the focused view (a layout without
+        // a main pane): a key aimed at that view's list does nothing. A
+        // modal on top keeps its own keys (the gate above).
+        if top_modal.is_none()
+            && resolved_action.is_some_and(crate::update::layout::needs_a_drawn_list)
+            && !self.keyboard_has_list()
+        {
+            return Task::none();
+        }
+
+        // A held key's repeats run only the actions where repeating is the
+        // point (`repeats_while_held`). Here, after the intercepts above that
+        // read the literal keys (the EQ table, the rules editor and its date
+        // picker, the MilkDrop picker), which keep their repeats.
+        if repeat && resolved_action.is_some_and(|a| !crate::hotkeys::repeats_while_held(a)) {
+            return Task::none();
         }
 
         // Dispatch the resolved hotkey (Escape + allowed picker nav fall here).

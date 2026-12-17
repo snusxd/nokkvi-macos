@@ -109,6 +109,25 @@ fn cycle_sort_mode_reveals_toolbar() {
 }
 
 #[test]
+fn focus_search_closes_a_dropdown_hanging_from_the_header() {
+    // On a narrow Compact toolbar the search takes the controls' room, so a
+    // dropdown left open there would vanish with its trigger and stay open
+    // in state, out of reach of the press that dismisses it.
+    let mut app = songs_app();
+    app.open_menu = Some(crate::app_message::OpenMenu::CheckboxDropdown {
+        view: View::Songs,
+        trigger_bounds: iced::Rectangle::default(),
+    });
+    let _ = app.handle_focus_search();
+    assert!(app.open_menu.is_none());
+
+    // A menu that hangs from the chrome is not the header's to close.
+    app.open_menu = Some(crate::app_message::OpenMenu::Hamburger);
+    let _ = app.handle_focus_search();
+    assert_eq!(app.open_menu, Some(crate::app_message::OpenMenu::Hamburger));
+}
+
+#[test]
 fn focus_search_reveals_toolbar() {
     let mut app = songs_app();
     let _ = app.handle_focus_search();
@@ -128,7 +147,7 @@ fn center_on_playing_does_not_reveal_toolbar() {
     // exercises the path where a reveal could be re-introduced.
     let mut app = songs_app();
     seed_songs(&mut app, songs_indexed(20));
-    app.scrobble.current_song_id = Some("s5".to_string());
+    app.scrobble.tracked_song_id = Some("s5".to_string());
 
     let _ = app.handle_center_on_playing();
 

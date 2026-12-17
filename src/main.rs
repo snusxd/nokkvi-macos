@@ -33,6 +33,7 @@ mod atomic_u8_enum;
 mod config_writer;
 mod embedded_svg;
 mod hotkeys;
+mod layout_view;
 mod process_liveness;
 mod services;
 mod state;
@@ -93,7 +94,8 @@ pub enum View {
 }
 
 impl View {
-    /// Every `View` variant. Length-anchored — see the `const _:` lines below.
+    /// Every `View` variant, once: [`Self::ordinal`] and the check below the
+    /// impl refuse to compile a list that leaves one out or holds one twice.
     pub const ALL: &'static [View] = &[
         View::Albums,
         View::Queue,
@@ -106,6 +108,38 @@ impl View {
         View::Settings,
         View::PlaylistEditor,
     ];
+
+    /// This view's place in [`Self::ALL`]. Exhaustive, and each arm finds
+    /// its view in `ALL` as the code compiles ([`Self::listed_at`]), so a new
+    /// variant fails to compile until it has an arm here and a place there.
+    pub(crate) const fn ordinal(self) -> usize {
+        match self {
+            View::Albums => const { Self::listed_at(View::Albums) },
+            View::Queue => const { Self::listed_at(View::Queue) },
+            View::Songs => const { Self::listed_at(View::Songs) },
+            View::Artists => const { Self::listed_at(View::Artists) },
+            View::Genres => const { Self::listed_at(View::Genres) },
+            View::Playlists => const { Self::listed_at(View::Playlists) },
+            View::Radios => const { Self::listed_at(View::Radios) },
+            View::Harbour => const { Self::listed_at(View::Harbour) },
+            View::Settings => const { Self::listed_at(View::Settings) },
+            View::PlaylistEditor => const { Self::listed_at(View::PlaylistEditor) },
+        }
+    }
+
+    /// Where `view` first sits in [`Self::ALL`]. Evaluated as the code
+    /// compiles (each arm of [`Self::ordinal`]), where a view that sits
+    /// nowhere stops the build.
+    const fn listed_at(view: View) -> usize {
+        let mut place = 0;
+        while place < Self::ALL.len() {
+            if Self::ALL[place] as usize == view as usize {
+                return place;
+            }
+            place += 1;
+        }
+        panic!("a View is missing from View::ALL")
+    }
 
     /// The persisted start-view name for this view, or `None` when the view
     /// is not start-view eligible. Exhaustive on purpose — a new view must
@@ -141,11 +175,20 @@ impl View {
     }
 }
 
-// Length anchor: adding a `View` variant without extending `ALL` fails to
-// compile. Both directions are needed — a single subtraction passes if
-// either side is too small.
-const _: [(); 10 - View::ALL.len()] = [];
-const _: [(); View::ALL.len() - 10] = [];
+// `View::ALL` holds every view once: `View::ordinal` does not compile for a
+// view the list leaves out, and this does not for one it holds twice (the
+// second copy's place is the first's). Until 2026-12-13 the list was only
+// held to a length written here by hand, which a new view left as it was.
+const _: () = {
+    let mut place = 0;
+    while place < View::ALL.len() {
+        assert!(
+            View::ALL[place].ordinal() == place,
+            "View::ALL holds a view twice"
+        );
+        place += 1;
+    }
+};
 
 // ============================================================================
 // SECTION: Application State (KEEP IN main.rs)
@@ -271,6 +314,9 @@ pub struct Nokkvi {
     /// Theater Mode: the now-playing layout toggled by F11 (see
     /// `update/theater.rs`). Transient, never persisted.
     pub theater: crate::state::TheaterState,
+    /// Over the Cover: when the player bar lifted over a cover shows (see
+    /// `update/bar_over_cover.rs`). Transient, never persisted.
+    pub lifted_bar: crate::state::LiftedBarState,
     /// MilkDrop mode: the preset library, the load pipeline and the state
     /// shared with the render side (see `update/milkdrop.rs`).
     pub milkdrop: crate::state::MilkdropState,
@@ -283,6 +329,9 @@ pub struct Nokkvi {
     /// Autoplay's fill in flight, retry gate and pending resume (see
     /// `state/autoplay.rs`). Transient, never persisted.
     pub autoplay: crate::state::AutoplayState,
+    /// The rows the pane layout's Track Info panel lists for the playing
+    /// song, and the fetch for them (see `state/track_info.rs`).
+    pub(crate) track_info: crate::state::TrackInfoState,
     pub toast: crate::state::ToastState,
     pub text_input_dialog: crate::widgets::text_input_dialog::TextInputDialogState,
     pub info_modal: crate::widgets::info_modal::InfoModalState,
@@ -328,6 +377,9 @@ pub struct Nokkvi {
     pub strip_quad_album_ids: Vec<String>,
     pub browsing_panel: Option<views::BrowsingPanel>,
     pub pane_focus: crate::state::PaneFocus,
+    /// The window's pane layout (the main view plus the panels pinned around
+    /// it) and its editor's state. Mirrors `settings.pane_layout`.
+    pub(crate) layout: crate::state::LayoutState,
     /// Cross-pane drag cluster: active drag + press tracking + pending drop
     /// position (per-field docs on `CrossPaneDragUi`).
     pub cross_pane_drag: crate::state::CrossPaneDragUi,
@@ -555,32 +607,13 @@ impl Default for Nokkvi {
             artist_recs: crate::state::ArtistRecsState::default(),
             album_info: crate::state::AlbumInfoState::default(),
             harbour: crate::state::HarbourState::default(),
-            // Persisted player settings (overridden by PlayerSettingsLoaded).
-            // LivePlayerSettings derives Default, which zeros every scalar
-            // field (view_columns carries the real shipped column defaults
-            // via ViewColumns::default()) — the fields below are
-            // hand-restored to non-zero values so first-launch behavior
-            // (before PlayerSettingsLoaded fires) matches the pre-substruct
-            // shape, and the live controls read from here (volume, SFX
-            // volume, Seek Step) start where a fresh install does. These must
-            // stay in agreement with PersistedPlayerSettings::default(); the
-            // remaining fields intentionally stay at
-            // LivePlayerSettings::default() until PlayerSettingsLoaded
-            // overwrites them from redb.
+            // What a fresh install has, until PlayerSettingsLoaded replaces it
+            // wholesale (`LivePlayerSettings` derives an all-zero `Default`,
+            // which nothing should run on). The Interface Scale is config.toml's,
+            // read before the window opens.
             settings: nokkvi_data::types::player_settings::LivePlayerSettings {
-                scrobbling_enabled: true,
-                scrobble_threshold: 0.50,
-                start_view: "Harbour".to_string(),
-                stable_viewport: true,
-                smooth_trackpad_scroll: true,
-                auto_follow_playing: true,
-                similar_artists_online: true,
-                similar_artists_deezer: true,
-                group_artist_albums: true,
-                volume: 1.0,
-                sfx_volume: 0.68,
-                seek_step_secs: nokkvi_data::types::player_settings::SEEK_STEP_DEFAULT_SECS,
-                ..nokkvi_data::types::player_settings::LivePlayerSettings::default()
+                ui_scale: crate::update::startup_ui_scale(),
+                ..nokkvi_data::services::settings_tables::shipped_live_settings()
             },
             // UI runtime flags (not persisted)
             start_view_applied: false,
@@ -604,10 +637,12 @@ impl Default for Nokkvi {
             window: crate::state::WindowState::default(),
             player_bar_layout: crate::widgets::player_bar::PlayerBarLayout::default(),
             theater: crate::state::TheaterState::default(),
+            lifted_bar: crate::state::LiftedBarState::default(),
             milkdrop: crate::state::MilkdropState::default(),
             dynamic_accent: crate::state::DynamicAccentState::default(),
             waveform: crate::state::WaveformState::default(),
             autoplay: crate::state::AutoplayState::default(),
+            track_info: crate::state::TrackInfoState::default(),
             // Misc state
             queue_current: crate::state::QueueCurrent::default(),
             playlist_editor: None,
@@ -615,6 +650,7 @@ impl Default for Nokkvi {
             strip_quad_album_ids: Vec::new(),
             browsing_panel: None,
             pane_focus: crate::state::PaneFocus::Queue,
+            layout: crate::state::LayoutState::default(),
             cross_pane_drag: crate::state::CrossPaneDragUi::default(),
             visualizer: None,
             visualizer_config: crate::visualizer_config::create_shared_config(),
@@ -784,6 +820,9 @@ impl Nokkvi {
             // Wayland surface).
             Event::Window(iced::window::Event::Unfocused) => Some(Message::WindowUnfocused),
             Event::Window(iced::window::Event::Focused) => Some(Message::WindowFocused),
+            // The lifted player bar's pointer test reads the cursor stream
+            // below; this says the pointer is gone from the window.
+            Event::Mouse(iced::mouse::Event::CursorLeft) => Some(Message::CursorLeftWindow),
             // Cross-pane drag mouse tracking (handlers no-op when panel is closed).
             // CursorMoved: skip when a widget (e.g. scrollbar) captured the event —
             // prevents scrollbar drags from exceeding the 5px threshold and
@@ -796,6 +835,13 @@ impl Nokkvi {
                 Some(Message::CrossPaneDrag(
                     app_message::CrossPaneDragMessage::Moved(position),
                 ))
+            }
+            // The moves a widget captured (a slider or a seek handle
+            // dragging) go only to the lifted player bar, which tests the
+            // hover where the drag ended at its release. Sent from this
+            // listener so they arrive in order with that release.
+            Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                Some(Message::CursorMovedCaptured(position))
             }
             Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => Some(
                 Message::CrossPaneDrag(app_message::CrossPaneDragMessage::Pressed),
@@ -1046,6 +1092,38 @@ impl Nokkvi {
         }
     }
 
+    /// [`Self::shell_task`] for work that answers more than once: `f` builds
+    /// a stream on `AppService`, and each item it yields becomes one message
+    /// through `map`, stamped with the session generation of dispatch time
+    /// like a `shell_task` result (the root drops one from an ended session).
+    /// The stream stops at the session's teardown (the task manager's
+    /// shutdown token), so a long one sends nothing more for an ended session.
+    pub(crate) fn shell_stream<F, S, T>(
+        &self,
+        f: F,
+        map: impl Fn(T) -> Message + Send + 'static,
+    ) -> Task<Message>
+    where
+        F: FnOnce(AppService) -> S,
+        S: futures::Stream<Item = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        if let Some(shell) = &self.app_service {
+            use futures::StreamExt;
+
+            let generation = self.session_generation.current();
+            let ended = shell.task_manager().child_token().cancelled_owned();
+            Task::run(f(shell.clone()).take_until(ended), move |item| {
+                Self::session_scoped(generation, map(item))
+            })
+        } else {
+            tracing::debug!(
+                "shell_stream called before app_service initialized (pre-login?) — task dropped"
+            );
+            Task::none()
+        }
+    }
+
     /// Fire-and-forget an async operation on `AppService` via the task manager.
     ///
     /// Encapsulates:
@@ -1072,12 +1150,14 @@ impl Nokkvi {
     // SECTION: Helpers (KEEP IN main.rs)
     // =========================================================================
 
-    /// Filter queue songs based on search query (client-side).
-    /// Returns `Cow::Borrowed` when no search is active (zero-cost).
+    /// The rows the Queue shows: every row, or the ones its search matched,
+    /// borrowed (client-side; the view rebuilds at the display's rate, so a
+    /// search copies no row). Slot indices index these rows.
     pub fn filter_queue_songs(
         &self,
-    ) -> std::borrow::Cow<'_, [nokkvi_data::backend::queue::QueueSongUIViewData]> {
-        nokkvi_data::utils::search::filter_items(
+    ) -> nokkvi_data::utils::search::ShownRows<'_, nokkvi_data::backend::queue::QueueSongUIViewData>
+    {
+        nokkvi_data::utils::search::shown_rows(
             &self.library.queue_songs,
             &self.queue_page.common.search_query,
         )
@@ -1586,11 +1666,18 @@ pub fn main() -> iced::Result {
     // invariant every text site owes: render through a helper
     // (`slot_list_text*`, `weighted_ui_font`) or set `.font(theme::ui_font())`
     // explicitly — never lean on the daemon default.
-    if let Ok(Some(settings)) = nokkvi_data::services::toml_settings_io::read_toml_settings() {
-        theme::set_font_family(settings.font_family);
-        theme::set_font_size_px(settings.font_size_px);
-        theme::set_font_weight(settings.font_weight);
-    }
+    //
+    // The Interface Scale is seeded the same way: iced reads `.scale_factor()`
+    // as it creates the window, before the settings load. So is the rest of
+    // the look (rounded corners, row density, the strip, ...): a launch that
+    // lands on the login screen loads no settings until a login, and drew the
+    // atomics' static values there (`theme::apply_settings_look`).
+    let config = nokkvi_data::services::toml_settings_io::read_toml_settings()
+        .ok()
+        .flatten();
+    let startup = nokkvi_data::services::settings::startup_live_settings(config.as_ref());
+    update::seed_startup_ui_scale(startup.ui_scale);
+    theme::apply_settings_look(&startup);
 
     // `.settings()` replaces the whole struct, so it comes before the
     // builders below that fill in fonts and antialiasing.
@@ -1604,6 +1691,7 @@ pub fn main() -> iced::Result {
         .font(include_bytes!("../assets/fonts/FiraSans-Medium.ttf").as_slice())
         .font(include_bytes!("../assets/fonts/FiraSans-Bold.ttf").as_slice())
         .subscription(Nokkvi::subscription)
+        .scale_factor(Nokkvi::scale_factor)
         .antialiasing(true)
         .run()
 }

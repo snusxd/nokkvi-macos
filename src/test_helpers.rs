@@ -46,6 +46,23 @@ pub(crate) fn test_app() -> Nokkvi {
     Nokkvi::default()
 }
 
+/// [`test_app`] inside a session: on the home screen, where a fresh app is on
+/// the login one. For handlers that refuse to act before a login.
+pub(crate) fn home_app() -> Nokkvi {
+    let mut app = test_app();
+    app.screen = crate::Screen::Home;
+    app
+}
+
+/// The settle every root message ends in (`Nokkvi::settle_pane_layout`), for
+/// a test that calls a handler directly: what the handler took off screen
+/// stops there, and what it put on screen loads. Run it once before the
+/// handler too, so the app has what was on screen on record (a session's
+/// first settle only records), on the home screen (nothing is drawn off it).
+pub(crate) fn settle(app: &mut Nokkvi) {
+    let _ = app.settle_pane_layout();
+}
+
 /// Create a `QueueSongUIViewData` with the given fields, defaulting the rest.
 pub(crate) fn make_queue_song(
     id: &str,
@@ -292,7 +309,7 @@ pub(crate) fn make_playlist(
 /// the queue pane and Similar results (`sim1`, "Similar One") focused in the
 /// browsing pane: the keyboard steers the Similar tab.
 pub(crate) fn similar_focused_over_a_queue() -> Nokkvi {
-    let mut app = test_app();
+    let mut app = home_app();
     app.current_view = crate::View::Queue;
     app.library.queue_songs = vec![make_queue_song("q1", "Queue Song", "Queue Artist", "Al")];
     app.browsing_panel = Some(crate::views::BrowsingPanel {

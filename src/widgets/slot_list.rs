@@ -24,6 +24,54 @@ use crate::{
     widgets::{HoveredSlot, SlotListPageMessage, SlotListView},
 };
 
+/// The rows a slot list draws, read by position: a slice, or the rows a
+/// client-side search shows (`ShownRows`, borrowed). The slot list reads
+/// only how many there are and the one at an item index.
+pub trait SlotRows<T> {
+    fn row_count(&self) -> usize;
+    fn row(&self, index: usize) -> Option<&T>;
+}
+
+impl<T> SlotRows<T> for [T] {
+    fn row_count(&self) -> usize {
+        self.len()
+    }
+
+    fn row(&self, index: usize) -> Option<&T> {
+        self.get(index)
+    }
+}
+
+impl<T, const N: usize> SlotRows<T> for [T; N] {
+    fn row_count(&self) -> usize {
+        N
+    }
+
+    fn row(&self, index: usize) -> Option<&T> {
+        self.get(index)
+    }
+}
+
+impl<T> SlotRows<T> for Vec<T> {
+    fn row_count(&self) -> usize {
+        self.len()
+    }
+
+    fn row(&self, index: usize) -> Option<&T> {
+        self.get(index)
+    }
+}
+
+impl<T> SlotRows<T> for nokkvi_data::utils::search::ShownRows<'_, T> {
+    fn row_count(&self) -> usize {
+        self.len()
+    }
+
+    fn row(&self, index: usize) -> Option<&T> {
+        self.get(index)
+    }
+}
+
 /// Per-slot hover callbacks for `build_slot_list_slots`. Each slot is
 /// wrapped in a `mouse_area` that fires `on_enter` when the cursor crosses
 /// into the slot's rendered bounds, and `on_exit` when it leaves. The
@@ -70,10 +118,11 @@ impl<'a, Message: 'a> SlotHoverCallback<'a, Message> {
 ///
 /// Calculated once per slot list render pass and passed via `SlotListRowContext`.
 /// Views reference these fields instead of re-deriving them from `row_height`
-/// and `scale_factor` in every `render_*_row` function.
+/// in every `render_*_row` function. Every size is in logical pixels, the
+/// space iced lays out in.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SlotListRowMetrics {
-    /// Artwork thumbnail size (scaled): `(row_height - 16.0).max(32.0) * scale_factor`
+    /// Artwork thumbnail size: `(row_height - 16.0).max(32.0)`
     pub artwork_size: f32,
     /// Large title — base 16.0 (songs, albums, queue, similar)
     pub title_size_lg: f32,
@@ -94,17 +143,17 @@ pub(crate) struct SlotListRowMetrics {
 
 impl SlotListRowMetrics {
     /// Compute all metrics from layout parameters.
-    pub(crate) fn from_row(row_height: f32, scale_factor: f32) -> Self {
+    pub(crate) fn from_row(row_height: f32) -> Self {
         use nokkvi_data::utils::scale::calculate_font_size;
         Self {
-            artwork_size: (row_height - 16.0).max(32.0) * scale_factor,
-            title_size_lg: calculate_font_size(16.0, row_height, scale_factor) * scale_factor,
-            title_size: calculate_font_size(14.0, row_height, scale_factor) * scale_factor,
-            subtitle_size: calculate_font_size(13.0, row_height, scale_factor) * scale_factor,
-            metadata_size: calculate_font_size(12.0, row_height, scale_factor) * scale_factor,
-            genre_stack_size: calculate_font_size(10.0, row_height, scale_factor) * scale_factor,
-            star_size: (row_height * 0.3 * scale_factor).clamp(16.0, 24.0),
-            star_size_child: (row_height * 0.3 * scale_factor).clamp(14.0, 20.0),
+            artwork_size: (row_height - 16.0).max(32.0),
+            title_size_lg: calculate_font_size(16.0, row_height),
+            title_size: calculate_font_size(14.0, row_height),
+            subtitle_size: calculate_font_size(13.0, row_height),
+            metadata_size: calculate_font_size(12.0, row_height),
+            genre_stack_size: calculate_font_size(10.0, row_height),
+            star_size: (row_height * 0.3).clamp(16.0, 24.0),
+            star_size_child: (row_height * 0.3).clamp(14.0, 20.0),
         }
     }
 }
@@ -120,8 +169,6 @@ pub(crate) struct SlotListRowContext {
     pub is_selected: bool,
     pub has_multi_selection: bool,
     pub opacity: f32,
-    /// Window scale factor
-    pub scale_factor: f32,
     /// Height the row's content is drawn in: the slot's cell minus
     /// `card_padding` top and bottom. Size artwork and text from this.
     pub row_height: f32,
@@ -743,7 +790,18 @@ pub(crate) const SLOT_SPACING: f32 = 0.0;
 /// stacked above the slot-list shell.
 #[inline]
 pub(crate) fn view_header_chrome() -> f32 {
+    if crate::theme::is_toolbar_compact() {
+        return compact_view_header_chrome();
+    }
     super::view_header::HEADER_HEIGHT + super::view_header::HEADER_BOTTOM_SEPARATOR
+}
+
+/// The Compact toolbar's footprint: its one-line strip + the separator. It is
+/// every header's height under that style, collapsed or not, which is what
+/// keeps the rows still.
+#[inline]
+fn compact_view_header_chrome() -> f32 {
+    super::view_header::COUNT_STRIP_HEIGHT + super::view_header::HEADER_BOTTOM_SEPARATOR
 }
 
 /// Chrome footprint of the *collapsed* auto-hide toolbar, per the chosen
@@ -755,6 +813,9 @@ pub(crate) fn collapsed_view_header_chrome() -> f32 {
     use nokkvi_data::types::player_settings::CollapsedAppearance;
 
     use super::view_header::{COUNT_STRIP_HEIGHT, HEADER_BOTTOM_SEPARATOR, HIDDEN_CATCH_HEIGHT};
+    if crate::theme::is_toolbar_compact() {
+        return compact_view_header_chrome();
+    }
     match crate::theme::autohide_collapsed_appearance() {
         CollapsedAppearance::Hairline => {
             f32::from(crate::theme::autohide_toolbar_height_px()) + HEADER_BOTTOM_SEPARATOR
@@ -767,8 +828,6 @@ pub(crate) fn collapsed_view_header_chrome() -> f32 {
 
 /// Height of the browsing panel tab bar.
 pub(crate) const TAB_BAR_HEIGHT: f32 = 32.0;
-
-use super::player_bar::player_bar_height;
 
 /// Height of the chrome docked above the page: the nav bar in top nav mode,
 /// plus the metadata strip row when one shows. In top nav that is the
@@ -804,7 +863,7 @@ pub(crate) fn chrome_height_with_header(collapsed_header: bool) -> f32 {
     } else {
         view_header_chrome()
     };
-    top_chrome_height() + player_bar_height() + header_chrome
+    top_chrome_height() + crate::widgets::player_bar::player_bar_reserve() + header_chrome
 }
 
 /// Chrome height for a view whose own bar fully **replaces** the view header
@@ -1043,7 +1102,7 @@ pub(crate) fn slot_list_view_with_scroll<'a, T, Message: Clone + 'a>(
 )]
 pub(crate) fn slot_list_view_with_drag<'a, T, Message: Clone + 'a>(
     sl: &SlotListView,
-    items: &[T],
+    items: &(impl SlotRows<T> + ?Sized),
     config: &SlotListConfig,
     on_scroll_up: Message,
     on_scroll_down: Message,
@@ -1057,7 +1116,7 @@ pub(crate) fn slot_list_view_with_drag<'a, T, Message: Clone + 'a>(
 
     use crate::widgets::drag_column::DragColumn;
 
-    let total_items = items.len();
+    let total_items = items.row_count();
     let row_height = config.row_height();
     let slots = build_slot_list_slots(sl, items, config, &mut render_item, on_hover);
 
@@ -1152,7 +1211,7 @@ pub(crate) fn slot_list_view_with_drag<'a, T, Message: Clone + 'a>(
 /// instead of reconstructing slot positions from chrome constants.
 fn build_slot_list_slots<'a, T, Message: Clone + 'a>(
     sl: &SlotListView,
-    items: &[T],
+    items: &(impl SlotRows<T> + ?Sized),
     config: &SlotListConfig,
     render_item: &mut impl FnMut(&T, SlotListRowContext) -> Element<'a, Message>,
     on_hover: Option<SlotHoverCallback<'a, Message>>,
@@ -1180,14 +1239,14 @@ fn build_slot_list_slots<'a, T, Message: Clone + 'a>(
 /// `None` means the slot is culled (`config.cull_empty`).
 fn build_slot<'a, T, Message: Clone + 'a>(
     sl: &SlotListView,
-    items: &[T],
+    items: &(impl SlotRows<T> + ?Sized),
     config: &SlotListConfig,
     render_item: &mut impl FnMut(&T, SlotListRowContext) -> Element<'a, Message>,
     on_hover: Option<&SlotHoverCallback<'a, Message>>,
     slot_index: isize,
 ) -> Option<Element<'a, Message>> {
     let row_height = config.row_height();
-    let total_items = items.len();
+    let total_items = items.row_count();
 
     // Dynamic center: adapts based on position in the list.
     // When fewer items than slots exist, center=0 so items pack to the top
@@ -1217,7 +1276,7 @@ fn build_slot<'a, T, Message: Clone + 'a>(
         (iced::Padding::ZERO, iced::border::Radius::default())
     };
     let card_height = (row_height - card_padding.y()).max(1.0);
-    let metrics = SlotListRowMetrics::from_row(card_height, 1.0);
+    let metrics = SlotListRowMetrics::from_row(card_height);
 
     let opacity = if crate::theme::is_opacity_gradient() {
         SlotListView::calculate_slot_opacity_signed(slot_index, effective_center)
@@ -1242,7 +1301,7 @@ fn build_slot<'a, T, Message: Clone + 'a>(
     );
 
     let slot_content: Element<'a, Message> = if let Some(item_index) = item_index_opt {
-        if let Some(item) = items.get(item_index) {
+        if let Some(item) = items.row(item_index) {
             let disable_fallback_center = config.modifiers.shift()
                 || config.modifiers.command()
                 || sl.selected_indices.len() > 1
@@ -1267,7 +1326,6 @@ fn build_slot<'a, T, Message: Clone + 'a>(
                 opacity,
                 row_height: card_height,
                 card_padding,
-                scale_factor,
                 modifiers: config.modifiers,
                 metrics,
             };
@@ -1346,7 +1404,7 @@ fn build_slot<'a, T, Message: Clone + 'a>(
 fn smooth_scroll_wrap<'a, T, Message: Clone + 'a>(
     core: Element<'a, Message>,
     sl: &SlotListView,
-    items: &[T],
+    items: &(impl SlotRows<T> + ?Sized),
     config: &SlotListConfig,
     render_item: &mut impl FnMut(&T, SlotListRowContext) -> Element<'a, Message>,
     on_scroll_up: &Message,
@@ -1362,7 +1420,7 @@ fn smooth_scroll_wrap<'a, T, Message: Clone + 'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .boxed();
-    let (can_up, can_down) = sl.can_scroll(items.len());
+    let (can_up, can_down) = sl.can_scroll(items.row_count());
     crate::widgets::smooth_scroll::SmoothScroll::new(
         content,
         config.row_height() + SLOT_SPACING,
@@ -1380,7 +1438,7 @@ fn smooth_scroll_wrap<'a, T, Message: Clone + 'a>(
 /// structure and height do not depend on the data.
 fn build_extra_slot<'a, T, Message: Clone + 'a>(
     sl: &SlotListView,
-    items: &[T],
+    items: &(impl SlotRows<T> + ?Sized),
     config: &SlotListConfig,
     render_item: &mut impl FnMut(&T, SlotListRowContext) -> Element<'a, Message>,
     slot_index: isize,
@@ -1806,6 +1864,18 @@ pub struct SlotListChrome {
     pub toolbar_overlay: bool,
     /// Whether the multi-select column's select-all bar is showing.
     pub select_visible: bool,
+    /// Whether that pane is one of a custom layout's (`PaneBox::in_pane`):
+    /// Auto's artwork column then never stacks above the list
+    /// (`BaseSlotListLayoutConfig::in_pane`). The page's `view()` forwards it
+    /// into the config it builds, so the render and the count agree.
+    pub in_pane: bool,
+    /// Whether the page draws an artwork column of its own. `false` while
+    /// the pane layout's Browsing Art pane is on screen: that pane is the
+    /// artwork column of every view in a pane, so none draws a second one
+    /// (`Nokkvi::artwork_pane_on_screen`). The page forwards it into the
+    /// config it builds (`show_artwork_column`), so the render and the
+    /// count drop a stacked cover together.
+    pub show_artwork: bool,
 }
 
 impl SlotListChrome {
@@ -1842,16 +1912,18 @@ impl SlotListChrome {
 
         let chrome = self.height();
         // `bleed` and `slot_list_chrome` don't reach the vertical term
-        // (`resolve_artwork_layout` reads only the pane size, the show flag, and
-        // the theme atomics), so the render's bleed is moot here.
+        // (`resolve_artwork_layout` reads only the pane size, the show flag,
+        // the pane flag and the theme atomics), so the render's bleed is moot
+        // here.
         chrome
             + vertical_artwork_chrome(&BaseSlotListLayoutConfig {
                 window_width: self.pane_width,
                 window_height: self.pane_height,
-                show_artwork_column: true,
+                show_artwork_column: self.show_artwork,
                 slot_list_chrome: chrome,
                 header_reserve: None,
                 bleed: crate::widgets::base_slot_list_layout::ArtworkBleed::NONE,
+                in_pane: self.in_pane,
             })
     }
 
@@ -3057,6 +3129,18 @@ mod tests {
     }
 
     #[test]
+    fn the_compact_toolbar_is_its_strip_and_a_separator() {
+        // The Compact style's one header height, which both the collapsed and
+        // the revealed chrome report under it, so the rows never move.
+        use crate::widgets::view_header::{
+            COUNT_STRIP_HEIGHT, HEADER_BOTTOM_SEPARATOR, HEADER_HEIGHT,
+        };
+        let compact = compact_view_header_chrome();
+        assert!((compact - (COUNT_STRIP_HEIGHT + HEADER_BOTTOM_SEPARATOR)).abs() < f32::EPSILON);
+        assert!(compact < HEADER_HEIGHT);
+    }
+
+    #[test]
     fn highlight_slots_force_legible_ink() {
         // Reads the live accent more than once; the theme lock keeps a
         // dynamic-accent test from swapping it in between.
@@ -3617,11 +3701,10 @@ mod tests {
             is_selected: false,
             has_multi_selection: false,
             opacity: 1.0,
-            scale_factor: 1.0,
             row_height: 70.0,
             card_padding: iced::Padding::ZERO,
             modifiers,
-            metrics: SlotListRowMetrics::from_row(70.0, 1.0),
+            metrics: SlotListRowMetrics::from_row(70.0),
         }
     }
 
@@ -3747,11 +3830,10 @@ mod tests {
             is_selected,
             has_multi_selection,
             opacity,
-            scale_factor: 1.0,
             row_height: 70.0,
             card_padding: iced::Padding::ZERO,
             modifiers: Modifiers::default(),
-            metrics: SlotListRowMetrics::from_row(70.0, 1.0),
+            metrics: SlotListRowMetrics::from_row(70.0),
         }
     }
 

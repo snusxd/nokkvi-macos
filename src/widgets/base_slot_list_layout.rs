@@ -7,7 +7,7 @@ use iced::{
     Alignment, Color, ContentFit, Element, Length, Widget as _,
     widget::{column, container, row},
 };
-use nokkvi_data::types::player_settings::{ArtworkColumnMode, ArtworkStretchFit};
+use nokkvi_data::types::player_settings::{ArtworkColumnMode, ArtworkStretchFit, CoverPaneFit};
 
 use crate::theme;
 
@@ -123,6 +123,17 @@ pub(crate) struct BaseSlotListLayoutConfig {
     /// builds; `horizontal_layout` is the only reader. `NONE` in split-view
     /// and in the probe configs `home_view` resolves it from.
     pub bleed: ArtworkBleed,
+    /// Whether the page is drawn in a pane of a custom layout, beside other
+    /// panes (`PaneBox::in_pane`), and so lays out against that pane's box.
+    /// Auto mode then keeps its Horizontal column, where the pane is wide
+    /// enough for one, and never takes the Vertical fallback: that fallback
+    /// is for one view filling a tall, narrow window, and in a narrow pane
+    /// it stacked a pane-wide cover over the list, a cover the user never
+    /// placed. The Always modes, the two Vertical ones included, are the
+    /// user's own choice and ignore this. `false` wherever the page fills
+    /// the content area: the default layout (its open editor too), a window
+    /// too small for the panes, the zoomed split view, the playlist editor.
+    pub in_pane: bool,
 }
 
 /// How far the Horizontal artwork column runs past the chrome around the
@@ -139,8 +150,9 @@ pub struct ArtworkBleed {
     /// (`slot_list::top_chrome_height()`, `0.0` when neither does).
     pub top: Option<f32>,
     /// Lowered player bar: `Some(list_width)` pins the slot-list column to
-    /// `list_width` and ends it with a `player_bar_height()` band, while the
-    /// artwork column takes the rest of the row down to the bottom edge.
+    /// `list_width` and ends it with a band as tall as the bar's reserve
+    /// (`player_bar_reserve()`: 0 while Over the Cover lifts the bar), while
+    /// the artwork column takes the rest of the row down to the bottom edge.
     /// `home_view` draws the player bar over that band at the same width.
     pub bottom: Option<f32>,
 }
@@ -191,9 +203,11 @@ pub(crate) enum ArtworkOrientation {
     /// Artwork in a column to the right of the slot list (default). Used by
     /// every mode except the Auto-mode portrait fallback.
     Horizontal,
-    /// Artwork stacked above the slot list. Auto mode only — triggered when
-    /// the horizontal candidate would leave < `MIN_SLOT_LIST_WIDTH` for the
-    /// list and the window is taller than it is wide.
+    /// Artwork stacked above the slot list: the Always Vertical modes, and
+    /// Auto's fallback when the horizontal candidate would leave
+    /// < `MIN_SLOT_LIST_WIDTH` for the list and the window is taller than it
+    /// is wide. A page in a pane of a custom layout never takes that
+    /// fallback (`BaseSlotListLayoutConfig::in_pane`).
     Vertical,
 }
 
@@ -211,7 +225,8 @@ pub(crate) struct ArtworkLayout {
 
 /// Resolve the artwork-panel layout from window size, view config, and the
 /// user's display-mode atomic. Returns `None` when the panel should not be
-/// shown (Never mode, Auto with neither horizontal nor vertical fit, or
+/// shown (Never mode, Auto with neither horizontal nor vertical fit, Auto
+/// in a pane of a custom layout without the horizontal fit, or
 /// `show_artwork_column = false`).
 pub(crate) fn resolve_artwork_layout(config: &BaseSlotListLayoutConfig) -> Option<ArtworkLayout> {
     if !config.show_artwork_column {
@@ -248,8 +263,10 @@ pub(crate) fn resolve_artwork_layout(config: &BaseSlotListLayoutConfig) -> Optio
             // the available width is just `window_width`. Only triggers
             // when the height-based square is at least that wide —
             // otherwise the panel would show `bg0_soft` letterbox bars,
-            // which looks awkward; hide instead.
-            if config.window_height > config.window_width {
+            // which looks awkward; hide instead. Never in a pane of a
+            // custom layout (`in_pane`): the fallback is for one view
+            // filling a tall, narrow window.
+            if !config.in_pane && config.window_height > config.window_width {
                 let inset_width = config.window_width.max(0.0);
                 let v_square_uncapped = (config.window_height * auto_max_pct).min(ARTWORK_MAX_SIZE);
 
@@ -416,7 +433,7 @@ pub(crate) enum ArtworkPlaceholder {
 }
 
 /// How an artwork panel sizes itself.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum PanelShape {
     /// The artwork column mode decides: a `min(w, h)` square, or the whole
     /// rect in the stretched modes.
@@ -426,6 +443,60 @@ pub(crate) enum PanelShape {
     /// the cover hidden, so Bars and Lines span the window and Scope stays a
     /// centred circle sized by the shorter side.
     Fill,
+    /// A surface that shows the playing cover in a space of its own (a
+    /// Now Playing or Browsing Art pane, Theater Mode): its fit setting
+    /// decides (Cover Pane Fit, Theater Cover Fit), whatever the artwork
+    /// column's mode is (the surface is not that column).
+    CoverPane(CoverPaneFit),
+    /// A cover pane at Native Shape whose backdrop stays plain whatever
+    /// Extend Cover Edges says: while a pane is held in the layout editor
+    /// (`Nokkvi::cover_pane_shape`). `pane_grid` paints its drop region
+    /// under every layer a pane opens, so with the gaps filled only the
+    /// title bar showed which side a drop would split.
+    PlainNative,
+}
+
+impl PanelShape {
+    /// Whether the panel takes its whole rect (the stretched column modes,
+    /// a cover pane cropped or stretched to fit) and not a centred
+    /// `min(w, h)` square. A panel that is no single picture (Harbour's
+    /// Trawl scene) sizes itself by this.
+    pub(crate) fn fills(self) -> bool {
+        self.fill_fit().is_some()
+    }
+
+    /// How the cover fills the panel's whole rect; `None` for the centred
+    /// `min(w, h)` square.
+    fn fill_fit(self) -> Option<ContentFit> {
+        let column_fit = || match theme::artwork_column_stretch_fit() {
+            ArtworkStretchFit::Cover => ContentFit::Cover,
+            ArtworkStretchFit::Fill => ContentFit::Fill,
+        };
+        match self {
+            Self::FollowColumnMode => theme::artwork_column_mode().is_stretched().then(column_fit),
+            Self::Fill => Some(column_fit()),
+            Self::CoverPane(CoverPaneFit::Native) | Self::PlainNative => None,
+            Self::CoverPane(CoverPaneFit::Crop) => Some(ContentFit::Cover),
+            Self::CoverPane(CoverPaneFit::Stretch) => Some(ContentFit::Fill),
+        }
+    }
+
+    /// Whether the cover's edges are stretched across the backdrop beside
+    /// it: a cover pane (or Theater Mode) at Native Shape with Extend Cover
+    /// Edges on (`widgets::cover_edge_fill`). The views' own columns shrink
+    /// to the square, so they have no backdrop beside it to fill, and
+    /// [`Self::PlainNative`] is the Native square drawn plain on purpose.
+    pub(crate) fn extends_edges(self) -> bool {
+        self == Self::CoverPane(CoverPaneFit::Native) && theme::cover_extend_edges()
+    }
+
+    /// Whether the panel fills the gaps beside its cover right now: it
+    /// [extends its edges](Self::extends_edges) and the square shows the
+    /// cover. MilkDrop over the cover replaces it, so its edges would
+    /// frame a preset with a picture nobody sees.
+    pub(crate) fn fills_beside_cover(self, milkdrop_over_art: bool) -> bool {
+        self.extends_edges() && !milkdrop_over_art
+    }
 }
 
 impl ArtworkPlaceholder {
@@ -470,8 +541,13 @@ impl ArtworkPlaceholder {
 ///   no horizontal letterbox gap).
 /// - `AlwaysStretched` / `AlwaysVerticalStretched` → responsive `Length::Fill`
 ///   with image filling the parent rect via the configured `ContentFit`.
+///
+/// `shape` is the column's own ([`PanelShape::FollowColumnMode`]) in a
+/// view's artwork column, and the pane's where the panel is drawn in the
+/// pane layout's Browsing Art pane.
 pub(crate) fn single_artwork_panel<'a, Message: 'a + 'static>(
     artwork_handle: Option<&'a iced::widget::image::Handle>,
+    shape: PanelShape,
 ) -> Element<'a, Message> {
     single_artwork_panel_inner(
         artwork_handle,
@@ -480,7 +556,7 @@ pub(crate) fn single_artwork_panel<'a, Message: 'a + 'static>(
         None,
         None,
         ArtworkPlaceholder::Blank,
-        PanelShape::FollowColumnMode,
+        shape,
         crate::widgets::beat_scale::CoverScale::REST,
     )
 }
@@ -545,23 +621,12 @@ fn single_artwork_panel_inner<'a, Message: 'a + 'static>(
     shape: PanelShape,
     cover_scale: crate::widgets::beat_scale::CoverScale,
 ) -> Element<'a, Message> {
-    if shape == PanelShape::Fill || theme::artwork_column_mode().is_stretched() {
-        let fit = match theme::artwork_column_stretch_fit() {
-            ArtworkStretchFit::Cover => ContentFit::Cover,
-            ArtworkStretchFit::Fill => ContentFit::Fill,
-        };
+    if let Some(fit) = shape.fill_fit() {
         // The cover fills the column edge to edge, and every layer above it
         // spans the same full (non-square) rect.
         return iced::widget::responsive(move |size| {
-            let cover = cover_layer(
-                artwork_handle,
-                placeholder,
-                fit,
-                size.width,
-                size.height,
-                cover_scale,
-            );
-            compose_cover_panel(
+            let cover = cover_layer(artwork_handle, placeholder, fit, size.width, size.height, cover_scale);
+            let panel = compose_cover_panel(
                 cover,
                 size.width,
                 size.height,
@@ -569,16 +634,35 @@ fn single_artwork_panel_inner<'a, Message: 'a + 'static>(
                 boat,
                 lyrics,
                 lyrics_on_wheel,
+            );
+            // Nothing beside a cover that fills the field (the shape fills no
+            // gap), but the square branch's wrapper is here too, so a Cover
+            // Fit change keeps the tree's shape (the lyrics' and the
+            // visualizer's state).
+            edge_fill(
+                panel,
+                artwork_handle,
+                shape,
+                over_art.as_ref(),
+                lyrics.is_some(),
+                size,
             )
+            .boxed()
         })
         .width(Length::Fill)
         .height(Length::Fill)
         .boxed();
     }
 
-    // Square (Auto / AlwaysNative): the cover and every layer above it sit in
+    // Square (Auto / AlwaysNative, a Native cover pane): the cover and every
+    // layer above it sit in
     // a centered `min(w, h)` square (so the lyric text matches the cover rect,
-    // not the raw column).
+    // not the raw column). A Native cover pane centres it in a field of
+    // `size` and, with Extend Cover Edges on, fills the backdrop beside it
+    // from the cover's edges. The wrapper is there either way (and in the
+    // filled branch above), with no picture when nothing is filled, so the
+    // setting, a cover arriving or a fit change never changes the tree's
+    // shape.
     iced::widget::responsive(move |size| {
         let square_size = size.width.min(size.height).max(0.0);
         let cover = cover_layer(
@@ -589,7 +673,7 @@ fn single_artwork_panel_inner<'a, Message: 'a + 'static>(
             square_size,
             cover_scale,
         );
-        compose_cover_panel(
+        let panel = compose_cover_panel(
             cover,
             square_size,
             square_size,
@@ -597,7 +681,16 @@ fn single_artwork_panel_inner<'a, Message: 'a + 'static>(
             boat,
             lyrics,
             lyrics_on_wheel,
+        );
+        edge_fill(
+            panel,
+            artwork_handle,
+            shape,
+            over_art.as_ref(),
+            lyrics.is_some(),
+            size,
         )
+        .boxed()
     })
     .width(Length::Shrink)
     .height(Length::Shrink)
@@ -684,8 +777,7 @@ fn compose_cover_panel<'a, Message: 'a + 'static>(
 
     use crate::widgets::{lyrics_viewport, visualizer::VisualizationMode};
 
-    let milkdrop_over_art =
-        over_art.is_some_and(|(_, mode, _)| *mode == VisualizationMode::Milkdrop);
+    let milkdrop_over_art = milkdrop_over_art(over_art);
     let scrim = || lyrics_viewport::lyrics_scrim::<Message>(w, h);
     let mut layers = stack![cover];
     if lyrics.is_some() && !milkdrop_over_art {
@@ -768,6 +860,48 @@ fn compose_cover_panel<'a, Message: 'a + 'static>(
     }
 }
 
+/// The wrapper every panel [`single_artwork_panel_inner`] builds sits in
+/// ([`CoverEdgeFill`](crate::widgets::cover_edge_fill::CoverEdgeFill)):
+/// filling the gaps of a `size` field from the cover where `shape` asks for
+/// it and the cover shows ([`PanelShape::fills_beside_cover`]), under the
+/// lyrics scrim when `scrim` (the lyrics are drawn over the cover).
+fn edge_fill<'a, Message: 'a>(
+    panel: Element<'a, Message>,
+    artwork_handle: Option<&iced::widget::image::Handle>,
+    shape: PanelShape,
+    over_art: Option<&(
+        crate::widgets::visualizer::Visualizer,
+        crate::widgets::visualizer::VisualizationMode,
+        f32,
+    )>,
+    scrim: bool,
+    size: iced::Size,
+) -> crate::widgets::cover_edge_fill::CoverEdgeFill<Element<'a, Message>> {
+    crate::widgets::cover_edge_fill::CoverEdgeFill::new(
+        panel,
+        artwork_handle
+            .filter(|_| shape.fills_beside_cover(milkdrop_over_art(over_art)))
+            .cloned(),
+        size,
+        artwork_outer_bg(),
+    )
+    .under_scrim(scrim)
+}
+
+/// Whether MilkDrop is drawn over the cover: it replaces the cover, so the
+/// lyrics scrim moves above it and the gaps beside it take no edges.
+fn milkdrop_over_art(
+    over_art: Option<&(
+        crate::widgets::visualizer::Visualizer,
+        crate::widgets::visualizer::VisualizationMode,
+        f32,
+    )>,
+) -> bool {
+    over_art.is_some_and(|(_, mode, _)| {
+        *mode == crate::widgets::visualizer::VisualizationMode::Milkdrop
+    })
+}
+
 /// Wrap an artwork panel in its right-click menu when `entries` is non-empty;
 /// return the bare panel otherwise (an empty list means "no menu on this
 /// panel"). Shared implementation behind every
@@ -780,7 +914,7 @@ fn compose_cover_panel<'a, Message: 'a + 'static>(
 /// across renders (root-widget-stability rule); only the entry CONTENT varies
 /// (e.g. a gated "Reset Artwork"), which is fine — the menu element is built
 /// on open.
-fn wrap_with_panel_menu<'a, Message: Clone + 'a>(
+pub(crate) fn wrap_with_panel_menu<'a, Message: Clone + 'a>(
     panel: Element<'a, Message>,
     entries: Vec<crate::widgets::context_menu::PanelMenuEntry<Message>>,
     is_open: bool,
@@ -836,7 +970,7 @@ pub(crate) fn single_artwork_panel_with_visualizer_and_menu<'a, Message: Clone +
     open_position: Option<iced::Point>,
     on_open_change: impl Fn(Option<iced::Point>) -> Message + 'a,
 ) -> Element<'a, Message> {
-    let panel = single_artwork_panel_inner(
+    let panel = single_artwork_panel_with_visualizer(
         artwork_handle,
         over_art,
         boat,
@@ -844,9 +978,35 @@ pub(crate) fn single_artwork_panel_with_visualizer_and_menu<'a, Message: Clone +
         lyrics_on_wheel,
         placeholder,
         shape,
-        cover_scale,
     );
     wrap_with_panel_menu(panel, menu_entries, is_open, open_position, on_open_change)
+}
+
+/// [`single_artwork_panel_with_visualizer_and_menu`] without the menu: the
+/// cover under its layers.
+pub(crate) fn single_artwork_panel_with_visualizer<'a, Message: 'a + 'static>(
+    artwork_handle: Option<&'a iced::widget::image::Handle>,
+    over_art: Option<(
+        crate::widgets::visualizer::Visualizer,
+        crate::widgets::visualizer::VisualizationMode,
+        f32,
+    )>,
+    boat: Option<OverCoverBoat<'a>>,
+    lyrics: Option<crate::widgets::lyrics_viewport::LyricsPanelData<'a>>,
+    lyrics_on_wheel: Option<fn(f32) -> Message>,
+    placeholder: ArtworkPlaceholder,
+    shape: PanelShape,
+) -> Element<'a, Message> {
+    single_artwork_panel_inner(
+        artwork_handle,
+        over_art,
+        boat,
+        lyrics,
+        lyrics_on_wheel,
+        placeholder,
+        shape,
+        crate::widgets::beat_scale::CoverScale::REST,
+    )
 }
 
 /// Create a single-image artwork panel with an optional right-click context menu.
@@ -855,12 +1015,13 @@ pub(crate) fn single_artwork_panel_with_visualizer_and_menu<'a, Message: Clone +
 /// list is identical to [`single_artwork_panel`].
 pub(crate) fn single_artwork_panel_with_menu<'a, Message: Clone + 'a + 'static>(
     artwork_handle: Option<&'a iced::widget::image::Handle>,
+    shape: PanelShape,
     menu_entries: Vec<crate::widgets::context_menu::PanelMenuEntry<Message>>,
     is_open: bool,
     open_position: Option<iced::Point>,
     on_open_change: impl Fn(Option<iced::Point>) -> Message + 'a,
 ) -> Element<'a, Message> {
-    let panel = single_artwork_panel(artwork_handle);
+    let panel = single_artwork_panel(artwork_handle, shape);
     wrap_with_panel_menu(panel, menu_entries, is_open, open_position, on_open_change)
 }
 
@@ -920,21 +1081,77 @@ pub(crate) fn banded_pill<'a, Message: 'a>(content: Element<'a, Message>) -> Ele
 /// Create a single-image artwork panel with a bottom-anchored, full-width bar overlay
 pub(crate) fn single_artwork_panel_with_pill<'a, Message: Clone + 'a + 'static>(
     artwork_handle: Option<&'a iced::widget::image::Handle>,
+    shape: PanelShape,
     pill_content: Option<Element<'a, Message>>,
     menu_entries: Vec<crate::widgets::context_menu::PanelMenuEntry<Message>>,
     is_open: bool,
     open_position: Option<iced::Point>,
     on_open_change: impl Fn(Option<iced::Point>) -> Message + 'a,
 ) -> Element<'a, Message> {
-    let base_panel = single_artwork_panel(artwork_handle);
-
-    let panel = if let Some(content) = pill_content {
-        wrap_with_pill_overlay(base_panel, content)
-    } else {
-        base_panel
-    };
-
+    let panel = single_artwork_panel_pilled(artwork_handle, shape, pill_content);
     wrap_with_panel_menu(panel, menu_entries, is_open, open_position, on_open_change)
+}
+
+/// A view's artwork panel in two parts: the panel, and the rows of its
+/// right-click menu (none for a panel that has no menu). The view's own
+/// artwork column puts the menu on the panel under the view's menu id
+/// ([`Self::with_menu`]); the pane layout's Browsing Art pane lists the rows in
+/// the pane's menu, ahead of the pane's settings, so the pane has one menu
+/// whichever view it follows.
+pub(crate) struct ArtworkPanelParts<'a, Message> {
+    pub panel: Element<'a, Message>,
+    pub menu: Vec<crate::widgets::context_menu::PanelMenuEntry<Message>>,
+}
+
+impl<'a, Message: Clone + 'a> ArtworkPanelParts<'a, Message> {
+    /// A panel with no menu of its own.
+    pub(crate) fn bare(panel: Element<'a, Message>) -> Self {
+        Self {
+            panel,
+            menu: Vec::new(),
+        }
+    }
+
+    /// The panel under its own menu (the bare panel when it has no rows).
+    pub(crate) fn with_menu(
+        self,
+        is_open: bool,
+        open_position: Option<iced::Point>,
+        on_open_change: impl Fn(Option<iced::Point>) -> Message + 'a,
+    ) -> Element<'a, Message> {
+        wrap_with_panel_menu(
+            self.panel,
+            self.menu,
+            is_open,
+            open_position,
+            on_open_change,
+        )
+    }
+}
+
+/// A single-image panel under its text pill, with no menu.
+pub(crate) fn single_artwork_panel_pilled<'a, Message: 'a + 'static>(
+    artwork_handle: Option<&'a iced::widget::image::Handle>,
+    shape: PanelShape,
+    pill_content: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let base_panel = single_artwork_panel(artwork_handle, shape);
+    match pill_content {
+        Some(content) => wrap_with_pill_overlay(base_panel, content),
+        None => base_panel,
+    }
+}
+
+/// A collage panel under its text pill, with no menu.
+pub(crate) fn collage_artwork_panel_pilled<'a, Message: 'a>(
+    collage_handles: &'a [iced::widget::image::Handle],
+    pill_content: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let base_panel = collage_artwork_panel(collage_handles);
+    match pill_content {
+        Some(content) => wrap_with_pill_overlay(base_panel, content),
+        None => base_panel,
+    }
 }
 
 /// Create a 3x3 collage artwork panel with a bottom-anchored, full-width bar
@@ -948,14 +1165,7 @@ pub(crate) fn collage_artwork_panel_with_pill<'a, Message: Clone + 'a>(
     open_position: Option<iced::Point>,
     on_open_change: impl Fn(Option<iced::Point>) -> Message + 'a,
 ) -> Element<'a, Message> {
-    let base_panel = collage_artwork_panel(collage_handles);
-
-    let panel = if let Some(content) = pill_content {
-        wrap_with_pill_overlay(base_panel, content)
-    } else {
-        base_panel
-    };
-
+    let panel = collage_artwork_panel_pilled(collage_handles, pill_content);
     wrap_with_panel_menu(panel, menu_entries, is_open, open_position, on_open_change)
 }
 
@@ -1306,10 +1516,10 @@ where
     let spacer_height = config.bleed.top.unwrap_or(0.0);
     // The lowered player bar's band: the same `Space` treatment at the
     // bottom, last in the column so the header and list keep their tree
-    // positions when the bar moves. The slot-count chrome still counts
-    // `player_bar_height()`, so the list keeps its rows.
+    // positions when the bar moves. The slot-count chrome counts the same
+    // reserve, so the list keeps its rows.
     let bottom_band_height = if lowered_list_width.is_some() {
-        crate::widgets::player_bar::player_bar_height()
+        crate::widgets::player_bar::player_bar_reserve()
     } else {
         0.0
     };
@@ -1471,6 +1681,15 @@ mod tests {
             slot_list_chrome: 0.0,
             header_reserve: None,
             bleed: ArtworkBleed::NONE,
+            in_pane: false,
+        }
+    }
+
+    /// [`cfg`] for a page drawn in a pane of a custom layout.
+    fn pane_cfg(w: f32, h: f32) -> BaseSlotListLayoutConfig {
+        BaseSlotListLayoutConfig {
+            in_pane: true,
+            ..cfg(w, h, true)
         }
     }
 
@@ -1480,6 +1699,124 @@ mod tests {
         theme::set_artwork_column_width_pct(0.40);
         theme::set_artwork_auto_max_pct(0.40);
         theme::set_artwork_vertical_height_pct(0.40);
+    }
+
+    #[test]
+    fn a_cover_pane_takes_its_shape_from_its_own_setting() {
+        let _g = lock_atomics();
+        reset_atomics();
+        // The artwork column hidden in the views, or shown square: a cover
+        // pane still fills when its own setting says so.
+        for mode in [ArtworkColumnMode::Never, ArtworkColumnMode::Auto] {
+            theme::set_artwork_column_mode(mode);
+            assert_eq!(PanelShape::FollowColumnMode.fill_fit(), None);
+            assert_eq!(PanelShape::CoverPane(CoverPaneFit::Native).fill_fit(), None);
+            assert_eq!(PanelShape::PlainNative.fill_fit(), None);
+            assert_eq!(
+                PanelShape::CoverPane(CoverPaneFit::Crop).fill_fit(),
+                Some(ContentFit::Cover)
+            );
+            assert_eq!(
+                PanelShape::CoverPane(CoverPaneFit::Stretch).fill_fit(),
+                Some(ContentFit::Fill)
+            );
+        }
+        // And stays square under a stretched column when it says Native.
+        theme::set_artwork_column_mode(ArtworkColumnMode::AlwaysStretched);
+        theme::set_artwork_column_stretch_fit(ArtworkStretchFit::Fill);
+        assert_eq!(
+            PanelShape::FollowColumnMode.fill_fit(),
+            Some(ContentFit::Fill)
+        );
+        assert_eq!(PanelShape::CoverPane(CoverPaneFit::Native).fill_fit(), None);
+        reset_atomics();
+    }
+
+    /// Only a cover at Native Shape has backdrop beside it, and only a cover
+    /// pane (or Theater Mode) has a field around its square: the views'
+    /// columns shrink to the square.
+    #[test]
+    fn only_a_native_cover_pane_extends_its_edges() {
+        let _g = lock_atomics();
+        let shipped = theme::cover_extend_edges();
+        theme::set_cover_extend_edges(true);
+        assert!(PanelShape::CoverPane(CoverPaneFit::Native).extends_edges());
+        for shape in [
+            PanelShape::CoverPane(CoverPaneFit::Crop),
+            PanelShape::CoverPane(CoverPaneFit::Stretch),
+            PanelShape::FollowColumnMode,
+            PanelShape::Fill,
+            PanelShape::PlainNative,
+        ] {
+            assert!(!shape.extends_edges(), "{shape:?}");
+        }
+        theme::set_cover_extend_edges(false);
+        assert!(!PanelShape::CoverPane(CoverPaneFit::Native).extends_edges());
+        theme::set_cover_extend_edges(shipped);
+    }
+
+    /// The panel's wrapper fills from the cover exactly where the setting
+    /// and the shape ask for it, and takes the scrim with the lyrics.
+    #[test]
+    fn the_panels_wrapper_fills_from_its_cover_only_where_asked() {
+        let _g = lock_atomics();
+        let shipped = theme::cover_extend_edges();
+        let handle = iced::widget::image::Handle::from_bytes(Vec::<u8>::new());
+        let size = iced::Size::new(300.0, 200.0);
+        let fills = |shape: PanelShape| {
+            edge_fill::<()>(
+                iced::widget::Space::new().boxed(),
+                Some(&handle),
+                shape,
+                None,
+                false,
+                size,
+            )
+            .picture()
+            .is_some()
+        };
+        theme::set_cover_extend_edges(true);
+        let native = fills(PanelShape::CoverPane(CoverPaneFit::Native));
+        let others = [
+            PanelShape::CoverPane(CoverPaneFit::Crop),
+            PanelShape::CoverPane(CoverPaneFit::Stretch),
+            PanelShape::FollowColumnMode,
+            PanelShape::Fill,
+            PanelShape::PlainNative,
+        ]
+        .map(fills);
+        theme::set_cover_extend_edges(false);
+        let off = fills(PanelShape::CoverPane(CoverPaneFit::Native));
+        theme::set_cover_extend_edges(shipped);
+        let no_cover = edge_fill::<()>(
+            iced::widget::Space::new().boxed(),
+            None,
+            PanelShape::CoverPane(CoverPaneFit::Native),
+            None,
+            true,
+            size,
+        );
+
+        assert!(native);
+        assert_eq!(others, [false; 5]);
+        assert!(!off);
+        assert!(no_cover.picture().is_none());
+        assert!(no_cover.is_under_scrim());
+    }
+
+    /// MilkDrop over the cover replaces it: the gaps beside it take no edges
+    /// of a picture nobody sees. Every other layer leaves the cover showing.
+    #[test]
+    fn milkdrop_over_the_cover_leaves_the_gaps_plain() {
+        let _g = lock_atomics();
+        let shipped = theme::cover_extend_edges();
+        theme::set_cover_extend_edges(true);
+        let native = PanelShape::CoverPane(CoverPaneFit::Native);
+        let fills = native.fills_beside_cover(false);
+        let under_milkdrop = native.fills_beside_cover(true);
+        theme::set_cover_extend_edges(shipped);
+        assert!(fills);
+        assert!(!under_milkdrop);
     }
 
     #[test]
@@ -1513,6 +1850,69 @@ mod tests {
         assert_eq!(l.orientation, ArtworkOrientation::Vertical);
         assert!(matches!(l.panel_kind, PanelKind::Square));
         assert!((l.extent - 530.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn auto_in_a_pane_never_stacks_the_artwork() {
+        let _g = lock_atomics();
+        reset_atomics();
+        // The tall, skinny box that stacks a 530 px cover when one view
+        // fills the window: as a pane of a custom layout it shows none, and
+        // budgets no chrome for one.
+        assert!(resolve_artwork_layout(&pane_cfg(530.0, 1430.0)).is_none());
+        assert_eq!(vertical_artwork_chrome(&pane_cfg(530.0, 1430.0)), 0.0);
+        // Nor at a larger Auto size, which widens the boxes that stack.
+        theme::set_artwork_auto_max_pct(0.70);
+        assert!(resolve_artwork_layout(&cfg(766.0, 1370.0, true)).is_some());
+        assert!(resolve_artwork_layout(&pane_cfg(766.0, 1370.0)).is_none());
+        reset_atomics();
+    }
+
+    #[test]
+    fn auto_in_a_wide_pane_keeps_the_horizontal_column() {
+        let _g = lock_atomics();
+        reset_atomics();
+        let filling = resolve_artwork_layout(&cfg(1920.0, 1080.0, true)).expect("should show");
+        let in_pane = resolve_artwork_layout(&pane_cfg(1920.0, 1080.0)).expect("should show");
+        assert_eq!(in_pane.orientation, ArtworkOrientation::Horizontal);
+        assert_eq!(in_pane.extent, filling.extent);
+        assert_eq!(in_pane.panel_kind, filling.panel_kind);
+        // And hides, as it does in a window, where the column has no room.
+        assert!(resolve_artwork_layout(&pane_cfg(1100.0, 800.0)).is_none());
+    }
+
+    #[test]
+    fn the_always_modes_ignore_the_pane() {
+        let _g = lock_atomics();
+        reset_atomics();
+        // The user's own choice holds in a pane, the two Vertical modes
+        // included: the same tall, skinny box as the Auto case above.
+        for mode in [
+            ArtworkColumnMode::AlwaysVerticalNative,
+            ArtworkColumnMode::AlwaysVerticalStretched,
+        ] {
+            theme::set_artwork_column_mode(mode);
+            let filling = resolve_artwork_layout(&cfg(530.0, 1430.0, true)).expect("should show");
+            let in_pane = resolve_artwork_layout(&pane_cfg(530.0, 1430.0)).expect("should show");
+            assert_eq!(in_pane.orientation, ArtworkOrientation::Vertical);
+            assert_eq!(in_pane.extent, filling.extent);
+            assert_eq!(in_pane.panel_kind, filling.panel_kind);
+            assert_eq!(
+                vertical_artwork_chrome(&pane_cfg(530.0, 1430.0)),
+                filling.extent
+            );
+        }
+        for mode in [
+            ArtworkColumnMode::AlwaysNative,
+            ArtworkColumnMode::AlwaysStretched,
+        ] {
+            theme::set_artwork_column_mode(mode);
+            let filling = resolve_artwork_layout(&cfg(530.0, 1430.0, true)).expect("should show");
+            let in_pane = resolve_artwork_layout(&pane_cfg(530.0, 1430.0)).expect("should show");
+            assert_eq!(in_pane.orientation, ArtworkOrientation::Horizontal);
+            assert_eq!(in_pane.extent, filling.extent);
+        }
+        reset_atomics();
     }
 
     #[test]

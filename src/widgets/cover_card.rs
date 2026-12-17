@@ -1,0 +1,1331 @@
+//! The Now Playing card: Over the Cover's Card style (ui-cover-card.md).
+//!
+//! A floating panel inset over the playing cover, holding the song, the seek
+//! bar with its times, the transport and the volume. It is built from the
+//! player bar's own view data and sends the bar's messages, so every press
+//! goes through the bar's handlers. Where it goes and when it shows is the
+//! lifted bar's (`update/bar_over_cover.rs`); this file only draws it.
+//!
+//! Two grounds ([`CardGround`]): a shade of the cover's main colour (Tinted:
+//! dark in dark mode, light in light mode) and the theme's raised surface
+//! (Theme). Text and icons keep the theme's
+//! colours on both: the ground is what keeps them legible.
+//!
+//! Edges: the buttons sit [`BUTTON_INSET`] px inside the text's inset, so
+//! their glyphs (centred in a wider button) line up with the title, the
+//! times and the volume slider on one left and one right edge.
+
+use iced::{
+    Alignment, Border, Color, Element, Length, Point, Rectangle, Shadow, Size, Theme, Vector,
+    Widget as _,
+    font::Weight,
+    widget::{Space, Stack, button, column, container, mouse_area, row, text},
+};
+pub(crate) use nokkvi_data::types::player_settings::CoverCardPosition;
+
+use super::player_bar::{PlayerBarMessage, PlayerBarViewData, fixed_centered, svg_icon};
+use crate::{
+    app_message::{ContextMenuId, OpenMenu},
+    theme,
+    widgets::{
+        self,
+        context_menu::StripContextEntry,
+        hover_overlay::HoverOverlay,
+        text_measure::{TextFace, text_width},
+    },
+};
+
+/// The widest the card is drawn, whatever the cover's width.
+const CARD_MAX_WIDTH: f32 = 520.0;
+/// Under this cover width the card drops the album and keeps the volume's
+/// icon alone (the wheel anywhere on the card still sets the volume).
+const COMPACT_COVER_WIDTH: f32 = 440.0;
+/// Under this cover width the card's padding tightens.
+const TIGHT_COVER_WIDTH: f32 = 400.0;
+/// Under this cover width shuffle and repeat leave the transport row for the
+/// ellipsis menu: the row keeps the transport centred with the volume icon
+/// beside it, and the title its room.
+const NARROW_COVER_WIDTH: f32 = 360.0;
+
+const SEEK_ROW: f32 = 20.0;
+
+/// The seek row's elapsed and remaining times.
+const TIME_SIZE: f32 = 11.5;
+const SUBTITLE_SIZE: f32 = 13.0;
+/// Heart, kebab, shuffle and repeat.
+const SMALL_BUTTON: f32 = 28.0;
+const SMALL_ICON: f32 = 16.0;
+const SKIP_ICON: f32 = 20.0;
+const PLAY_ICON: f32 = 22.0;
+const VOLUME_LENGTH: f32 = 88.0;
+/// The kebab's button width (see `song_row`).
+const KEBAB_WIDTH: f32 = 18.0;
+/// How much closer to the card's edge a button sits than the text: a 16 px
+/// glyph centred in a 28 px button starts 6 px inside it.
+const BUTTON_INSET: f32 = (SMALL_BUTTON - SMALL_ICON) / 2.0;
+
+/// The card's rows and buttons over a cover of one width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Metrics {
+    song_row: f32,
+    transport_row: f32,
+    row_gap: f32,
+    /// The title's size: a step over the queue rows beside the cover, so
+    /// the card reads as the song, not one more row.
+    title: f32,
+    play: f32,
+    skip: f32,
+}
+
+impl Metrics {
+    /// The full card, or under [`COMPACT_COVER_WIDTH`] a shorter one: it
+    /// covers a third of a small cover instead of two fifths. A flat play
+    /// button is a step smaller than a round one, whose corners it fills.
+    fn for_width(cover_width: f32) -> Self {
+        if cover_width < COMPACT_COVER_WIDTH {
+            Self::compact()
+        } else {
+            Self {
+                song_row: 42.0,
+                transport_row: 48.0,
+                row_gap: 8.0,
+                title: 17.0,
+                play: if theme::is_rounded_for_player() {
+                    48.0
+                } else {
+                    44.0
+                },
+                skip: 36.0,
+            }
+        }
+    }
+
+    fn compact() -> Self {
+        Self {
+            song_row: 36.0,
+            transport_row: 40.0,
+            row_gap: 6.0,
+            title: 15.5,
+            play: 40.0,
+            skip: 32.0,
+        }
+    }
+
+    /// The card's height with these rows inside `padding`.
+    fn height(self, padding: f32) -> f32 {
+        2.0 * padding + self.song_row + SEEK_ROW + self.transport_row + 2.0 * self.row_gap
+    }
+}
+
+/// The card's inset from the cover's sides: 4 % of the cover's width, held
+/// between 16 and 32 px.
+fn card_margin(cover_width: f32) -> f32 {
+    (0.04 * cover_width).clamp(16.0, 32.0)
+}
+
+/// The card's usual inset from the cover edge it sits on: 5 % of the
+/// cover's width, held between 16 and 40 px, a step over the sides' so the
+/// card reads as placed on the cover, not docked to its edge.
+fn usual_gutter(cover_width: f32) -> f32 {
+    (0.05 * cover_width).clamp(16.0, 40.0)
+}
+
+/// The least the card leaves between itself and the cover's edges, top and
+/// bottom, on a cover too short for its usual gutters; a cover shorter than
+/// the compact card and these has no room for it ([`card_fits`]).
+const CARD_MIN_GUTTER: f32 = 12.0;
+
+/// The card's rows and padding over `cover`: by its width the full card or
+/// the compact one (with the tight padding under [`TIGHT_COVER_WIDTH`]); a
+/// cover too short for that card and its usual gutters (a strip along the
+/// window's bottom) takes the compact rows and the tight padding whatever
+/// its width, so the card still sits on it. The width alone keeps the album
+/// and the volume slider ([`COMPACT_COVER_WIDTH`] in [`cover_card`]).
+fn card_body(cover: Size) -> (Metrics, f32) {
+    let m = Metrics::for_width(cover.width);
+    let padding = if cover.width < TIGHT_COVER_WIDTH {
+        12.0
+    } else {
+        16.0
+    };
+    if cover.height >= m.height(padding) + 2.0 * usual_gutter(cover.width) {
+        (m, padding)
+    } else {
+        (Metrics::compact(), 12.0)
+    }
+}
+
+/// The card's size over `cover`.
+fn card_size(cover: Size) -> Size {
+    let width = (cover.width - 2.0 * card_margin(cover.width)).clamp(0.0, CARD_MAX_WIDTH);
+    let (m, padding) = card_body(cover);
+    Size::new(width, m.height(padding))
+}
+
+/// The card's inset from the cover edge it sits on: its usual gutter, or on
+/// a cover too short for that, what the card leaves of the cover's height
+/// split in two, down to [`CARD_MIN_GUTTER`].
+fn card_gutter(cover: Size) -> f32 {
+    let spare = (cover.height - card_size(cover).height) / 2.0;
+    usual_gutter(cover.width).min(spare.max(CARD_MIN_GUTTER))
+}
+
+/// Whether the card has room on `cover` with its gutters (its width floor
+/// is the host rule's, `CARD_MIN_COVER_WIDTH`).
+pub(crate) fn card_fits(cover: Size) -> bool {
+    cover.height >= card_size(cover).height + 2.0 * CARD_MIN_GUTTER
+}
+
+/// Where the card sits on `cover` at `position` (the one in force:
+/// `Nokkvi::cover_card_place`), shown: centred side to side, and
+/// [`card_gutter`] below the cover's top edge (Top), centred on its height
+/// (Middle) or [`card_gutter`] above its bottom edge (Bottom).
+pub(crate) fn card_rect(cover: Rectangle, position: CoverCardPosition) -> Rectangle {
+    card_slid_rect(cover, position, 0.0)
+}
+
+/// [`card_rect`] moved `offset` of the way out of sight (0 at rest, 1 gone),
+/// not cut to anything: Bottom down past the cover's bottom edge by its
+/// height and its gutter; Top up past its top edge by those and its
+/// shadow's reach, since the shadow falls down into the cover (stopped on
+/// the edge, a gone card left it drawn there); Middle down out of its slot
+/// ([`card_clip`]), by its height and its shadow's reach twice, so the
+/// shadow leaves the slot with it. The one place the slide moves the card:
+/// the drawing and the pointer's tests both read it.
+pub(crate) fn card_slid_rect(
+    cover: Rectangle,
+    position: CoverCardPosition,
+    offset: f32,
+) -> Rectangle {
+    let size = card_size(cover.size());
+    let gutter = card_gutter(cover.size());
+    let y = match position {
+        CoverCardPosition::Top => cover.y + gutter - offset * (size.height + gutter + card_halo()),
+        CoverCardPosition::Middle => {
+            cover.y
+                + (cover.height - size.height) / 2.0
+                + offset * (size.height + 2.0 * card_halo())
+        }
+        CoverCardPosition::Bottom => {
+            cover.y + cover.height - gutter - size.height + offset * (size.height + gutter)
+        }
+    };
+    Rectangle {
+        x: cover.x + (cover.width - size.width) / 2.0,
+        y,
+        width: size.width,
+        height: size.height,
+    }
+}
+
+/// What the card at `position` on `cover` is clipped to, in window
+/// coordinates: the cover on an edge (it slides out through that edge); in
+/// the middle its own slot, its resting rect grown by its shadow's reach
+/// ([`card_halo`]) and cut to the cover, so it rises into its place from
+/// under it and passes over nothing else on the cover. The layer's scissor,
+/// its pointer gate and the pointer's tests all read it.
+pub(crate) fn card_clip(cover: Rectangle, position: CoverCardPosition) -> Rectangle {
+    match position {
+        CoverCardPosition::Top | CoverCardPosition::Bottom => cover,
+        CoverCardPosition::Middle => {
+            let rest = card_rect(cover, position);
+            let halo = card_halo();
+            let slot = Rectangle {
+                x: rest.x - halo,
+                y: rest.y - halo,
+                width: rest.width + 2.0 * halo,
+                height: rest.height + 2.0 * halo,
+            };
+            slot.intersection(&cover).unwrap_or(Rectangle {
+                height: 0.0,
+                ..rest
+            })
+        }
+    }
+}
+
+/// How far the card's shadow reaches past its edges on any side: its blur
+/// and its offset (iced grows a shadow's quad by both), read from
+/// [`card_shadow`] so the slot follows a change to it.
+fn card_halo() -> f32 {
+    let shadow = card_shadow();
+    shadow.blur_radius + shadow.offset.x.abs().max(shadow.offset.y.abs())
+}
+
+/// What the card is drawn on. A cover's ground fades in over the Theme
+/// ground when it arrives (`shown`, 0..=1).
+#[derive(Debug, Clone)]
+pub(crate) enum CardGround {
+    /// One colour from the cover.
+    Tinted { color: Color, shown: f32 },
+    /// The theme's raised surface.
+    Theme,
+}
+
+/// What the card draws from.
+pub(crate) struct CoverCardData<'a> {
+    pub bar: &'a PlayerBarViewData,
+    /// Whether the playing song is starred (the heart); `None` where no song
+    /// plays (a station, nothing queued), which has nothing to star.
+    pub starred: Option<bool>,
+    /// The song row's own menu (the strip's song actions, under
+    /// `ContextMenuId::CoverCardSong`): whether it is open, and where.
+    pub song_menu: (bool, Option<Point>),
+    /// A local music path is set (the song menu's Show in File Manager).
+    pub has_local_path: bool,
+    pub ground: CardGround,
+    /// The card's own size ([`card_size`]).
+    pub size: Size,
+    /// The cover under it (the compact and narrow steps, the rows).
+    pub cover: Size,
+    /// It sits along the top of its cover: its ⋯ opens below itself
+    /// (`PlayerModesMenu::prefer_below`), not up out of the cover.
+    pub at_top: bool,
+}
+
+/// The card's corners: player chrome, so they round under Rounded Mode's
+/// player-only setting too, as its buttons do.
+fn radius() -> iced::border::Radius {
+    theme::ui_radius_lg_player()
+}
+
+/// The 1 px rim around the card, lighter at the top for nokkvi's bevel
+/// (iced has no per-side border colour, so the top highlight is a line of
+/// its own, inset by the corner radius).
+fn rim() -> Color {
+    let base = if theme::is_light_mode() {
+        Color::BLACK
+    } else {
+        Color::WHITE
+    };
+    Color { a: 0.10, ..base }
+}
+
+fn top_highlight() -> Color {
+    Color {
+        a: if theme::is_light_mode() { 0.55 } else { 0.16 },
+        ..Color::WHITE
+    }
+}
+
+fn card_shadow() -> Shadow {
+    Shadow {
+        color: Color {
+            a: if theme::is_light_mode() { 0.22 } else { 0.45 },
+            ..Color::BLACK
+        },
+        offset: Vector::new(0.0, 6.0),
+        blur_radius: 24.0,
+    }
+}
+
+/// A solid layer the card's size: the shadow (iced draws one only under a
+/// solid background), and the whole ground for Tinted and Theme.
+fn solid_layer<'a>(size: Size, fill: Color, shadow: bool) -> Element<'a, PlayerBarMessage> {
+    container(Space::new())
+        .width(Length::Fixed(size.width))
+        .height(Length::Fixed(size.height))
+        .style(move |_: &Theme| container::Style {
+            background: Some(fill.into()),
+            border: Border {
+                radius: radius(),
+                ..Default::default()
+            },
+            shadow: if shadow {
+                card_shadow()
+            } else {
+                Shadow::default()
+            },
+            ..Default::default()
+        })
+        .boxed()
+}
+
+/// The rim, and the highlight along the top edge.
+fn rim_layer<'a>(size: Size) -> Element<'a, PlayerBarMessage> {
+    let inset = radius().top_left.max(4.0);
+    let highlight = container(Space::new())
+        .width(Length::Fixed((size.width - 2.0 * inset).max(0.0)))
+        .height(Length::Fixed(1.0))
+        .style(|_: &Theme| container::Style {
+            background: Some(top_highlight().into()),
+            ..Default::default()
+        });
+    container(container(highlight).padding([0.0, inset]))
+        .width(Length::Fixed(size.width))
+        .height(Length::Fixed(size.height))
+        .style(|_: &Theme| container::Style {
+            border: Border {
+                color: rim(),
+                width: 1.0,
+                radius: radius(),
+            },
+            ..Default::default()
+        })
+        .boxed()
+}
+
+fn faded(color: Color, shown: f32) -> Color {
+    Color {
+        a: color.a * shown,
+        ..color
+    }
+}
+
+/// The card's layers under its content, always [`GROUND_LAYERS`] of them
+/// (a `Stack` matches its children's state by position, so the content on
+/// top keeps its marquee and a drag of its slider as the ground changes):
+/// the Theme ground with the shadow, the cover's colour faded in by `shown`
+/// (or a placeholder), then the rim.
+fn ground_layers<'a>(ground: CardGround, size: Size) -> Vec<Element<'a, PlayerBarMessage>> {
+    let tint = match ground {
+        CardGround::Tinted { color, shown } => solid_layer(size, faded(color, shown), false),
+        CardGround::Theme => Space::new().boxed(),
+    };
+    vec![solid_layer(size, theme::bg1(), true), tint, rim_layer(size)]
+}
+
+/// How many layers [`ground_layers`] returns.
+const GROUND_LAYERS: usize = 3;
+
+/// A flat icon button: no fill unless `on`, the hover wash from
+/// `HoverOverlay`.
+fn icon_button<'a>(
+    icon: &'static str,
+    side: f32,
+    icon_size: f32,
+    color: Color,
+    on: bool,
+    message: PlayerBarMessage,
+) -> Element<'a, PlayerBarMessage> {
+    let face = fixed_centered(svg_icon(icon, icon_size, color).boxed(), side, side);
+    let btn = button(face)
+        .padding(0)
+        .style(move |_: &Theme, _| button::Style {
+            background: on.then(|| theme::accent_fill().into()),
+            border: Border {
+                radius: theme::ui_radius_pill_player(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .on_press(message);
+    HoverOverlay::new(btn)
+        .border_radius(theme::ui_radius_pill_player())
+        .on_accent_surface(on)
+        .boxed()
+}
+
+/// A shuffle or repeat toggle: an accent pill while on, so the state never
+/// rests on the icon's colour alone (the macOS 26 lesson: a red cover made
+/// colour-only toggles read as on).
+fn mode_toggle<'a>(
+    icon: &'static str,
+    on: bool,
+    message: PlayerBarMessage,
+) -> Element<'a, PlayerBarMessage> {
+    let color = if on {
+        theme::on_accent_fill()
+    } else {
+        theme::fg2()
+    };
+    icon_button(icon, SMALL_BUTTON, SMALL_ICON, color, on, message)
+}
+
+/// The play / pause button: the card's one filled button.
+fn play_button(bar: &PlayerBarViewData, side: f32) -> Element<'static, PlayerBarMessage> {
+    let (icon, message) = if bar.playback_playing {
+        ("assets/icons/pause.svg", PlayerBarMessage::Pause)
+    } else {
+        ("assets/icons/play.svg", PlayerBarMessage::Play)
+    };
+    let face = fixed_centered(
+        svg_icon(icon, PLAY_ICON, theme::on_accent_fill()).boxed(),
+        side,
+        side,
+    );
+    let btn = button(face)
+        .padding(0)
+        .style(|_: &Theme, _| {
+            let fill = theme::accent_fill();
+            button::Style {
+                background: Some(fill.into()),
+                border: Border {
+                    color: theme::highlight_border(fill, 0.45),
+                    width: 1.0,
+                    radius: theme::ui_radius_pill_player(),
+                },
+                shadow: Shadow {
+                    color: Color {
+                        a: 0.30,
+                        ..Color::BLACK
+                    },
+                    offset: Vector::new(0.0, 2.0),
+                    blur_radius: 6.0,
+                },
+                ..Default::default()
+            }
+        })
+        .on_press(message);
+    HoverOverlay::new(btn)
+        .border_radius(theme::ui_radius_pill_player())
+        .on_accent_surface(true)
+        .boxed()
+}
+
+/// The title and, under it, the artist and album (a station: its name and
+/// the stream's title).
+fn song_lines(bar: &PlayerBarViewData, compact: bool) -> (String, String) {
+    let join = |parts: &[&str]| {
+        parts
+            .iter()
+            .filter(|p| !p.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    match &bar.radio_name {
+        Some(station) => (
+            station.clone(),
+            join(&[bar.track_artist.as_str(), bar.track_title.as_str()]),
+        ),
+        None => {
+            let album = if compact {
+                ""
+            } else {
+                bar.track_album.as_str()
+            };
+            (
+                bar.track_title.clone(),
+                join(&[bar.track_artist.as_str(), album]),
+            )
+        }
+    }
+}
+
+/// A menu trigger's face: the glyph, on an accent pill while its menu is
+/// open (the card's on state), `size` big.
+fn menu_face(
+    icon: &'static str,
+    size: Size,
+    color: Color,
+    open: bool,
+) -> Element<'static, PlayerBarMessage> {
+    let color = if open { theme::on_accent_fill() } else { color };
+    container(svg_icon(icon, SMALL_ICON, color))
+        .center_x(Length::Fixed(size.width))
+        .center_y(Length::Fixed(size.height))
+        .style(move |_: &Theme| container::Style {
+            background: open.then(|| theme::accent_fill().into()),
+            border: Border {
+                radius: theme::ui_radius_pill_player(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .boxed()
+}
+
+/// A menu trigger that draws nothing (`trigger`) over its `face`, under the
+/// card's hover wash.
+fn menu_button(
+    face: Element<'static, PlayerBarMessage>,
+    trigger: Element<'static, PlayerBarMessage>,
+    size: Size,
+) -> Element<'static, PlayerBarMessage> {
+    HoverOverlay::new(
+        Stack::with_children([face, trigger])
+            .width(Length::Fixed(size.width))
+            .height(Length::Fixed(size.height)),
+    )
+    .border_radius(theme::ui_radius_pill_player())
+    .boxed()
+}
+
+/// The ellipsis: the player bar's modes menu (`OpenMenu::PlayerModes`)
+/// listing every mode the card draws no button for
+/// (`player_bar::card_mode_rows`), shuffle and repeat too on a narrow card,
+/// hung from the button itself: above it, or `below` it on a card along the
+/// top of its cover. A narrow button: its dots sit in the middle
+/// of the glyph's box, so a full-width one left them short of the right
+/// edge the times and the volume slider end on.
+fn modes_menu(
+    bar: &PlayerBarViewData,
+    narrow: bool,
+    below: bool,
+) -> Element<'static, PlayerBarMessage> {
+    use crate::widgets::player_modes_menu::PlayerModesMenu;
+    let size = Size::new(KEBAB_WIDTH, SMALL_BUTTON);
+    let open = bar.player_modes_open;
+    let trigger = PlayerModesMenu::new(
+        widgets::player_bar::card_mode_rows(bar, narrow),
+        |open| PlayerBarMessage::SetOpenMenu(open.then_some(OpenMenu::PlayerModes)),
+        open,
+    )
+    .bare(size)
+    .prefer_below(below);
+    menu_button(
+        menu_face(
+            "assets/icons/ellipsis-vertical.svg",
+            size,
+            theme::fg2(),
+            open,
+        ),
+        trigger.boxed(),
+        size,
+    )
+}
+
+/// The app menu's button (`OpenMenu::Hamburger`), as the player bar draws
+/// it where no navigation does: its glyph, or private mode's in the accent.
+fn app_menu_button(bar: &PlayerBarViewData) -> Element<'static, PlayerBarMessage> {
+    use crate::widgets::hamburger_menu::HamburgerMenu;
+    let size = Size::new(SMALL_BUTTON, SMALL_BUTTON);
+    let open = bar.hamburger_open;
+    let (icon, color) = if bar.private_mode {
+        ("assets/icons/hat-glasses.svg", theme::accent())
+    } else {
+        ("assets/icons/menu.svg", theme::fg2())
+    };
+    let trigger = HamburgerMenu::new(
+        widgets::player_bar::app_menu_message,
+        |open| PlayerBarMessage::SetOpenMenu(open.then_some(OpenMenu::Hamburger)),
+        open,
+        bar.is_light_mode,
+    )
+    .close_to_tray(bar.show_close_to_tray)
+    .private_mode(bar.private_mode)
+    .bare()
+    .chassis(size.width, size.height);
+    menu_button(menu_face(icon, size, color, open), trigger.boxed(), size)
+}
+
+fn song_row(
+    data: &CoverCardData<'_>,
+    compact: bool,
+    narrow: bool,
+    m: Metrics,
+) -> Element<'static, PlayerBarMessage> {
+    let bar = data.bar;
+    let (title, subtitle) = song_lines(bar, compact);
+    let lines = column![
+        widgets::marquee_text::marquee_text(title)
+            .size(m.title)
+            .font(theme::weighted_ui_font(Weight::Semibold))
+            .color(theme::fg0()),
+        widgets::marquee_text::marquee_text(subtitle)
+            .size(SUBTITLE_SIZE)
+            .color(theme::fg2()),
+    ]
+    .spacing(2)
+    .padding(iced::Padding::default().left(BUTTON_INSET))
+    .width(Length::Fill);
+    // A right press on the song opens the song's menu, as on the bar's
+    // strip; elsewhere on the card it opens the card's own (`app_view`).
+    // A station has no song menu: the press goes to the card's.
+    let lines = widgets::context_menu::wrap_strip_context_menu_as(
+        ContextMenuId::CoverCardSong,
+        lines.boxed(),
+        bar.radio_name.is_some(),
+        data.has_local_path,
+        data.starred.unwrap_or(false),
+        data.song_menu,
+        PlayerBarMessage::StripContextAction,
+        PlayerBarMessage::SetOpenMenu,
+        Vec::new(),
+    );
+    // A heart only where a song plays: a station or nothing queued has
+    // nothing to star (`starred` is `None`).
+    let heart: Option<Element<'static, PlayerBarMessage>> = data.starred.map(|starred| {
+        let (icon, color) = if starred {
+            ("assets/icons/heart-filled.svg", theme::love_color())
+        } else {
+            ("assets/icons/heart.svg", theme::fg2())
+        };
+        icon_button(
+            icon,
+            SMALL_BUTTON,
+            SMALL_ICON,
+            color,
+            false,
+            PlayerBarMessage::StripContextAction(StripContextEntry::ToggleStar),
+        )
+    });
+    // Where the bar would carry the app menu (no navigation draws it), the
+    // card carries it in the bar's place, or it is out of reach.
+    let app_menu = bar.layout.app_menu.then(|| app_menu_button(bar));
+    iced::widget::Row::<Element<'static, PlayerBarMessage>>::new()
+        .push(lines)
+        .extend(heart)
+        .extend(app_menu)
+        .push(modes_menu(bar, narrow, data.at_top))
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .height(Length::Fixed(m.song_row))
+        .boxed()
+}
+
+/// The width of the seek row's time boxes: the widest either time can be
+/// for this song (every digit a 0), so the track holds still as the numbers
+/// move and stays centred; on a station, also the LIVE tag's.
+fn time_box_width(elapsed: &str, length: &str, live: bool) -> f32 {
+    let face = TextFace::new(TIME_SIZE, theme::ui_font());
+    let times = text_width(
+        &widgets::progress_bar::widest_time_template(elapsed, &format!("-{length}")),
+        face,
+    );
+    let tag = if live {
+        text_width(
+            "LIVE",
+            TextFace::new(LIVE_SIZE, theme::weighted_ui_font(Weight::Bold)),
+        ) + 2.0 * LIVE_PAD
+    } else {
+        0.0
+    };
+    times.max(tag).ceil()
+}
+
+const LIVE_SIZE: f32 = 11.0;
+const LIVE_PAD: f32 = 8.0;
+
+fn time_label(label: String, width: f32, align: Alignment) -> Element<'static, PlayerBarMessage> {
+    container(
+        text(label)
+            .size(TIME_SIZE)
+            .font(theme::ui_font())
+            .color(theme::fg2()),
+    )
+    .width(Length::Fixed(width))
+    .align_x(align)
+    .boxed()
+}
+
+/// A station's seek row: how long it has been listened to, an inert line
+/// where a song's track would be, and LIVE where its time left would be.
+fn live_row(bar: &PlayerBarViewData) -> Element<'static, PlayerBarMessage> {
+    let (elapsed, length) = widgets::player_bar::seek_times(bar.playback_position, 0, true);
+    let width = time_box_width(&elapsed, &length, true);
+    let live = container(
+        text("LIVE")
+            .size(LIVE_SIZE)
+            .font(theme::weighted_ui_font(Weight::Bold))
+            .color(theme::on_accent_fill()),
+    )
+    .padding([1.0, LIVE_PAD])
+    .style(|_: &Theme| container::Style {
+        background: Some(theme::accent_fill().into()),
+        border: Border {
+            radius: theme::ui_radius_pill_player(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let line = container(Space::new())
+        .width(Length::Fill)
+        .height(Length::Fixed(2.0))
+        .style(|_: &Theme| container::Style {
+            background: Some(on_ground(0.20, 0.20).into()),
+            border: Border {
+                radius: theme::ui_radius_pill_player(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    row![
+        time_label(elapsed, width, Alignment::Start),
+        line,
+        container(live)
+            .width(Length::Fixed(width))
+            .align_x(Alignment::End),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .height(Length::Fixed(SEEK_ROW))
+    .boxed()
+}
+
+/// The theme's main text colour at `dark` alpha in dark mode, `light` in
+/// light mode: a mark that reads on any of the card's grounds (the theme's
+/// own tiers are tuned for its own chrome, not a cover's colour).
+fn on_ground(dark: f32, light: f32) -> Color {
+    Color {
+        a: if theme::is_light_mode() { light } else { dark },
+        ..theme::fg0()
+    }
+}
+
+/// The seek row's right-hand time: what is left of the song, counting down;
+/// with nothing loaded (no length) the length itself, 0:00, as the docked
+/// bar shows then.
+fn remaining_time(position: u32, duration: u32) -> String {
+    let left = widgets::player_bar::clock(duration.saturating_sub(position));
+    if duration == 0 {
+        left
+    } else {
+        format!("-{left}")
+    }
+}
+
+/// Previous and next's colour: dimmed with nothing to skip through, by the
+/// docked bar's rule ([`widgets::player_bar::skip_buttons_lit`]).
+fn skip_color(bar: &PlayerBarViewData) -> Color {
+    if widgets::player_bar::skip_buttons_lit(bar) {
+        theme::fg0()
+    } else {
+        theme::fg4()
+    }
+}
+
+fn seek_row(bar: &PlayerBarViewData) -> Element<'static, PlayerBarMessage> {
+    if bar.is_radio {
+        return live_row(bar);
+    }
+    let position = bar.playback_position;
+    let duration = bar.playback_duration;
+    let (elapsed, length) = widgets::player_bar::seek_times(position, duration, false);
+    let remaining = remaining_time(position, duration);
+    // The times are the card's own labels outside the track, so they line
+    // up with the title and the buttons (the seek bar's own caps sit inset
+    // in the track).
+    let width = time_box_width(&elapsed, &length, false);
+    row![
+        time_label(elapsed, width, Alignment::Start),
+        widgets::progress_bar::progress_bar(
+            position as f32,
+            duration as f32,
+            PlayerBarMessage::Seek,
+        )
+        .style(theme::active_seekbar_style())
+        .waveform(bar.waveform.clone())
+        .is_playing(bar.playback_playing)
+        .hide_handle(!bar.seekable)
+        .interactive(bar.seekable)
+        // The unplayed part in the theme's text colour at a fixed share, so it
+        // takes the ground's hue (a fixed grey read dirty on a coloured card).
+        .unplayed(Some(on_ground(0.38, 0.32)))
+        .width(Length::Fill)
+        .height(SEEK_ROW),
+        time_label(remaining, width, Alignment::End),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .height(Length::Fixed(SEEK_ROW))
+    .boxed()
+}
+
+fn transport_row(
+    bar: &PlayerBarViewData,
+    compact: bool,
+    narrow: bool,
+    m: Metrics,
+) -> Element<'static, PlayerBarMessage> {
+    let repeat_icon = if bar.is_repeat_queue_mode {
+        "assets/icons/repeat-2.svg"
+    } else {
+        "assets/icons/repeat-1.svg"
+    };
+    // A station has no queue to shuffle or repeat: the toggles go, and the
+    // Fill sides keep the transport centred. A narrow card has them in its
+    // ellipsis menu.
+    let modes: Element<'static, PlayerBarMessage> = if bar.is_radio || narrow {
+        Space::new().boxed()
+    } else {
+        row![
+            mode_toggle(
+                "assets/icons/shuffle.svg",
+                bar.is_random_mode,
+                PlayerBarMessage::ToggleRandom,
+            ),
+            mode_toggle(
+                repeat_icon,
+                bar.is_repeat_mode || bar.is_repeat_queue_mode,
+                PlayerBarMessage::ToggleRepeat,
+            ),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .boxed()
+    };
+    let skip_color = skip_color(bar);
+    let transport = row![
+        icon_button(
+            "assets/icons/skip-back.svg",
+            m.skip,
+            SKIP_ICON,
+            skip_color,
+            false,
+            PlayerBarMessage::PrevTrack,
+        ),
+        play_button(bar, m.play),
+        icon_button(
+            "assets/icons/skip-forward.svg",
+            m.skip,
+            SKIP_ICON,
+            skip_color,
+            false,
+            PlayerBarMessage::NextTrack,
+        ),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    let volume_icon = fixed_centered(
+        svg_icon("assets/icons/volume-2.svg", SMALL_ICON, theme::fg2()).boxed(),
+        SMALL_BUTTON,
+        SMALL_BUTTON,
+    );
+    let volume: Element<'static, PlayerBarMessage> = if compact {
+        volume_icon.boxed()
+    } else {
+        row![
+            volume_icon,
+            widgets::volume_slider(bar.volume, PlayerBarMessage::VolumeChanged)
+                .on_release(PlayerBarMessage::VolumeCommitted)
+                .on_scroll(PlayerBarMessage::ScrollVolume)
+                .horizontal(true)
+                .length(VOLUME_LENGTH)
+                .track_color(on_ground(0.18, 0.14)),
+        ]
+        .spacing(2)
+        .padding(iced::Padding::default().right(BUTTON_INSET))
+        .align_y(Alignment::Center)
+        .boxed()
+    };
+    // Equal Fill sides keep the transport centred on the card whatever the
+    // two sides hold.
+    row![
+        container(modes)
+            .width(Length::Fill)
+            .align_x(Alignment::Start),
+        transport,
+        container(volume)
+            .width(Length::Fill)
+            .align_x(Alignment::End),
+    ]
+    .align_y(Alignment::Center)
+    .height(Length::Fixed(m.transport_row))
+    .boxed()
+}
+
+/// The card, `data.size` big.
+pub(crate) fn cover_card(data: CoverCardData<'_>) -> Element<'static, PlayerBarMessage> {
+    let compact = data.cover.width < COMPACT_COVER_WIDTH;
+    let narrow = data.cover.width < NARROW_COVER_WIDTH;
+    let (m, padding) = card_body(data.cover);
+    let content = container(
+        column![
+            song_row(&data, compact, narrow, m),
+            container(seek_row(data.bar)).padding([0.0, BUTTON_INSET]),
+            transport_row(data.bar, compact, narrow, m),
+        ]
+        .spacing(m.row_gap),
+    )
+    .padding([padding, padding - BUTTON_INSET])
+    .width(Length::Fixed(data.size.width))
+    .height(Length::Fixed(data.size.height));
+    let mut layers = ground_layers(data.ground, data.size);
+    debug_assert_eq!(layers.len(), GROUND_LAYERS);
+    layers.push(content.boxed());
+    // The wheel anywhere on the card sets the volume, as anywhere on the
+    // docked bar (the same message; the slider takes its own wheel first).
+    // A hidden card gets no cursor from its layer's gate, so the wheel there
+    // reaches the cover.
+    mouse_area(
+        Stack::with_children(layers)
+            .width(Length::Fixed(data.size.width))
+            .height(Length::Fixed(data.size.height)),
+    )
+    .on_scroll(widgets::player_bar::wheel_volume)
+    .boxed()
+}
+
+#[cfg(test)]
+mod tests {
+    use iced::Point;
+
+    use super::*;
+
+    fn square(side: f32) -> Size {
+        Size::new(side, side)
+    }
+
+    #[test]
+    fn the_side_margin_and_the_gutter_follow_the_cover() {
+        assert_eq!(card_margin(300.0), 16.0);
+        assert_eq!(card_margin(600.0), 24.0);
+        assert_eq!(card_margin(1200.0), 32.0);
+        assert_eq!(card_gutter(square(300.0)), 16.0);
+        assert!((card_gutter(square(712.0)) - 35.6).abs() < 0.01);
+        assert_eq!(card_gutter(square(1200.0)), 40.0);
+    }
+
+    /// A strip of a cover along the window's bottom (1587 x 160 on the
+    /// owner's 712 px window) takes the compact rows and the tight padding,
+    /// and gutters cut to what is left: the card sits on it rather than
+    /// floating over it and the list above.
+    #[test]
+    fn a_short_wide_cover_takes_the_compact_card_with_tighter_gutters() {
+        let strip = Rectangle::new(Point::new(0.0, 552.0), Size::new(1587.0, 160.0));
+        assert!(card_fits(strip.size()));
+        assert_eq!(card_size(strip.size()).height, 132.0);
+        assert_eq!(card_size(strip.size()).width, CARD_MAX_WIDTH);
+        let card = card_rect(strip, CoverCardPosition::Bottom);
+        assert!((card.y - (strip.y + 14.0)).abs() < 0.01, "{card:?}");
+        assert!(card.y + card.height <= strip.y + strip.height);
+        // Shorter than the compact card and the least gutters: no room.
+        assert!(!card_fits(Size::new(
+            1587.0,
+            132.0 + 2.0 * CARD_MIN_GUTTER - 1.0
+        )));
+        // A tall cover keeps the full card and its usual gutter.
+        assert_eq!(card_size(Size::new(1587.0, 712.0)).height, 158.0);
+        assert_eq!(card_gutter(Size::new(1587.0, 712.0)), 40.0);
+    }
+
+    /// The slide moves the resting card by its height and gutter, down from
+    /// the bottom edge or up past the top one; the middle card drops out of
+    /// its slot, its shadow with it.
+    #[test]
+    fn the_slide_takes_the_card_out_past_its_edge() {
+        let cover = Rectangle::new(Point::new(0.0, 0.0), square(712.0));
+        let rest = card_rect(cover, CoverCardPosition::Bottom);
+        let gone = card_slid_rect(cover, CoverCardPosition::Bottom, 1.0);
+        assert!((gone.y - (cover.y + cover.height)).abs() < 0.01);
+        assert_eq!(gone.size(), rest.size());
+        // Top goes until its shadow, which falls down into the cover, has
+        // left it too: stopped on the edge, it left the shadow drawn along
+        // the cover's top (iced draws a container whose bounds overlap its
+        // clip by any amount, and f32 sums leave a few 1e-5 px on some
+        // sizes, such as this 559 px square).
+        let gone = card_slid_rect(cover, CoverCardPosition::Top, 1.0);
+        assert!((gone.y + gone.height + card_halo() - cover.y).abs() < 0.01);
+        let odd = Rectangle::new(Point::new(0.0, 240.0), square(559.0));
+        let gone = card_slid_rect(odd, CoverCardPosition::Top, 1.0);
+        assert!(gone.intersection(&odd).is_none(), "{gone:?} on {odd:?}");
+
+        let slot = card_clip(cover, CoverCardPosition::Middle);
+        let gone = card_slid_rect(cover, CoverCardPosition::Middle, 1.0);
+        assert!(
+            (gone.y - card_halo() - (slot.y + slot.height)).abs() < 0.01,
+            "the card's shadow has left its slot: {gone:?} {slot:?}"
+        );
+        let half = card_slid_rect(cover, CoverCardPosition::Middle, 0.5);
+        let rest = card_rect(cover, CoverCardPosition::Middle);
+        assert!(half.y > rest.y && half.y < slot.y + slot.height);
+    }
+
+    /// Top and Bottom sit their gutter in from their edge; Middle centred on
+    /// the cover's height. All three keep the width and the centring.
+    #[test]
+    fn the_three_positions_place_the_card_on_the_cover() {
+        let cover = Rectangle::new(Point::new(100.0, 50.0), Size::new(900.0, 900.0));
+        let card = card_rect(cover, CoverCardPosition::Bottom);
+        assert_eq!(card.width, CARD_MAX_WIDTH);
+        assert!((card.center_x() - cover.center_x()).abs() < 0.01);
+        assert!((cover.y + cover.height - (card.y + card.height) - 40.0).abs() < 0.01);
+        let top = card_rect(cover, CoverCardPosition::Top);
+        assert!((top.y - (cover.y + 40.0)).abs() < 0.01);
+        let middle = card_rect(cover, CoverCardPosition::Middle);
+        assert!((middle.center_y() - cover.center_y()).abs() < 0.01);
+        for card in [top, middle] {
+            assert_eq!(card.size(), top.size());
+            assert_eq!(card.x, top.x);
+        }
+    }
+
+    /// The card is clipped to the cover on its edges and to its own slot in
+    /// the middle: its rest rect grown by its shadow's reach, cut to the
+    /// cover, so it rises from under its own place and sweeps nothing.
+    #[test]
+    fn the_middle_card_is_clipped_to_its_slot_and_the_edges_to_the_cover() {
+        let cover = Rectangle::new(Point::new(100.0, 50.0), Size::new(700.0, 700.0));
+        for position in [CoverCardPosition::Top, CoverCardPosition::Bottom] {
+            assert_eq!(card_clip(cover, position), cover);
+        }
+        let rest = card_rect(cover, CoverCardPosition::Middle);
+        let slot = card_clip(cover, CoverCardPosition::Middle);
+        let halo = card_halo();
+        assert!(halo > 0.0);
+        assert!((slot.y - (rest.y - halo)).abs() < 0.01);
+        assert!((slot.height - (rest.height + 2.0 * halo)).abs() < 0.01);
+        assert!((slot.x - (rest.x - halo)).abs() < 0.01);
+        // A short cover cuts the slot to itself.
+        let strip = Rectangle::new(Point::new(0.0, 552.0), Size::new(1587.0, 160.0));
+        let slot = card_clip(strip, CoverCardPosition::Middle);
+        assert!(slot.y >= strip.y && slot.y + slot.height <= strip.y + strip.height + 0.01);
+        let rest = card_rect(strip, CoverCardPosition::Middle);
+        assert!((rest.center_y() - strip.center_y()).abs() < 0.01);
+        assert!(rest.y >= strip.y && rest.y + rest.height <= strip.y + strip.height);
+    }
+
+    #[test]
+    fn a_narrow_cover_keeps_a_margin_each_side() {
+        let cover = Rectangle::new(Point::ORIGIN, Size::new(420.0, 420.0));
+        let card = card_rect(cover, CoverCardPosition::Bottom);
+        assert!((card.width - (420.0 - 2.0 * card_margin(420.0))).abs() < 0.01);
+    }
+
+    /// The card on screen: laid out by the software renderer as the window
+    /// lays it out (no GPU needed), and pressed or wheeled.
+    mod on_screen {
+        use iced::{
+            Event, Point, Rectangle, Size,
+            advanced::{
+                Layout, Shell, Widget as _, layout,
+                renderer::{Headless, Settings},
+                shell::{Bus, Waker},
+                widget::Tree,
+            },
+            mouse, window,
+        };
+
+        use super::super::*;
+        use crate::widgets::{
+            player_bar::mode_descriptor_tests::sample_data, pointer_gate::PointerGate,
+        };
+
+        async fn software_renderer() -> iced::Renderer {
+            <iced::Renderer as Headless>::new(Settings::default(), Some("tiny-skia"))
+                .await
+                .expect("the software renderer needs no GPU")
+        }
+
+        /// A song playing 20 s into 3:20, with a queue behind it.
+        fn playing_bar() -> PlayerBarViewData {
+            let mut bar = sample_data();
+            bar.track_title = "A Song".to_owned();
+            bar.track_artist = "An Artist".to_owned();
+            bar.has_queue = true;
+            bar.playback_duration = 200;
+            bar.playback_position = 20;
+            bar
+        }
+
+        /// What `events` at `at` (card coordinates) send to the card drawn
+        /// for `cover` from `bar`, behind the layer's gate `live` or not.
+        fn card_events(
+            renderer: &iced::Renderer,
+            bar: &PlayerBarViewData,
+            starred: Option<bool>,
+            cover: Size,
+            live: bool,
+            events: &[Event],
+            at: Point,
+        ) -> Vec<PlayerBarMessage> {
+            let size = card_size(cover);
+            let mut card = PointerGate::new(
+                cover_card(CoverCardData {
+                    bar,
+                    starred,
+                    song_menu: (false, None),
+                    has_local_path: false,
+                    ground: CardGround::Theme,
+                    size,
+                    cover,
+                    at_top: false,
+                }),
+                live,
+            );
+            let mut tree = Tree::new(&card);
+            tree.diff(&mut card);
+            card.layout(&mut tree, renderer, &layout::Limits::new(Size::ZERO, size));
+            static HEADLESS: window::Headless = window::Headless;
+            let mut bus = Bus::new();
+            let laid_out = Layout::new(tree.size);
+            for event in events {
+                let mut shell = Shell::new(&HEADLESS, Waker::noop(), &mut bus);
+                card.update(
+                    &mut tree,
+                    event,
+                    laid_out,
+                    mouse::Cursor::Available(at),
+                    renderer,
+                    &mut shell,
+                    &Rectangle::with_size(size),
+                );
+            }
+            bus.drain().map(|(message, _)| message).collect()
+        }
+
+        /// What one wheel notch at `at` sends to the playing song's card.
+        fn wheel_at(
+            renderer: &iced::Renderer,
+            cover: Size,
+            live: bool,
+            at: Point,
+        ) -> Vec<PlayerBarMessage> {
+            card_events(
+                renderer,
+                &playing_bar(),
+                Some(false),
+                cover,
+                live,
+                &[Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+                })],
+                at,
+            )
+        }
+
+        /// The volume steps one wheel notch makes, read from what was sent.
+        fn volume_steps(sent: &[PlayerBarMessage]) -> Vec<f32> {
+            sent.iter()
+                .filter_map(|message| match message {
+                    PlayerBarMessage::ScrollVolume(step) => Some(*step),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The wheel anywhere on the shown card sets the volume by the bar's
+        /// own step, as anywhere on the docked bar: on the title, on the seek
+        /// row's elapsed time, on the card's padding, and on the volume
+        /// slider once (the slider takes it, the card adds no second step).
+        #[tokio::test]
+        async fn the_wheel_anywhere_on_the_card_sets_the_volume() {
+            let renderer = software_renderer().await;
+            let cover = Size::new(712.0, 712.0);
+            let size = card_size(cover);
+            let (m, padding) = card_body(cover);
+            let step = crate::widgets::volume_slider::wheel_step(mouse::ScrollDelta::Lines {
+                x: 0.0,
+                y: 1.0,
+            });
+            let seek_y = padding + m.song_row + m.row_gap + SEEK_ROW / 2.0;
+            let spots = [
+                ("the title", Point::new(padding + 30.0, padding + 10.0)),
+                ("the elapsed time", Point::new(padding + 3.0, seek_y)),
+                ("the padding", Point::new(4.0, size.height / 2.0)),
+                (
+                    "the volume slider",
+                    Point::new(
+                        size.width - padding - VOLUME_LENGTH / 2.0,
+                        size.height - padding - m.transport_row / 2.0,
+                    ),
+                ),
+            ];
+            for (name, at) in spots {
+                assert_eq!(
+                    volume_steps(&wheel_at(&renderer, cover, true, at)),
+                    vec![step],
+                    "the wheel on {name} at {at:?} on a {size:?} card"
+                );
+            }
+            // The compact card's volume is its icon alone; the wheel there
+            // still sets it.
+            let compact = Size::new(400.0, 400.0);
+            let small = card_size(compact);
+            let (m, padding) = card_body(compact);
+            let icon = Point::new(
+                small.width - padding - SMALL_BUTTON / 2.0,
+                small.height - padding - m.transport_row / 2.0,
+            );
+            assert_eq!(
+                volume_steps(&wheel_at(&renderer, compact, true, icon)),
+                vec![step]
+            );
+        }
+
+        /// The heart's centre on the full card over `cover`: left of the ⋯,
+        /// at the song row's middle.
+        fn heart_spot(cover: Size) -> Point {
+            let size = card_size(cover);
+            let (m, padding) = card_body(cover);
+            let right = size.width - (padding - BUTTON_INSET);
+            Point::new(
+                right - KEBAB_WIDTH - 4.0 - SMALL_BUTTON / 2.0,
+                padding + m.song_row / 2.0,
+            )
+        }
+
+        fn click() -> [Event; 2] {
+            [
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ]
+        }
+
+        fn stars(sent: &[PlayerBarMessage]) -> usize {
+            sent.iter()
+                .filter(|message| {
+                    matches!(
+                        message,
+                        PlayerBarMessage::StripContextAction(StripContextEntry::ToggleStar)
+                    )
+                })
+                .count()
+        }
+
+        /// The heart stars the playing song; with no song playing (nothing
+        /// queued) the card draws none, and a click there stars nothing (it
+        /// toasted "No track is currently playing").
+        #[tokio::test]
+        async fn the_heart_is_there_only_for_a_song() {
+            let renderer = software_renderer().await;
+            let cover = Size::new(712.0, 712.0);
+            let at = heart_spot(cover);
+            let sent = card_events(
+                &renderer,
+                &playing_bar(),
+                Some(false),
+                cover,
+                true,
+                &click(),
+                at,
+            );
+            assert_eq!(stars(&sent), 1, "{sent:?}");
+            let sent = card_events(&renderer, &sample_data(), None, cover, true, &click(), at);
+            assert_eq!(stars(&sent), 0, "{sent:?}");
+        }
+
+        /// A hidden card is inert (its layer's `PointerGate`): the wheel over
+        /// where it sits reaches the cover, not the volume.
+        #[tokio::test]
+        async fn the_wheel_over_a_hidden_card_sets_nothing() {
+            let renderer = software_renderer().await;
+            let cover = Size::new(712.0, 712.0);
+            let (_, padding) = card_body(cover);
+            assert!(
+                volume_steps(&wheel_at(
+                    &renderer,
+                    cover,
+                    false,
+                    Point::new(padding + 30.0, padding + 10.0)
+                ))
+                .is_empty()
+            );
+        }
+    }
+
+    /// A song's seek row counts down what is left; with nothing loaded it
+    /// reads 0:00 at both ends, as the docked bar does (it read -0:00).
+    #[test]
+    fn the_remaining_time_counts_down_a_song_and_reads_0_00_with_none() {
+        assert_eq!(remaining_time(20, 200), "-3:00");
+        assert_eq!(remaining_time(0, 0), "0:00");
+    }
+
+    /// Previous and next are dimmed while there is nothing to skip to (no
+    /// queue, no station), by the docked bar's own rule.
+    #[test]
+    fn the_skip_buttons_are_lit_by_the_bars_rule() {
+        let _guard = crate::theme::THEME_MODE_LOCK.lock();
+        let mut bar = widgets::player_bar::mode_descriptor_tests::sample_data();
+        assert!(!widgets::player_bar::skip_buttons_lit(&bar));
+        assert_eq!(skip_color(&bar), theme::fg4(), "dimmed");
+        bar.has_queue = true;
+        assert!(widgets::player_bar::skip_buttons_lit(&bar));
+        assert_eq!(skip_color(&bar), theme::fg0(), "lit");
+        bar.has_queue = false;
+        bar.is_radio = true;
+        assert!(widgets::player_bar::skip_buttons_lit(&bar));
+        assert_eq!(skip_color(&bar), theme::fg0(), "a station");
+    }
+
+    #[test]
+    fn a_small_cover_takes_the_shorter_card() {
+        // 2 x 12 padding + 36 + 20 + 40 + 2 x 6 against 2 x 16 + 42 + 20 + 48
+        // + 2 x 8: a third of a 372 px cover, not two fifths.
+        assert_eq!(card_size(square(372.0)).height, 132.0);
+        assert_eq!(card_size(square(712.0)).height, 158.0);
+    }
+}

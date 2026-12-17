@@ -546,18 +546,17 @@ impl SettingsPage {
                     SettingsMessage::SlotListDown,
                     super::settings_seek_to(fsw.filtered_fonts.len()),
                     None,
-                    |font_name, ctx| {
+                    |font_row, ctx| {
                         let ctx = SlotRenderContext {
                             item_index: ctx.item_index,
                             is_center: ctx.is_center,
                             opacity: 1.0,
                             row_height: ctx.row_height,
-                            scale_factor: ctx.scale_factor,
                             is_capturing: false,
                             conflict_text: None,
                             toggle_cursor: None,
                         };
-                        render_font_slot(&ctx, font_name)
+                        render_font_slot(&ctx, font_row)
                     },
                 )
             },
@@ -617,7 +616,6 @@ impl SettingsPage {
                             is_center: ctx.is_center,
                             opacity: 1.0,
                             row_height: ctx.row_height,
-                            scale_factor: ctx.scale_factor,
                             is_capturing: false,
                             conflict_text: None,
                             toggle_cursor: None,

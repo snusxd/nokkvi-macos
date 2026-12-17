@@ -451,7 +451,7 @@ fn a_sort_centres_the_playing_copy_of_a_song_queued_twice() {
         make_queue_song_full("c", "Third", "Artist", "Album", 3, 300, "Pop"),
     ];
     let playing = app.library.queue_songs[2].entry_id;
-    app.scrobble.current_song_id = Some("a".to_string());
+    app.scrobble.tracked_song_id = Some("a".to_string());
     app.queue_current.entry_id = Some(playing);
     app.queue_page.queue_sort_mode = QueueSortMode::Title;
     app.queue_page.common.sort_ascending = true;
@@ -1343,7 +1343,9 @@ fn probe_per_event(
 /// Manual perf probe for the huge-queue drag freeze: the per-event cost of
 /// `handle_queue` on a 20,000-row queue for the per-cursor-move drag message,
 /// a keyboard step, and the hover fast path as the control, plus one
-/// multi-selection drop. Asserts nothing about time (wall-clock thresholds
+/// multi-selection drop, then the view's row list with and without a search
+/// (last: copies of the rows grow the heap, which would hide the drop's own
+/// allocation cost). Asserts nothing about time (wall-clock thresholds
 /// stay out of CI); the owner runs release builds, so the optimized figure is
 /// the one to quote.
 ///
@@ -1364,6 +1366,7 @@ async fn queue_perf_probe() {
         views::QueueMessage,
         widgets::{
             HoveredSlot, SlotListPageMessage,
+            base_slot_list_layout::ArtworkBleed,
             drag_column::{DragEvent, EdgeZone},
         },
     };
@@ -1441,6 +1444,26 @@ async fn queue_perf_probe() {
         elapsed / DROPS,
         picked.len()
     );
+
+    // A view rebuild's row list (`build_queue_view_data`), with no search and
+    // with a one-letter search left in the box: the view rebuilds at the
+    // display's rate while a visualizer or timed lyrics run.
+    for (label, query) in [("view, no search", ""), ("view, search t", "t")] {
+        app.queue_page.common.search_query = query.to_string();
+        let shown = app
+            .build_queue_view_data(ArtworkBleed::NONE)
+            .queue_songs
+            .len();
+        let start = std::time::Instant::now();
+        for _ in 0..EVENTS {
+            let data = app.build_queue_view_data(ArtworkBleed::NONE);
+            std::hint::black_box(&data);
+        }
+        let per_build = start.elapsed() / EVENTS;
+        eprintln!(
+            "[queue_perf_probe] {label:<14} {per_build:>12.2?} per build ({shown} rows shown)"
+        );
+    }
 
     let _ = std::fs::remove_file(db_path);
 }
@@ -2793,7 +2816,7 @@ fn sort_mode_selected_recenters_on_playing_song_in_full_queue() {
     use crate::views::QueueMessage;
 
     let mut app = app_with_sortable_queue();
-    app.scrobble.current_song_id = Some("s2".to_string());
+    app.scrobble.tracked_song_id = Some("s2".to_string());
 
     let _ = app.handle_queue(QueueMessage::SortModeSelected(QueueSortMode::Title));
 
@@ -2817,7 +2840,7 @@ fn sort_mode_selected_under_search_recenters_on_filtered_position() {
 
     let mut app = app_with_sortable_queue();
     app.queue_page.common.search_query = "beta".to_string();
-    app.scrobble.current_song_id = Some("s2".to_string());
+    app.scrobble.tracked_song_id = Some("s2".to_string());
 
     let _ = app.handle_queue(QueueMessage::SortModeSelected(QueueSortMode::Title));
 
@@ -2843,7 +2866,7 @@ fn sort_mode_selected_under_search_clamps_to_start_when_playing_song_hidden() {
     let mut app = app_with_sortable_queue();
     app.queue_page.common.search_query = "beta".to_string();
     // Alpha doesn't match the search.
-    app.scrobble.current_song_id = Some("s1".to_string());
+    app.scrobble.tracked_song_id = Some("s1".to_string());
     app.queue_page.common.slot_list.viewport_offset = 2;
 
     let _ = app.handle_queue(QueueMessage::SortModeSelected(QueueSortMode::Title));
@@ -2860,7 +2883,7 @@ fn sort_order_toggle_under_search_recenters_on_filtered_position() {
     let mut app = app_with_sortable_queue();
     app.queue_page.queue_sort_mode = QueueSortMode::Title;
     app.queue_page.common.search_query = "beta".to_string();
-    app.scrobble.current_song_id = Some("s3".to_string());
+    app.scrobble.tracked_song_id = Some("s3".to_string());
 
     // Ascending → descending: Zulu Beta, Mike Beta, Echo, Bravo Beta, Alpha.
     let _ = app.handle_queue(QueueMessage::SlotList(SlotListPageMessage::ToggleSortOrder));

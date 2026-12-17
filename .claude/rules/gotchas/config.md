@@ -1,26 +1,21 @@
 ---
 paths:
-  - "src/{config_writer,theme_config,visualizer_config,main}.rs"
-  - "src/theme/**"
-  - "src/update/{settings,config,playback,player_bar,default_playlist_picker,playlists,text_input_dialog,theater}.rs"
-  - "src/update/tests_player_settings.rs"
-  - "src/views/settings/**"
-  - "src/widgets/eq_modal.rs"
+  - "src/{config_writer,theme_config,visualizer_config}.rs"
   - "data/src/utils/paths.rs"
   - "data/src/credentials.rs"
   - "data/src/services/radio_scrobble/source.rs"
-  - "data/src/services/{toml_settings_io,settings,theme_loader}.rs"
-  - "data/src/services/settings_tables/**"
-  - "data/src/backend/settings.rs"
-  - "data/src/types/player_settings*.rs"
-  - "data/src/types/player_settings/**"
-  - "data/src/types/toml_*.rs"
-  - "data/src/types/setting*.rs"
+  - "data/src/services/{toml_settings_io,settings,theme_loader,config_format}.rs"
+  - "data/src/types/{toml_*,visualizer_config}.rs"
+  - "data/src/types/hotkey_config/action.rs"
 ---
 
 # Gotchas: Config & Persistence
 
-- **Every TOML read-modify-write goes through `edit_config_doc` or `edit_existing_config_doc`** (`data/src/utils/paths.rs`): the first for config.toml (a missing file starts empty), the second for theme files (a missing file is an error). Both return `Err` and write nothing when the file can't be read or parsed, so a typo stays the user's to fix instead of being "repaired" by a rewrite holding only the edited keys. Surface that `Err` at the UI boundary with a toast.
-- **A value config.toml holds that can't be read costs that value only** (`section_leniently`, `data/src/services/toml_settings_io.rs`): `[settings]`, `[hotkeys]` and `[views]` are read value by value when they fail as a whole, a rejected key takes the value in effect (`CurrentSections`), and `TomlSections::problems()` names it for the reload toast (startup only logs it). Those three sections are written back whole on the next save, so a reader that drops the section for one bad key deletes every other hand edit. Startup exports redb to the file only when it parsed and has no `[settings]` (`needs_migration`): read "couldn't be read" and "isn't there" apart. Before 2026-11-28 one wrongly typed value emptied `[settings]` at launch.
-- **Scalar settings live on `Nokkvi.settings` only**: no second copy elsewhere in the app state. A control that changes one writes `self.settings.<field>` synchronously and then persists (and pushes to the engine where needed), so the field is current between reloads; `handle_player_settings_loaded` replaces it wholesale. Do not add a second copy. A setting read before `PlayerSettingsLoaded` lands needs its persisted default hand-restored in `Nokkvi::default()` (`LivePlayerSettings` derives an all-zero `Default`); `live_controls_start_at_their_persisted_defaults` pins the live controls. Still held elsewhere, restored from settings on load: per-view column flags (on the pages, `restore_from`), the whole equalizer (`playback.eq_state`: master switch, layout mode, slider gains, parametric band list) and the saved EQ presets and profiles (`eq_modal.custom_presets`, `eq_modal.profiles`).
-- **Font is global, not per-theme**: `font_family` lives in `LivePlayerSettings` / `TomlSettings` and routes to `config.toml`. EQ modal `pick_list` must explicitly receive the active app font.
+How a setting lives in memory is in `gotchas/live-settings.md`.
+
+- **Every TOML read-modify-write goes through `edit_config_doc` or `edit_existing_config_doc`** (`data/src/utils/paths.rs`): the first for config.toml (a missing file starts empty), the second for theme files (a missing file is an error). Both write nothing and return `Err` when the file can't be read or parsed, so a typo stays the user's to fix instead of being "repaired" by a rewrite holding only the edited keys. Surface that `Err` at the UI boundary with a toast.
+- **One writer for config.toml's sections, key by key** (`SectionWrite`, `toml_settings_io.rs`): `[settings]`, `[hotkeys]`, `[views]` and `[visualizer]` are written only by `SettingsManager` from memory, and every save PATCHES the section: a key memory holds is set in place (comments stay), left as written when the file already holds that value (floats compared as `f32`, `tidy_floats`), or dropped when back at its default outside Verbose On. Unknown keys, other sections and inline layouts are left alone, so an older nokkvi keeps a newer build's keys and the user's comments. A section the file lacks is written whole. A new writer of what memory holds goes through `edit_config_doc_from_memory`, never a whole-section insert.
+- **A key that leaves the schema is listed, or it lives forever** (`config_format.rs`): since saves keep unknown keys, a key removed from `TomlSettings`, `TomlViewPreferences`, `VisualizerConfig` or the hotkey map needs a `KEY_CHANGES` row in the same commit (`Retired`, `RetiredTable`, or `RenamedTo { key, since }`). Every from-memory write stamps `config_format = CONFIG_FORMAT`, never lowering a newer file's; raise `CONFIG_FORMAT` when a rename needs to tell older files apart.
+- **A write from memory must not undo an edit memory has not loaded** (`LOADED`, `paths.rs`): the watcher reloads up to 100 ms late, so `record_loaded` (called by `read_all_toml_sections`) and each clean `write_atomic` keep the hash of what memory matches, and `edit_toml_file` compares the file against it. A file that differs holds an unloaded edit: the write goes through `write_renamed` with nothing recorded (the watcher reloads it) and patches only the keys that differ from `SettingsManager.loaded` (`SectionImages`). Every manager writer updates its image (`a_write_keeps_its_image_so_a_later_hand_edit_of_that_key_stands`). A new loader that puts a file in memory calls `record_loaded`, or its file stays untracked (theme files are, on purpose).
+- **A table copied in from another `toml_edit` document must forget its position** (`follow_the_parent`): `toml_edit` prints tables sorted by their parsed position, so `insert_section` and `key_item` clear it on every pasted table (`a_save_with_more_tables_keeps_them_under_their_section`).
+- **A value that can't be read costs that value only** (`section_leniently`): a section that fails as a whole is read value by value, a rejected key keeps the value in effect (`CurrentSections`), and `TomlSections::problems()` names it for the reload toast. The next save writes every key memory holds, so a reader that drops the whole section for one bad key overwrites every other hand edit. Startup exports redb to the file only when it parsed and has no `[settings]` (`needs_migration`): keep "couldn't be read" and "isn't there" apart.

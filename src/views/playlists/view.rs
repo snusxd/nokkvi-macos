@@ -428,10 +428,11 @@ impl PlaylistsPage {
         let layout_config = BaseSlotListLayoutConfig {
             window_width: data.window_width,
             window_height: data.window_height,
-            show_artwork_column: true,
+            show_artwork_column: data.chrome.show_artwork,
             slot_list_chrome,
             header_reserve: data.chrome.header_reserve(),
             bleed: data.bleed,
+            in_pane: data.chrome.in_pane,
         };
 
         // If loading, show header with loading message
@@ -457,14 +458,12 @@ impl PlaylistsPage {
         // Capture values needed in closure
         let playlists = data.playlists; // Borrow slice to extend lifetime
         let playlist_artwork = data.playlist_artwork;
-        let playlist_collage_artwork = data.playlist_collage_artwork;
         let album_art = data.album_art;
         let playlist_custom_art = data.playlist_custom_art;
         let open_menu_for_rows = data.overlay.open_menu;
 
         // Build flattened list (playlists + injected tracks when expanded)
         let flattened = self.expansion.build_flattened_list(playlists, |p| &p.id);
-        let center_index = self.common.get_center_item_index(flattened.len());
 
         // Render slot list using generic component with item renderer closure
         let slot_list_content = slot_list_view_with_scroll(
@@ -530,18 +529,61 @@ impl PlaylistsPage {
         use crate::widgets::slot_list::slot_list_background_container;
         let slot_list_content = slot_list_background_container(slot_list_content);
 
-        // Build artwork column — show parent playlist art even when on a child track
-        let centered_playlist = center_index.and_then(|idx| match flattened.get(idx) {
-            Some(SlotListEntry::Parent(playlist)) => Some(*playlist),
-            Some(SlotListEntry::Child(_, parent_id)) => {
-                playlists.iter().find(|p| p.id == **parent_id)
-            }
-            None => None,
+        // The artwork column, unless the pane layout's Browsing Art pane draws
+        // this panel in the view's place.
+        let artwork_content = data.chrome.show_artwork.then(|| {
+            let (menu_open, menu_position, on_menu_change) =
+                crate::widgets::context_menu::artwork_panel_open_state(
+                    crate::View::Playlists,
+                    data.overlay.open_menu,
+                    PlaylistsMessage::SetOpenMenu,
+                );
+            self.artwork_panel(
+                &data,
+                crate::widgets::base_slot_list_layout::PanelShape::FollowColumnMode,
+            )
+            .with_menu(menu_open, menu_position, on_menu_change)
         });
+
+        crate::widgets::base_slot_list_layout::base_slot_list_layout_with_handle(
+            &layout_config,
+            header,
+            slot_list_content,
+            artwork_content,
+            Some(PlaylistsMessage::ArtworkColumnDrag),
+            Some(PlaylistsMessage::ArtworkColumnVerticalDrag),
+        )
+    }
+
+    /// The view's artwork panel: the centred playlist's custom cover or
+    /// collage (the parent playlist's under an expanded track), the text
+    /// overlay and the panel's menu. Drawn in the view's own artwork column
+    /// ([`PanelShape::FollowColumnMode`]) and, with the pane layout's
+    /// Browsing Art pane on screen, in that pane instead, at the pane's shape (a
+    /// collage stays a square in both).
+    pub(crate) fn artwork_panel<'a>(
+        &'a self,
+        data: &PlaylistsViewData<'a>,
+        shape: crate::widgets::base_slot_list_layout::PanelShape,
+    ) -> crate::widgets::base_slot_list_layout::ArtworkPanelParts<'a, PlaylistsMessage> {
+        let playlists = data.playlists;
+        let playlist_artwork = data.playlist_artwork;
+        // The parent playlist's art even when a child track is centred. No
+        // panel content while the list says "Loading...".
+        let centered_playlist = (!data.loading)
+            .then(|| {
+                self.expansion
+                    .resolve_center(playlists, &self.common, |p| &p.id)
+            })
+            .flatten()
+            .and_then(|entry| match entry {
+                SlotListEntry::Parent(playlist) => Some(playlist),
+                SlotListEntry::Child(_, parent_id) => playlists.iter().find(|p| p.id == parent_id),
+            });
         let playlist_id = centered_playlist.map(|p| p.id.clone()).unwrap_or_default();
 
         // Get collage handles for centered playlist (borrow, don't clone)
-        let collage_handles = playlist_collage_artwork.get(&playlist_id);
+        let collage_handles = data.playlist_collage_artwork.get(&playlist_id);
 
         // Show single full-res when 0-1 albums, collage when 2+ albums
         let album_count = centered_playlist.map_or(0, |p| p.artwork_album_ids.len());
@@ -609,7 +651,7 @@ impl PlaylistsPage {
             });
 
         use crate::widgets::base_slot_list_layout::{
-            collage_artwork_panel_with_pill, single_artwork_panel_with_pill,
+            collage_artwork_panel_pilled, single_artwork_panel_pilled,
         };
 
         // Panel right-click menu: Set/Reset custom artwork for the CENTERED
@@ -630,12 +672,6 @@ impl PlaylistsPage {
                 entries
             })
             .unwrap_or_default();
-        let (panel_menu_open, panel_menu_position, on_panel_menu_change) =
-            crate::widgets::context_menu::artwork_panel_open_state(
-                crate::View::Playlists,
-                data.overlay.open_menu,
-                PlaylistsMessage::SetOpenMenu,
-            );
 
         // A user-uploaded custom cover wins over the collage/quad branches:
         // one single-image panel at large size, with the 80px mini as an
@@ -650,62 +686,37 @@ impl PlaylistsPage {
                     .or_else(|| data.playlist_custom_art.get(&p.id))
             });
 
-        let artwork_content = if custom_panel_handle.is_some() {
-            Some(single_artwork_panel_with_pill::<PlaylistsMessage>(
+        let panel = if custom_panel_handle.is_some() {
+            single_artwork_panel_pilled::<PlaylistsMessage>(
                 custom_panel_handle,
+                shape,
                 pill_content,
-                panel_menu_entries,
-                panel_menu_open,
-                panel_menu_position,
-                on_panel_menu_change,
-            ))
+            )
         } else if album_count <= 1 {
             // Show single artwork full-size (use collage[0] if available, else mini)
             let handle = collage_handles
                 .and_then(|v| v.first())
                 .or_else(|| playlist_artwork.get(&playlist_id));
-            Some(single_artwork_panel_with_pill::<PlaylistsMessage>(
-                handle,
-                pill_content,
-                panel_menu_entries,
-                panel_menu_open,
-                panel_menu_position,
-                on_panel_menu_change,
-            ))
+            single_artwork_panel_pilled::<PlaylistsMessage>(handle, shape, pill_content)
         } else if let Some(handles) = collage_handles.filter(|v| !v.is_empty()) {
             // Render 3x3 collage grid (2+ albums)
-            Some(collage_artwork_panel_with_pill::<PlaylistsMessage>(
-                handles,
-                pill_content,
-                panel_menu_entries,
-                panel_menu_open,
-                panel_menu_position,
-                on_panel_menu_change,
-            ))
+            collage_artwork_panel_pilled::<PlaylistsMessage>(handles, pill_content)
         } else {
             // Multi-album playlist with no collage cached — fall back to
             // the slot-list mini at single-image size. Lets the panel
             // track the centered slot during a roulette spin's fast
             // cruise where the 9-tile fetch can't keep up with offset
             // changes.
-            Some(single_artwork_panel_with_pill::<PlaylistsMessage>(
+            single_artwork_panel_pilled::<PlaylistsMessage>(
                 playlist_artwork.get(&playlist_id),
+                shape,
                 pill_content,
-                panel_menu_entries,
-                panel_menu_open,
-                panel_menu_position,
-                on_panel_menu_change,
-            ))
+            )
         };
-
-        crate::widgets::base_slot_list_layout::base_slot_list_layout_with_handle(
-            &layout_config,
-            header,
-            slot_list_content,
-            artwork_content,
-            Some(PlaylistsMessage::ArtworkColumnDrag),
-            Some(PlaylistsMessage::ArtworkColumnVerticalDrag),
-        )
+        crate::widgets::base_slot_list_layout::ArtworkPanelParts {
+            panel,
+            menu: panel_menu_entries,
+        }
     }
 
     /// Render a parent playlist row in the slot list

@@ -20,7 +20,7 @@ use nokkvi_data::{
 };
 
 use crate::{
-    Nokkvi, View,
+    Nokkvi,
     app_message::{LyricsLoaderMessage, Message},
 };
 
@@ -67,11 +67,21 @@ impl Nokkvi {
         self.lyrics_kick_if_unresolved()
     }
 
-    /// Whether a lyrics surface is on screen: the Queue view's cover or
-    /// Theater Mode's panel. Resolves, next-track prefetch and the backdrop
-    /// blur run only while one is, so no network work happens off-surface.
+    /// Whether a lyrics surface is on screen: the Queue view's artwork
+    /// panel, Theater Mode's panel, or the pane layout's Lyrics panel, Now
+    /// Playing, or its Browsing Art pane while that shows the playing song
+    /// (a cover pane only while it has not left the lyrics off).
+    /// Resolves, next-track prefetch and the backdrop blur run only while
+    /// one is, so no network work happens off-surface. A queue that draws
+    /// no artwork panel (in a pane beside other panes) is no surface, and
+    /// neither is a Browsing Art pane following a library view: the sheet is
+    /// asked for when the pane goes back to the playing song
+    /// (`Nokkvi::artwork_subject_changed_task`).
     pub(crate) fn lyrics_surface_visible(&self) -> bool {
-        self.current_view == View::Queue || self.theater.active
+        // With the panes up, the one panel that draws them
+        // (`lyrics_host`): the Lyrics panel, or a cover pane that has not
+        // left them off.
+        self.queue_artwork_on_screen() || self.theater.active || self.lyrics_host().is_some()
     }
 
     /// Whether the lyrics layer belongs on the now-playing cover for the
@@ -79,12 +89,12 @@ impl Nokkvi {
     /// lyrics are known to exist (or Toggle Lyrics said so for this song).
     /// Also the player-bar button's lit state.
     pub(crate) fn lyrics_layer_wanted(&self) -> bool {
-        self.lyrics_shown_for(self.scrobble.current_song_id.as_deref())
+        self.lyrics_shown_for(self.queue_song_id())
     }
 
     /// The layer verdict for `song_id` under the current mode. Mid song change
-    /// `current_song_id` already names the next song, so the outgoing sheet
-    /// is judged by the song it was matched to.
+    /// the queue's song is already the next one, so the outgoing sheet is
+    /// judged by the song it was matched to.
     fn lyrics_shown_for(&self, song_id: Option<&str>) -> bool {
         match self.settings.lyrics_mode {
             LyricsMode::Off => false,
@@ -104,7 +114,7 @@ impl Nokkvi {
     pub(crate) fn toggle_lyrics(&mut self) -> Task<Message> {
         let mode = match self.settings.lyrics_mode {
             LyricsMode::Auto => {
-                if let Some(song_id) = self.scrobble.current_song_id.clone() {
+                if let Some(song_id) = self.queue_song_id().map(str::to_owned) {
                     let show = !self.lyrics_layer_wanted();
                     self.lyrics.auto_override = Some(crate::state::AutoOverride { song_id, show });
                 }
@@ -145,7 +155,7 @@ impl Nokkvi {
         if self.settings.lyrics_mode.is_active()
             && self.lyrics_surface_visible()
             && self.active_playback.is_queue()
-            && let Some(current) = self.scrobble.current_song_id.clone()
+            && let Some(current) = self.queue_song_id().map(str::to_owned)
             && (self.lyrics.matched_song_id.as_deref() != Some(current.as_str())
                 || self.lyrics.doc.lines.is_empty())
         {
@@ -266,7 +276,7 @@ impl Nokkvi {
         {
             return Task::none();
         }
-        let Some(current_id) = self.scrobble.current_song_id.clone() else {
+        let Some(current_id) = self.queue_song_id().map(str::to_owned) else {
             return Task::none();
         };
         let index = self.lyrics.index.clone();
@@ -344,7 +354,7 @@ impl Nokkvi {
             LyricsLoaderMessage::DebounceElapsed { song_id, epoch } => {
                 if self.settings.lyrics_mode.is_active()
                     && self.lyrics.load_epoch.accepts(epoch)
-                    && self.scrobble.current_song_id.as_deref() == Some(song_id.as_str())
+                    && self.queue_song_id() == Some(song_id.as_str())
                 {
                     self.dispatch_lyrics_resolve(song_id)
                 } else {
@@ -359,7 +369,7 @@ impl Nokkvi {
                 // Apply iff this resolve is still for the current track AND no
                 // clear/promote superseded it while it was in flight.
                 if self.lyrics.load_epoch.accepts(epoch)
-                    && self.scrobble.current_song_id.as_deref() == Some(song_id.as_str())
+                    && self.queue_song_id() == Some(song_id.as_str())
                 {
                     // An EMPTY doc is the no-match: record the identity (so
                     // nothing re-fires for this track) with an empty doc, which
@@ -404,9 +414,7 @@ impl Nokkvi {
                 // that isn't already current (a late prefetch for the
                 // now-playing track is useless — the cold path already handled
                 // it). An empty doc is a no-match and never parks.
-                if doc.is_renderable()
-                    && self.scrobble.current_song_id.as_deref() != Some(song_id.as_str())
-                {
+                if doc.is_renderable() && self.queue_song_id() != Some(song_id.as_str()) {
                     self.lyrics.pending_next = Some((song_id, *doc));
                 }
                 Task::none()

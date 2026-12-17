@@ -20,8 +20,8 @@ use crate::{
     define_settings,
     types::{
         player_settings::{
-            ArtworkResolution, EnterBehavior, LibraryPageSize, SEEK_STEP_DEFAULT_SECS,
-            SEEK_STEP_MAX_SECS, SEEK_STEP_MIN_SECS, TrackArtwork, VerboseConfig,
+            ArtworkResolution, EnterBehavior, LibraryPageSize, SEEK_STEP_MAX_SECS,
+            SEEK_STEP_MIN_SECS, TrackArtwork, VerboseConfig,
         },
         setting_def::Tab,
         settings_data::GeneralSettingsData,
@@ -41,6 +41,9 @@ define_settings! {
     apply_fn: apply_toml_general_tab,
     dump_fn: dump_general_tab_player_settings,
     write_fn: write_general_tab_toml,
+    shipped: crate::types::settings_data::GeneralSettingsData::from_live(
+        &crate::services::settings_tables::shipped_live_settings(),
+    ),
     settings: [
         StableViewport {
             key: "general.stable_viewport",
@@ -53,7 +56,6 @@ define_settings! {
                 label: "Stable Viewport",
                 category: "Mouse Behavior",
                 subtitle: Some("Click highlights in-place without scrolling"),
-                default: true,
                 read_field: |d| d.stable_viewport,
             },
         },
@@ -68,7 +70,6 @@ define_settings! {
                 label: "Smooth Trackpad Scroll",
                 category: "Mouse Behavior",
                 subtitle: Some("Trackpad scrolling glides by pixels and settles onto the row grid"),
-                default: true,
                 read_field: |d| d.smooth_trackpad_scroll,
             },
         },
@@ -83,7 +84,6 @@ define_settings! {
                 label: "Start View",
                 category: "Application",
                 subtitle: Some("View shown after login"),
-                default: "Harbour",
                 options: &[
                     "Queue",
                     "Albums",
@@ -104,12 +104,11 @@ define_settings! {
             read: |src, out| out.enter_behavior = src.enter_behavior,
             write: |ps, ts| ts.enter_behavior = ps.enter_behavior,
             ui_meta: {
-                label: "Enter Behavior",
+                label: "Enter / Click Behavior",
                 category: "Application",
                 subtitle: Some(
-                    "Action when pressing Enter on items (all views except Queue)",
+                    "What Enter or a click on the highlighted row does in the library views (not the Queue). Play All and Play Single replace the queue: Play All queues the whole Songs list and starts at that song, Play Single queues that song alone. Append & Play keeps the queue, adds the item and plays it.",
                 ),
-                default: "Play All",
                 options: EnterBehavior::LABELS,
                 read_field: |d| d.enter_behavior.as_ref(),
             },
@@ -127,7 +126,6 @@ define_settings! {
                 subtitle: Some(
                     "On: Enter/click opens a Harbour shelf to browse its picks · Off: plays it in one press",
                 ),
-                default: false,
                 read_field: |d| d.harbour_expandable_shelves,
             },
         },
@@ -144,7 +142,6 @@ define_settings! {
                 subtitle: Some(
                     "On: Enter/click plays the collection in a fresh random order · Off: plays in list order",
                 ),
-                default: false,
                 read_field: |d| d.enter_shuffle,
             },
         },
@@ -161,7 +158,6 @@ define_settings! {
                 subtitle: Some(
                     "Seconds the Seek Backward / Seek Forward keys jump. 1s = fine nudge, 60s = leap through a long mix.",
                 ),
-                default: i64::from(SEEK_STEP_DEFAULT_SECS),
                 min: i64::from(SEEK_STEP_MIN_SECS),
                 max: i64::from(SEEK_STEP_MAX_SECS),
                 step: 1_i64,
@@ -182,7 +178,6 @@ define_settings! {
                 subtitle: Some(
                     "Items fetched per API request · larger = fewer loads, more memory",
                 ),
-                default: "Default (500)",
                 options: LibraryPageSize::LABELS,
                 read_field: |d| d.library_page_size.as_ref(),
             },
@@ -198,7 +193,6 @@ define_settings! {
                 label: "Suppress Library Refresh Toasts",
                 category: "Application",
                 subtitle: Some("Hide the notification shown when the server reports a library refresh"),
-                default: false,
                 read_field: |d| d.suppress_library_refresh_toasts,
             },
         },
@@ -213,7 +207,6 @@ define_settings! {
                 label: "Auto-Follow Playing Track",
                 category: "Mouse Behavior",
                 subtitle: Some("Scroll to current track on track changes"),
-                default: true,
                 read_field: |d| d.auto_follow_playing,
             },
         },
@@ -231,7 +224,6 @@ define_settings! {
                     "Register a system tray icon · requires a status bar with tray support \
                      (e.g. waybar with the `tray` module on Hyprland)",
                 ),
-                default: false,
                 read_field: |d| d.show_tray_icon,
             },
         },
@@ -249,7 +241,6 @@ define_settings! {
                     "X button hides the window into the tray instead of quitting · \
                      requires Show Tray Icon",
                 ),
-                default: false,
                 read_field: |d| d.close_to_tray,
             },
         },
@@ -295,7 +286,6 @@ define_settings! {
                     "Path to music on this machine for 'Open in File Manager' · \
                      press Enter to edit",
                 ),
-                default: "",
                 read_field: |d| d.local_music_path.as_ref(),
             },
         },
@@ -314,7 +304,6 @@ define_settings! {
                     "Only show artists that have explicitly released albums, \
                      hiding compilation/guest artists",
                 ),
-                default: true,
                 read_field: |d| d.show_album_artists_only,
             },
         },
@@ -335,7 +324,6 @@ define_settings! {
                      Sends the artist's MusicBrainz id to listenbrainz.org. Off sends \
                      nothing there.",
                 ),
-                default: true,
                 read_field: |d| d.similar_artists_online,
             },
         },
@@ -356,7 +344,6 @@ define_settings! {
                      the artist's name to api.deezer.com, with no account or key. Off \
                      sends nothing there.",
                 ),
-                default: true,
                 read_field: |d| d.similar_artists_deezer,
             },
         },
@@ -375,7 +362,6 @@ define_settings! {
                      Live, Compilations, Appears On and more) that play or fold their \
                      section · Off: one list, newest first",
                 ),
-                default: true,
                 read_field: |d| d.group_artist_albums,
             },
         },
@@ -397,7 +383,6 @@ define_settings! {
                 subtitle: Some(
                     "Panel image quality · higher = sharper on HiDPI, larger cache",
                 ),
-                default: "Default (1000px)",
                 options: ArtworkResolution::LABELS,
                 read_field: |d| d.artwork_resolution.as_ref(),
             },
@@ -417,7 +402,6 @@ define_settings! {
                      Cover: the album's. Track's Own Cover: the art in each file, else the \
                      album's; fetched once per track.",
                 ),
-                default: "Album Cover",
                 options: TrackArtwork::LABELS,
                 read_field: |d| d.track_artwork.as_ref(),
             },
@@ -444,7 +428,6 @@ define_settings! {
                      Off: only changed settings, with comments · \
                      Clean: only changed settings, no comments",
                 ),
-                default: "Clean",
                 // A verbosity gradient, not default-first: see the enum.
                 options: VerboseConfig::LABELS,
                 read_field: |d| d.verbose_config.as_ref(),

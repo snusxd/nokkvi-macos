@@ -99,7 +99,6 @@ pub struct ArtistsViewData<'a> {
     /// shared with `resync_slot_counts` so the stored `slot_count` equals the
     /// rendered one. `window_width` / `window_height` above carry its pane size.
     pub chrome: crate::widgets::slot_list::SlotListChrome,
-    pub scale_factor: f32,
     pub modifiers: iced::keyboard::Modifiers,
     pub total_artist_count: usize,
     pub loading: bool,
@@ -181,49 +180,22 @@ pub enum ArtistsMessage {
 #[derive(Debug, Clone)]
 pub enum ArtistsAction {
     PlayArtist(String, bool), // (artist_id, force_shuffle) - replace queue and play
-    /// Context-menu Shuffle Play: replace the queue with the clicked row, or
-    /// the selection it belongs to, and play it shuffled once (`true`).
-    PlayBatch(nokkvi_data::types::batch::BatchPayload, bool),
     /// Enter / Ctrl+Enter on a multi-selection: play it (`true` shuffles once,
     /// `false` honors `enter_shuffle`), or add it to the queue from the split
     /// view's library pane, like Enter on one row there.
     PlaySelection(nokkvi_data::types::batch::BatchPayload, bool),
-    AddBatchToQueue(nokkvi_data::types::batch::BatchPayload),
+    /// A row menu's entry, or Shift+A (`views::row_menu`).
+    Row(crate::views::RowAction),
+    /// Search, sort, refresh, Center on Playing and the link jumps
+    /// (`views::CommonViewAction`).
+    Common(crate::views::CommonViewAction),
     PlayAlbum(String, bool), // (album_id, force_shuffle) - play child album
-    StarArtist(String),      // artist_id - star the artist
-    UnstarArtist(String),    // artist_id - unstar the artist
     /// Set absolute rating on item (item_id, kind, rating)
     SetRating(String, ItemKind, usize),
     /// Star/unstar item by click (item_id, kind, new_starred)
     ToggleStar(String, ItemKind, bool),
     /// Expand artist inline — root should load albums (artist_id)
     ExpandArtist(String),
-    /// Switch to Albums view and prime the named album for inline expansion.
-    /// Carries the album id so the root can route to top vs browsing pane.
-    NavigateAndExpandAlbum(String),
-    /// Find and expand another artist of this view (a similar-artist chip).
-    /// Routed by `handle_common_view_action`, which picks the pane.
-    NavigateAndExpandArtist(String),
-    LoadPage(usize),       // offset - trigger fetch of next page
-    SearchChanged(String), // trigger reload
-    SortModeChanged(crate::widgets::view_header::SortMode), // trigger reload
-    SortOrderChanged(bool), // trigger reload
-    RefreshViewData,       // trigger reload
-    PlayNextBatch(nokkvi_data::types::batch::BatchPayload), // artist_id or album_id - insert after currently playing
-    AddBatchToPlaylist(nokkvi_data::types::batch::BatchPayload),
-    /// Add the resolved selection to the Trawl crate as labeled seeds.
-    AddBatchToMix(Vec<nokkvi_data::types::trawl::TrawlSeed>),
-    ShowInfo(Box<nokkvi_data::types::info_modal::InfoModalItem>), // Open info modal
-    ShowAlbumInFolder(String), // album_id - fetch a song path and open containing folder
-    ShowSongInFolder(String),  // song path - open containing folder directly
-    FindSimilar(String, String), // (entity_id, seed_name) - open similar tab
-    TopSongs(String, Option<String>), // (artist_name, artist_id) - open similar tab for top songs
-    /// The row's artist, for the Similar Artists modal (a row menu entry).
-    SimilarArtists(crate::views::ArtistRef),
-    /// A mix like the rows a row menu's Instant Mix resolved.
-    InstantMix(crate::app_message::MixRequest),
-    CenterOnPlaying,
-    NavigateAndFilter(crate::View, nokkvi_data::types::filter::LibraryFilter),
     ColumnVisibilityChanged(ArtistsColumn, bool),
     /// Refresh the artists viewport: prefetch mini artwork, fetch the 500px
     /// artwork for the new center artist, and chain a page-fetch if the
@@ -236,12 +208,6 @@ pub enum ArtistsAction {
     LoadLargeArtwork,
     None,
 }
-
-super::impl_has_common_action!(ArtistsAction {
-    NavigateAndExpandAlbum,
-    NavigateAndExpandArtist,
-    SimilarArtists,
-});
 
 impl Default for ArtistsPage {
     fn default() -> Self {

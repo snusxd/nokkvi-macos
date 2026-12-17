@@ -50,6 +50,38 @@ pub struct GeneralSettingsData {
     pub close_to_tray: bool,
 }
 
+impl GeneralSettingsData {
+    /// The rows' values for `live`. The two login mirrors (`server_url`,
+    /// `username`) are not settings and stay empty: the app fills them from
+    /// the login form.
+    pub fn from_live(live: &crate::types::player_settings::LivePlayerSettings) -> Self {
+        Self {
+            server_url: Cow::Borrowed(""),
+            username: Cow::Borrowed(""),
+            start_view: live.start_view.clone().into(),
+            stable_viewport: live.stable_viewport,
+            smooth_trackpad_scroll: live.smooth_trackpad_scroll,
+            auto_follow_playing: live.auto_follow_playing,
+            enter_behavior: live.enter_behavior.as_label().into(),
+            enter_shuffle: live.enter_shuffle,
+            harbour_expandable_shelves: live.harbour_expandable_shelves,
+            seek_step_secs: i64::from(live.seek_step_secs),
+            local_music_path: live.local_music_path.clone().into(),
+            verbose_config: live.verbose_config.as_label().into(),
+            library_page_size: live.library_page_size.as_label().into(),
+            artwork_resolution: live.artwork_resolution.as_label().into(),
+            track_artwork: live.track_artwork.as_label().into(),
+            show_album_artists_only: live.show_album_artists_only,
+            similar_artists_online: live.similar_artists_online,
+            similar_artists_deezer: live.similar_artists_deezer,
+            group_artist_albums: live.group_artist_albums,
+            suppress_library_refresh_toasts: live.suppress_library_refresh_toasts,
+            show_tray_icon: live.show_tray_icon,
+            close_to_tray: live.close_to_tray,
+        }
+    }
+}
+
 impl Default for GeneralSettingsData {
     fn default() -> Self {
         Self {
@@ -91,15 +123,43 @@ pub struct InterfaceSettingsData {
     pub autohide_toolbar_height: i64,
     pub autohide_toolbar_grip: bool,
     pub autohide_collapsed_appearance: Cow<'static, str>,
+    pub toolbar_style: Cow<'static, str>,
     pub mini_player_show_volume: bool,
     pub mini_player_show_modes: bool,
     pub mini_player_show_artwork: bool,
     /// Seek bar style label for the normal bar (Classic / Line / Capsule / Cells / Waveform).
     pub seekbar_style: Cow<'static, str>,
+    /// Player Bar Style label (Standard / Mini Player).
+    pub player_bar_style: Cow<'static, str>,
     /// Seek bar style label for the mini player.
     pub mini_player_seekbar_style: Cow<'static, str>,
     pub slot_text_links: bool,
     pub number_keys_follow_tab_order: bool,
+    /// The nav tabs' order as saved (tab keys; empty = the built-in order):
+    /// the Visible Tabs row lists its badges in it.
+    pub nav_tab_order: Vec<String>,
+    /// The nav items the bars leave out (tab keys, `harbour`, `libraries`):
+    /// the badges that read off in Visible Tabs / Visible Buttons.
+    pub nav_hidden_items: Vec<String>,
+    /// The player bar's mode buttons kept in its overflow menu only (mode
+    /// keys): the badges that read off in the two Mode Buttons rows.
+    pub player_bar_menu_modes: Vec<String>,
+    /// Show Active Mode Buttons toggle.
+    pub player_bar_show_active_modes: bool,
+    /// Over the Cover toggle.
+    pub player_bar_over_cover: bool,
+    /// Over the Cover Style label (Card / Bar).
+    pub player_bar_over_cover_style: Cow<'static, str>,
+    /// Card Surface label (Tinted / Theme).
+    pub player_bar_card_surface: Cow<'static, str>,
+    /// Card Position label (Top / Middle / Bottom).
+    pub player_bar_card_position: Cow<'static, str>,
+    /// Over the Cover's Auto-Hide toggle.
+    pub player_bar_over_cover_auto_hide: bool,
+    /// Lock Pane Sizes toggle.
+    pub lock_pane_sizes: bool,
+    /// App Menu Button at End toggle.
+    pub nav_menu_at_end: bool,
     /// Scrollbar visibility label (On hover / Always / Hidden).
     pub scrollbar_visibility: Cow<'static, str>,
     /// Icon set label (Lucide / Phosphor).
@@ -129,6 +189,12 @@ pub struct InterfaceSettingsData {
     pub artwork_column_stretch_fit: Cow<'static, str>,
     /// Cover Art label (Show / Hide in Theater Mode / Hide everywhere).
     pub artwork_cover: Cow<'static, str>,
+    /// Cover Pane Fit label (Native / Crop to Fill / Stretch).
+    pub cover_pane_fit: Cow<'static, str>,
+    /// Theater Cover Fit label (Native / Crop to Fill / Stretch).
+    pub theater_cover_fit: Cow<'static, str>,
+    /// Extend Cover Edges toggle.
+    pub cover_extend_edges: bool,
     /// Theater Controls label (Auto-hide / Always shown / Always hidden).
     pub theater_controls: Cow<'static, str>,
     /// Theater Fills the Screen toggle.
@@ -139,6 +205,8 @@ pub struct InterfaceSettingsData {
     pub artwork_auto_max_pct: f64,
     /// Always-Vertical artwork height as a fraction of window height (0.10..=0.80).
     pub artwork_vertical_height_pct: f64,
+    /// Interface Scale factor (0.5..=2.0), settled (`settle_ui_scale`).
+    pub ui_scale: f64,
 }
 
 impl InterfaceSettingsData {
@@ -157,13 +225,26 @@ impl InterfaceSettingsData {
             autohide_toolbar_height: i64::from(live.autohide_toolbar_height),
             autohide_toolbar_grip: live.autohide_toolbar_grip,
             autohide_collapsed_appearance: live.autohide_collapsed_appearance.as_label().into(),
+            toolbar_style: live.toolbar_style.as_label().into(),
             mini_player_show_volume: live.mini_player_show_volume,
             mini_player_show_modes: live.mini_player_show_modes,
             mini_player_show_artwork: live.mini_player_show_artwork,
             seekbar_style: live.seekbar_style.as_label().into(),
+            player_bar_style: live.player_bar_style.as_label().into(),
             mini_player_seekbar_style: live.mini_player_seekbar_style.as_label().into(),
             slot_text_links: live.slot_text_links,
             number_keys_follow_tab_order: live.number_keys_follow_tab_order,
+            nav_tab_order: live.nav_tab_order.clone(),
+            nav_hidden_items: live.nav_hidden_items.clone(),
+            player_bar_menu_modes: live.player_bar_menu_modes.clone(),
+            player_bar_show_active_modes: live.player_bar_show_active_modes,
+            player_bar_over_cover: live.player_bar_over_cover,
+            player_bar_over_cover_style: live.player_bar_over_cover_style.as_label().into(),
+            player_bar_card_surface: live.player_bar_card_surface.as_label().into(),
+            player_bar_card_position: live.player_bar_card_position.as_label().into(),
+            player_bar_over_cover_auto_hide: live.player_bar_over_cover_auto_hide,
+            lock_pane_sizes: live.lock_pane_sizes,
+            nav_menu_at_end: live.nav_menu_at_end,
             scrollbar_visibility: live.scrollbar_visibility.as_label().into(),
             icon_set: live.icon_set.as_label().into(),
             font_size_px: i64::from(live.font_size_px),
@@ -185,11 +266,17 @@ impl InterfaceSettingsData {
             artwork_column_mode: live.artwork_column_mode.as_label().into(),
             artwork_column_stretch_fit: live.artwork_column_stretch_fit.as_label().into(),
             artwork_cover: live.artwork_cover.as_label().into(),
+            cover_pane_fit: live.cover_pane_fit.as_label().into(),
+            theater_cover_fit: live.theater_cover_fit.as_label().into(),
+            cover_extend_edges: live.cover_extend_edges,
             theater_controls: live.theater_controls.as_label().into(),
             theater_window_fullscreen: live.theater_window_fullscreen,
             cover_beat_strength: live.cover_beat_strength.as_label().into(),
             artwork_auto_max_pct: f64::from(live.artwork_auto_max_pct),
             artwork_vertical_height_pct: f64::from(live.artwork_vertical_height_pct),
+            ui_scale: f64::from(crate::types::player_settings::settle_ui_scale(
+                live.ui_scale,
+            )),
         }
     }
 }
@@ -206,13 +293,26 @@ impl Default for InterfaceSettingsData {
             autohide_toolbar_height: 6,
             autohide_toolbar_grip: true,
             autohide_collapsed_appearance: Cow::Borrowed("test-default"),
+            toolbar_style: Cow::Borrowed("test-default"),
             mini_player_show_volume: true,
             mini_player_show_modes: true,
             mini_player_show_artwork: true,
             seekbar_style: Cow::Borrowed("test-default"),
+            player_bar_style: Cow::Borrowed("test-default"),
             mini_player_seekbar_style: Cow::Borrowed("test-default"),
             slot_text_links: false,
             number_keys_follow_tab_order: false,
+            nav_tab_order: Vec::new(),
+            nav_hidden_items: Vec::new(),
+            player_bar_menu_modes: Vec::new(),
+            player_bar_show_active_modes: false,
+            player_bar_over_cover: false,
+            player_bar_over_cover_style: Cow::Borrowed("test-default"),
+            player_bar_card_surface: Cow::Borrowed("test-default"),
+            player_bar_card_position: Cow::Borrowed("test-default"),
+            player_bar_over_cover_auto_hide: true,
+            lock_pane_sizes: false,
+            nav_menu_at_end: false,
             scrollbar_visibility: Cow::Borrowed("test-default"),
             icon_set: Cow::Borrowed("test-default"),
             font_size_px: 14,
@@ -234,11 +334,15 @@ impl Default for InterfaceSettingsData {
             artwork_column_mode: Cow::Borrowed("test-default"),
             artwork_column_stretch_fit: Cow::Borrowed("test-default"),
             artwork_cover: Cow::Borrowed("test-default"),
+            cover_pane_fit: Cow::Borrowed("test-default"),
+            theater_cover_fit: Cow::Borrowed("test-default"),
+            cover_extend_edges: true,
             theater_controls: Cow::Borrowed("test-default"),
             theater_window_fullscreen: false,
             cover_beat_strength: Cow::Borrowed("test-default"),
             artwork_auto_max_pct: 0.0,
             artwork_vertical_height_pct: 0.0,
+            ui_scale: 0.0,
         }
     }
 }
@@ -256,8 +360,10 @@ pub struct PlaybackSettingsData {
     pub lyrics_word_highlight: Cow<'static, str>,
     /// Lyrics alignment label ("Left" / "Center" / "Right").
     pub lyrics_alignment: Cow<'static, str>,
-    /// Lyrics text size in px.
-    pub lyrics_font_size_px: i64,
+    /// Lyric text size multiplier (0.5..=2.0; the row shows it as a percent).
+    pub lyrics_text_size: f64,
+    /// Other-lines fade label ("Bright" / "Normal" / "Dim" / "Faint").
+    pub lyrics_other_lines: Cow<'static, str>,
     /// Bit-perfect mode label ("Off" / "Strict" / "Relaxed").
     pub bit_perfect: Cow<'static, str>,
     pub crossfade_duration_secs: i64,
@@ -352,6 +458,71 @@ pub struct PlaybackSettingsData {
     pub server_player_override: Option<crate::types::player_override::PlayerOverride>,
 }
 
+impl PlaybackSettingsData {
+    /// The rows' values for `live`. What is not a setting stays neutral: the
+    /// radio-scrobble credential sources and the Last.fm name (read from redb
+    /// by the app) and the server's player override (asked of the server).
+    pub fn from_live(live: &crate::types::player_settings::LivePlayerSettings) -> Self {
+        use crate::services::radio_scrobble::source::CredSource;
+        Self {
+            crossfade_enabled: live.crossfade_enabled,
+            lyrics_mode: live.lyrics_mode.as_label().into(),
+            lyrics_fetch_online: live.lyrics_fetch_online,
+            lyrics_backdrop_blur: live.lyrics_backdrop_blur.as_label().into(),
+            lyrics_word_highlight: live.lyrics_word_highlight.as_label().into(),
+            lyrics_alignment: live.lyrics_alignment.as_label().into(),
+            lyrics_text_size: f64::from(live.lyrics_text_size),
+            lyrics_other_lines: live.lyrics_other_lines.as_label().into(),
+            bit_perfect: live.bit_perfect.as_label().into(),
+            crossfade_duration_secs: i64::from(live.crossfade_duration_secs),
+            crossfade_curve: live.crossfade_curve.as_label().into(),
+            crossfade_min_track_secs: i64::from(live.crossfade_min_track_secs),
+            crossfade_album_gapless: live.crossfade_album_gapless,
+            smooth_track_starts: live.smooth_track_starts,
+            fade_on_pause: live.fade_on_pause,
+            fade_pause_ms: i64::from(live.fade_pause_ms),
+            fade_on_stop: live.fade_on_stop,
+            fade_stop_ms: i64::from(live.fade_stop_ms),
+            fade_radio_transitions: live.fade_radio_transitions,
+            fade_on_skip: live.fade_on_skip.as_label().into(),
+            fade_skip_secs: i64::from(live.fade_skip_secs),
+            skip_silence: live.skip_silence,
+            crossfade_offset_secs: i64::from(live.crossfade_offset_secs),
+            crossfade_bar_snap: live.crossfade_bar_snap,
+            rewind_on_previous: live.rewind_on_previous,
+            autoplay_enabled: live.autoplay_enabled,
+            stream_format: live.stream_format.as_label().into(),
+            stream_max_bitrate: live.stream_max_bitrate.as_label().into(),
+            volume_normalization: live.volume_normalization.as_label().into(),
+            normalization_level: live.normalization_level.as_label().into(),
+            replay_gain_preamp_db: live.replay_gain_preamp_db.round() as i64,
+            replay_gain_fallback_db: live.replay_gain_fallback_db.round() as i64,
+            replay_gain_fallback_to_agc: live.replay_gain_fallback_to_agc,
+            replay_gain_prevent_clipping: live.replay_gain_prevent_clipping,
+            scrobbling_enabled: live.scrobbling_enabled,
+            scrobble_threshold: f64::from(live.scrobble_threshold),
+            radio_scrobbling_enabled: live.radio_scrobbling_enabled,
+            radio_scrobble_threshold_secs: i64::from(live.radio_scrobble_threshold_secs),
+            radio_now_playing_enabled: live.radio_now_playing_enabled,
+            discord_presence: live.discord_presence,
+            discord_app_id: live.discord_app_id.clone().into(),
+            listenbrainz_source: CredSource::Unset,
+            lastfm_credentials_source: CredSource::Unset,
+            lastfm_username: Cow::Borrowed(""),
+            quick_add_to_playlist: live.quick_add_to_playlist,
+            default_playlist_name: live.default_playlist_name.clone().into(),
+            queue_show_default_playlist: live.queue_show_default_playlist,
+            rating_reminder_enabled: live.rating_reminder_enabled,
+            rating_change_notification_enabled: live.rating_change_notification_enabled,
+            love_change_notification_enabled: live.love_change_notification_enabled,
+            song_change_notification: live.song_change_notification.as_label().into(),
+            rating_reminder_trigger: live.rating_reminder_trigger.as_label().into(),
+            rating_reminder_percent: i64::from(live.rating_reminder_percent),
+            server_player_override: None,
+        }
+    }
+}
+
 impl Default for PlaybackSettingsData {
     fn default() -> Self {
         Self {
@@ -361,7 +532,8 @@ impl Default for PlaybackSettingsData {
             lyrics_backdrop_blur: Cow::Borrowed("test-default"),
             lyrics_word_highlight: Cow::Borrowed("test-default"),
             lyrics_alignment: Cow::Borrowed("test-default"),
-            lyrics_font_size_px: 16,
+            lyrics_text_size: 0.0,
+            lyrics_other_lines: Cow::Borrowed("test-default"),
             bit_perfect: Cow::Borrowed("test-default"),
             crossfade_duration_secs: 0,
             crossfade_curve: Cow::Borrowed("test-default"),
@@ -440,7 +612,7 @@ pub struct VisualizerSettingsData {
     pub bars_bar_spacing: i64,
     pub bars_border_width: i64,
     pub bars_led_bars: bool,
-    pub bars_led_segment_height: i64,
+    pub bars_led_segment_height_percent: f64,
     pub bars_gradient_mode: Cow<'static, str>,
     pub bars_gradient_orientation: Cow<'static, str>,
     pub bars_peak_gradient_mode: Cow<'static, str>,
@@ -522,7 +694,7 @@ impl Default for VisualizerSettingsData {
             bars_bar_spacing: 0,
             bars_border_width: 0,
             bars_led_bars: false,
-            bars_led_segment_height: 0,
+            bars_led_segment_height_percent: 0.0,
             bars_gradient_mode: Cow::Borrowed("test-default"),
             bars_gradient_orientation: Cow::Borrowed("test-default"),
             bars_peak_gradient_mode: Cow::Borrowed("test-default"),
@@ -606,7 +778,7 @@ impl From<&crate::types::visualizer_config::VisualizerConfig> for VisualizerSett
             bars_bar_spacing: c.bars.bar_spacing as i64,
             bars_border_width: c.bars.border_width as i64,
             bars_led_bars: c.bars.led_bars,
-            bars_led_segment_height: c.bars.led_segment_height as i64,
+            bars_led_segment_height_percent: f64::from(c.bars.led_segment_height_percent),
             bars_gradient_mode: Cow::Borrowed(c.bars.gradient_mode.as_wire_str()),
             bars_gradient_orientation: Cow::Borrowed(c.bars.gradient_orientation.as_wire_str()),
             bars_peak_gradient_mode: Cow::Borrowed(c.bars.peak_gradient_mode.as_wire_str()),

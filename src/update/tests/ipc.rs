@@ -39,7 +39,7 @@ fn make_incoming_with_args(
 }
 
 fn drive_with_args(command: &str, args: serde_json::Value) -> IpcResponse {
-    let mut app = test_app();
+    let mut app = home_app();
     let (incoming, rx) = make_incoming_with_args(command, args);
 
     let dispatched = app.update(Message::Ipc(Box::new(incoming)));
@@ -49,10 +49,11 @@ fn drive_with_args(command: &str, args: serde_json::Value) -> IpcResponse {
         .unwrap_or_else(|_| panic!("responder must fire for {command} command"))
 }
 
-/// Drive one verb through the dispatcher and return the response that the
-/// responder receives. Shared by every fire-and-forget verb test.
+/// Drive one verb through the dispatcher, signed in with a window open, and
+/// return the response that the responder receives. Shared by every
+/// fire-and-forget verb test.
 fn drive(command: &str) -> IpcResponse {
-    let mut app = test_app();
+    let mut app = home_app();
     drive_on(&mut app, command)
 }
 
@@ -100,7 +101,7 @@ fn every_verb_carries_a_data_payload_so_success_is_never_silent() {
         "show",
         "accounts",
     ] {
-        let resp = drive(verb);
+        let resp = drive_on(&mut home_app(), verb);
         assert_eq!(resp.request_id, 7, "{verb}: request_id must echo");
         assert!(resp.error.is_none(), "{verb}: should not error");
         let data = resp
@@ -126,9 +127,9 @@ fn async_result_verbs_acknowledge_with_ok_true() {
 
 #[test]
 fn consume_echoes_resulting_state() {
-    // test_app() starts with consume off and a non-radio active_playback, so
+    // The app starts with consume off and a non-radio active_playback, so
     // the toggle flips it on and the response echoes the post-flip value.
-    let resp = drive("consume");
+    let resp = drive_on(&mut home_app(), "consume");
     assert_eq!(resp.data, Some(json!({ "consume": true })));
     assert!(resp.error.is_none());
 }
@@ -151,7 +152,7 @@ fn autoplay_echoes_resulting_state() {
 
 #[test]
 fn shuffle_echoes_resulting_random_state() {
-    let resp = drive("shuffle");
+    let resp = drive_on(&mut home_app(), "shuffle");
     assert_eq!(resp.data, Some(json!({ "random": true })));
     assert!(resp.error.is_none());
 }
@@ -159,7 +160,7 @@ fn shuffle_echoes_resulting_random_state() {
 #[test]
 fn repeat_echoes_resulting_mode_token() {
     // Cycle starts at off → one on the first toggle.
-    let resp = drive("repeat");
+    let resp = drive_on(&mut home_app(), "repeat");
     assert_eq!(resp.data, Some(json!({ "repeat": "one" })));
     assert!(resp.error.is_none());
 }
@@ -231,7 +232,7 @@ fn add_to_queue_names_rows_nothing_rates() {
     // but have no star or rating, and the reply used to read `null` for them.
     use crate::test_helpers::{make_genre, make_playlist, seed_genres};
 
-    let mut app = test_app();
+    let mut app = home_app();
     app.current_view = crate::View::Playlists;
     app.library
         .playlists
@@ -239,13 +240,13 @@ fn add_to_queue_names_rows_nothing_rates() {
     let resp = drive_on(&mut app, "add-to-queue");
     assert_eq!(resp.data, Some(json!({ "added": "Road Trip" })), "playlist");
 
-    let mut app = test_app();
+    let mut app = home_app();
     app.current_view = crate::View::Genres;
     seed_genres(&mut app, vec![make_genre("g1", "Ambient")]);
     let resp = drive_on(&mut app, "add-to-queue");
     assert_eq!(resp.data, Some(json!({ "added": "Ambient" })), "genre");
 
-    let mut app = test_app();
+    let mut app = home_app();
     app.current_view = crate::View::Harbour;
     app.settings.harbour_expandable_shelves = true;
     app.harbour.recently_added = vec![crate::test_helpers::make_album("a1", "Added", "Artist")];
@@ -265,7 +266,7 @@ fn add_to_queue_names_rows_nothing_rates() {
     assert_eq!(resp.data, Some(json!({ "added": "Added" })), "harbour item");
 
     // A one-press shelf (the default) names the shelf, as a Random row does.
-    let mut app = test_app();
+    let mut app = home_app();
     app.current_view = crate::View::Harbour;
     app.harbour.recently_added = vec![crate::test_helpers::make_album("a1", "Added", "Artist")];
     let rows = app.harbour_rows();
@@ -340,7 +341,7 @@ fn selection_names_rows_nothing_rates_with_a_null_kind() {
     // null, but the row still has a name (add-to-queue names it too).
     use crate::test_helpers::{make_genre, make_playlist, seed_genres};
 
-    let mut app = test_app();
+    let mut app = home_app();
     app.current_view = crate::View::Playlists;
     app.library
         .playlists
@@ -359,7 +360,7 @@ fn selection_names_rows_nothing_rates_with_a_null_kind() {
         "playlist"
     );
 
-    let mut app = test_app();
+    let mut app = home_app();
     app.current_view = crate::View::Genres;
     seed_genres(&mut app, vec![make_genre("g1", "Ambient")]);
     let data = drive_on(&mut app, "selection").data.expect("a record");
@@ -371,7 +372,7 @@ fn selection_names_rows_nothing_rates_with_a_null_kind() {
 fn add_to_queue_on_a_list_that_adds_nothing_reports_null() {
     // Radios never enqueue (Shift+A toasts "No item selected"), so `null`
     // is the honest reply there.
-    let mut app = test_app();
+    let mut app = home_app();
     app.current_view = crate::View::Radios;
     app.library.radio_stations = vec![nokkvi_data::types::radio_station::RadioStation {
         id: "r1".into(),
@@ -390,7 +391,7 @@ fn add_to_queue_on_a_list_that_adds_nothing_reports_null() {
 fn remove_from_queue_outside_queue_view_errors() {
     // Queue-gated: the centered item only has meaning in the queue view, so the
     // verb errors (rather than silently no-opping) when run elsewhere.
-    let mut app = test_app();
+    let mut app = home_app();
     app.current_view = crate::View::Albums;
     let (incoming, rx) = make_incoming("remove-from-queue");
 
@@ -406,7 +407,7 @@ fn remove_from_queue_outside_queue_view_errors() {
 fn remove_from_queue_in_empty_queue_reports_null() {
     // In the queue view with nothing centered (empty queue), it reports
     // `{"removed": null}` rather than claiming a removal.
-    let mut app = test_app();
+    let mut app = home_app();
     app.current_view = crate::View::Queue;
     let (incoming, rx) = make_incoming("remove-from-queue");
 
@@ -469,6 +470,8 @@ fn status_returns_a_full_state_snapshot() {
         "autoplay",
         "private",
         "theater",
+        "bar",
+        "bar_host",
         "visualizer",
         "preset",
         "codec",
@@ -479,6 +482,7 @@ fn status_returns_a_full_state_snapshot() {
         "seekable",
         "seek_kind",
         "account",
+        "station",
     ] {
         assert!(
             data.get(key).is_some(),
@@ -490,7 +494,9 @@ fn status_returns_a_full_state_snapshot() {
     assert_eq!(data.get("autoplay"), Some(&json!(false)));
     assert_eq!(data.get("private"), Some(&json!(false)));
     assert_eq!(data.get("theater"), Some(&json!(false)));
-    assert_eq!(data.get("visualizer"), Some(&json!("off")));
+    assert_eq!(data.get("bar"), Some(&json!("docked")));
+    assert_eq!(data.get("bar_host"), Some(&serde_json::Value::Null));
+    assert_eq!(data.get("visualizer"), Some(&json!("bars")));
     assert_eq!(data.get("preset"), Some(&serde_json::Value::Null));
 }
 
@@ -563,7 +569,7 @@ fn theater_is_never_silent_on_a_logged_in_window() {
 
 #[test]
 fn theater_refuses_on_login_screen() {
-    let resp = drive("theater");
+    let resp = drive_on(&mut test_app(), "theater");
     assert!(resp.data.is_none());
     let err = resp.error.expect("login screen refuses theater");
     assert_eq!(err.code, "unavailable");
@@ -936,6 +942,9 @@ fn known_commands_lists_the_documented_phase0_through_phase2_set() {
         "instant-mix",
         "remove-from-queue",
         "switch-view",
+        "layout",
+        "focus-pane",
+        "pane-tab",
         "love",
         "rate",
         // Server queue sync (OpenSubsonic indexBasedQueue)
@@ -952,6 +961,7 @@ fn known_commands_lists_the_documented_phase0_through_phase2_set() {
         "show",
         // Layout
         "theater",
+        "zoom",
         // Visualizer
         "preset",
         // Saved accounts
@@ -992,9 +1002,13 @@ fn cli_args_const_lists_every_arg_taking_verb() {
         ("seek", "position"),
         ("volume", "value"),
         ("switch-view", "view"),
+        ("layout", "layout"),
+        ("focus-pane", "direction"),
+        ("pane-tab", "direction"),
         ("rate", "delta"),
         ("preset", "action"),
         ("switch-account", "account"),
+        ("zoom", "step"),
     ]
     .into_iter()
     .collect();
@@ -1064,7 +1078,7 @@ fn seek_rejects_values_that_are_not_a_finite_number() {
 fn seek_during_radio_returns_unavailable_error_not_a_false_echo() {
     // handle_seek no-ops on radio playback, so the verb must surface an error
     // rather than echo a `{"position": …}` success that never happened.
-    let mut app = test_app();
+    let mut app = home_app();
     app.active_playback = crate::state::ActivePlayback::Radio(crate::state::RadioPlaybackState {
         station: nokkvi_data::types::radio_station::RadioStation {
             id: "r".into(),
@@ -1252,9 +1266,9 @@ fn switch_view_rejects_playlist_editor_name() {
 
 #[test]
 fn love_with_no_playing_track_returns_no_playing_track_error() {
-    // Default test_app() has scrobble.current_song_id = None, so `love`
-    // should bail with a structured error rather than dispatching anything.
-    let resp = drive("love");
+    // A fresh app has scrobble.tracked_song_id = None, so `love` should bail
+    // with a structured error rather than dispatching anything.
+    let resp = drive_on(&mut home_app(), "love");
     let err = resp.error.expect("no playing track → error");
     assert_eq!(err.code, "no_playing_track");
     assert!(err.message.contains("no track"));
@@ -1267,8 +1281,8 @@ fn love_with_playing_track_responds_ok() {
     // never executes (no AppService in test_app), and the optimistic local
     // toggle has nothing to find in the empty queue — both paths are no-ops
     // at the level we're pinning here (IPC responder fires ok with no data).
-    let mut app = test_app();
-    app.scrobble.current_song_id = Some("song-123".into());
+    let mut app = home_app();
+    app.scrobble.tracked_song_id = Some("song-123".into());
     let (incoming, rx) = make_incoming("love");
 
     let dispatched = app.update(Message::Ipc(Box::new(incoming)));
@@ -1286,8 +1300,8 @@ fn love_with_playing_track_responds_ok() {
 fn love_pushes_an_in_window_toast() {
     // IPC curation should surface the same in-window toast the Shift+L hotkey
     // shows, so a `nokkvi love` from a WM keybind gives visible feedback.
-    let mut app = test_app();
-    app.scrobble.current_song_id = Some("song-123".into());
+    let mut app = home_app();
+    app.scrobble.tracked_song_id = Some("song-123".into());
     app.playback.title = "Below The Waterfall Room".into();
     let (incoming, rx) = make_incoming("love");
 
@@ -1309,14 +1323,51 @@ fn love_pushes_an_in_window_toast() {
     assert_eq!(toast.level, nokkvi_data::types::toast::ToastLevel::Success);
 }
 
-/// During radio playback `scrobble.current_song_id` still names the last
+/// A logout keeps `scrobble.tracked_song_id` (the tracker compares against it
+/// after the next login), so the song is still named with nobody logged in.
+/// `love` answered `{"loved":true}` and toasted while nothing was sent.
+#[test]
+fn love_and_rate_after_a_logout_are_refused() {
+    for (verb, args) in [("love", json!({})), ("rate", json!({"delta": "+1"}))] {
+        let mut app = test_app();
+        assert_eq!(app.screen, crate::Screen::Login);
+        app.scrobble.tracked_song_id = Some("last-song".into());
+        app.playback.title = "Last Song".into();
+
+        let (incoming, rx) = make_incoming_with_args(verb, args);
+        drop(app.update(Message::Ipc(Box::new(incoming))));
+        let resp = rx.blocking_recv().expect("responder must fire");
+
+        let err = resp
+            .error
+            .unwrap_or_else(|| panic!("{verb}: answered {:?}", resp.data));
+        assert_eq!(err.code, "unavailable", "{verb}");
+        assert!(
+            app.toast.toasts.is_empty(),
+            "{verb}: {:?}",
+            app.toast.toasts
+        );
+    }
+}
+
+#[test]
+fn the_mode_verbs_before_a_login_are_refused() {
+    for verb in ["shuffle", "repeat", "consume"] {
+        let err = drive_on(&mut test_app(), verb)
+            .error
+            .unwrap_or_else(|| panic!("{verb}: the commit has no backend to go to"));
+        assert_eq!(err.code, "unavailable", "{verb}");
+    }
+}
+
+/// During radio playback `scrobble.tracked_song_id` still names the last
 /// queue song, so `love` and `rate` must refuse instead of starring or rating
 /// a track that isn't the one on air.
 #[test]
 fn love_and_rate_during_radio_return_unavailable() {
     for (verb, args) in [("love", json!({})), ("rate", json!({"delta": "+1"}))] {
-        let mut app = test_app();
-        app.scrobble.current_song_id = Some("last-queue-song".into());
+        let mut app = home_app();
+        app.scrobble.tracked_song_id = Some("last-queue-song".into());
         app.playback.title = "Chillhop Music".into();
         app.active_playback =
             crate::state::ActivePlayback::Radio(crate::state::RadioPlaybackState {
@@ -1351,7 +1402,9 @@ fn love_and_rate_during_radio_return_unavailable() {
 
 #[test]
 fn rate_with_no_playing_track_returns_no_playing_track_error() {
-    let resp = drive_with_args("rate", json!({"delta": "+1"}));
+    let (incoming, rx) = make_incoming_with_args("rate", json!({"delta": "+1"}));
+    drop(home_app().update(Message::Ipc(Box::new(incoming))));
+    let resp = rx.blocking_recv().expect("responder must fire");
     let err = resp.error.expect("no playing track → error");
     assert_eq!(err.code, "no_playing_track");
 }
@@ -1360,8 +1413,8 @@ fn rate_with_no_playing_track_returns_no_playing_track_error() {
 fn rate_missing_arg_returns_invalid_args_error() {
     // Even with a playing track, an absent delta arg should error before
     // reaching the playing-track resolver. (Order: arg check first.)
-    let mut app = test_app();
-    app.scrobble.current_song_id = Some("song-123".into());
+    let mut app = home_app();
+    app.scrobble.tracked_song_id = Some("song-123".into());
     let (incoming, rx) = make_incoming_with_args("rate", json!({}));
 
     let dispatched = app.update(Message::Ipc(Box::new(incoming)));
@@ -1374,8 +1427,8 @@ fn rate_missing_arg_returns_invalid_args_error() {
 }
 
 fn drive_rate_with_song(delta: &str) -> IpcResponse {
-    let mut app = test_app();
-    app.scrobble.current_song_id = Some("song-123".into());
+    let mut app = home_app();
+    app.scrobble.tracked_song_id = Some("song-123".into());
     let (incoming, rx) = make_incoming_with_args("rate", json!({"delta": delta}));
 
     let dispatched = app.update(Message::Ipc(Box::new(incoming)));
@@ -1413,8 +1466,8 @@ fn rate_echoes_resulting_rating() {
 fn rate_pushes_an_in_window_toast() {
     // IPC rating should surface the same in-window toast the rating hotkey
     // shows, so a `nokkvi rate` from a WM keybind gives visible feedback.
-    let mut app = test_app();
-    app.scrobble.current_song_id = Some("song-123".into());
+    let mut app = home_app();
+    app.scrobble.tracked_song_id = Some("song-123".into());
     app.playback.title = "Below The Waterfall Room".into();
     app.playback.artist = "Hello Meteor".into();
     let (incoming, rx) = make_incoming_with_args("rate", json!({"delta": "4"}));
@@ -1482,7 +1535,7 @@ fn queue_sync_verbs_without_capability_return_unsupported() {
 }
 
 fn app_with_queue_sync_capability() -> crate::Nokkvi {
-    let mut app = test_app();
+    let mut app = home_app();
     app.open_subsonic_extensions = Some(std::iter::once("indexBasedQueue".to_string()).collect());
     app
 }
@@ -1721,7 +1774,7 @@ fn preset_answers_report_the_preset_on_screen_like_status() {
 fn seek_on_a_live_transcode_returns_unavailable() {
     // A song the server transcodes on the fly can't seek; the verb says so
     // rather than echo a position the engine will never reach.
-    let mut app = test_app();
+    let mut app = home_app();
     app.playback.seekable = false;
     for raw in ["42", "+10"] {
         let resp = drive_on_with_args(&mut app, "seek", json!({ "position": raw }));
@@ -1745,7 +1798,7 @@ fn a_refused_seek_says_why_in_the_toasts_words() {
             "Can't seek: your server is choosing this song's format",
         ),
     ] {
-        let mut app = test_app();
+        let mut app = home_app();
         app.playback.seekable = false;
         app.playback.stream.requested_transcode = requested_transcode;
 
@@ -1761,7 +1814,7 @@ fn a_refused_seek_says_why_in_the_toasts_words() {
 fn seek_on_a_transcode_the_engine_reopens_is_dispatched() {
     // With `transcodeOffset` the engine seeks a transcode nokkvi asked for
     // by reopening it at an offset, and reports it seekable: the verb seeks.
-    let mut app = test_app();
+    let mut app = home_app();
     app.playback.seekable = true;
     app.playback.live_transcode = true;
     for (raw, key) in [("42", "position"), ("+10", "offset")] {
@@ -1787,7 +1840,7 @@ fn trawl_verbs_follow_the_key_gate() {
 
     use crate::update::{ipc::key_gate_instead, modals::ActiveModal};
 
-    let mut app = test_app();
+    let mut app = home_app();
     let _ = app.handle_trawl_modal(crate::widgets::trawl_modal::TrawlModalMessage::Open);
     assert_eq!(app.top_modal(), Some(ActiveModal::Trawl));
     let verb_twins = [
@@ -1849,7 +1902,7 @@ fn selection_and_the_add_reply_name_the_highlighted_row() {
     };
 
     // A click two rows below the viewport's centre.
-    let mut app = test_app();
+    let mut app = home_app();
     app.current_view = crate::View::Artists;
     app.library.artists.set_from_vec(artists.clone());
     slot(&mut app, SlotListPageMessage::NavigateDown);
@@ -1867,7 +1920,7 @@ fn selection_and_the_add_reply_name_the_highlighted_row() {
 
     // A find-and-expand pin on row 10 (the viewport sits below it, the
     // target in the top slot), walked up two rows by the arrow keys.
-    let mut app = test_app();
+    let mut app = home_app();
     app.current_view = crate::View::Artists;
     app.library.artists.set_from_vec(artists);
     let list = &mut app.artists_page.common.slot_list;
@@ -2119,7 +2172,7 @@ fn switch_state(app: &Nokkvi) -> (crate::Screen, bool, String, String, bool) {
 
 #[test]
 fn accounts_on_a_fresh_app_lists_none() {
-    let resp = drive("accounts");
+    let resp = drive_on(&mut test_app(), "accounts");
 
     assert!(resp.error.is_none());
     assert_eq!(
@@ -2492,4 +2545,104 @@ fn status_names_an_account_in_use_before_the_list_has_it() {
     );
     let data = drive_on(&mut app, "accounts").data.expect("a record");
     assert_eq!(data["current"], json!("new@music.example.com/navidrome"));
+}
+
+// ============================================================================
+// zoom (the Interface Scale)
+// ============================================================================
+
+#[test]
+fn zoom_steps_and_sets_the_interface_scale() {
+    let mut app = home_app();
+
+    let resp = drive_on_with_args(&mut app, "zoom", serde_json::json!({ "step": "in" }));
+    assert!(resp.error.is_none(), "{resp:?}");
+    assert_eq!(resp.data, Some(serde_json::json!({ "scale": 110 })));
+
+    let resp = drive_on_with_args(&mut app, "zoom", serde_json::json!({ "step": "150%" }));
+    assert_eq!(resp.data, Some(serde_json::json!({ "scale": 150 })));
+    assert!((app.settings.ui_scale - 1.5).abs() < 1e-4);
+
+    let resp = drive_on_with_args(&mut app, "zoom", serde_json::json!({ "step": "reset" }));
+    assert_eq!(resp.data, Some(serde_json::json!({ "scale": 100 })));
+}
+
+#[test]
+fn zoom_refuses_a_bad_step_and_the_login_screen() {
+    let mut app = home_app();
+    for bad in ["sideways", "300", "49", ""] {
+        let resp = drive_on_with_args(&mut app, "zoom", serde_json::json!({ "step": bad }));
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code.as_str()),
+            Some("invalid_args"),
+            "{bad:?}: {resp:?}"
+        );
+    }
+    assert!((app.ui_scale() - 1.0).abs() < 1e-4);
+
+    let mut login = test_app();
+    let resp = drive_on_with_args(&mut login, "zoom", serde_json::json!({ "step": "in" }));
+    assert_eq!(
+        resp.error.as_ref().map(|e| e.code.as_str()),
+        Some("unavailable")
+    );
+}
+
+/// A station playing with the stream's ICY artist and title; the tick has put
+/// the station's name in the title and left the artist blank.
+fn app_on_a_station(icy_artist: Option<&str>, icy_title: Option<&str>) -> Nokkvi {
+    let mut app = test_app();
+    app.scrobble.tracked_song_id = Some("q1".into());
+    app.active_playback = crate::state::ActivePlayback::Radio(crate::state::RadioPlaybackState {
+        station: nokkvi_data::types::radio_station::RadioStation {
+            id: "r1".into(),
+            name: "Night FM".into(),
+            stream_url: "http://example.invalid/stream".into(),
+            home_page_url: None,
+            cover_art: None,
+        },
+        icy_artist: icy_artist.map(str::to_owned),
+        icy_title: icy_title.map(str::to_owned),
+        icy_url: None,
+    });
+    app.playback.title = "Night FM".into();
+    app.playback.artist = String::new();
+    app
+}
+
+/// `status` names a station's track as MPRIS does, and the station apart.
+#[test]
+fn status_on_a_station_names_the_streams_track_and_the_station() {
+    let mut app = app_on_a_station(Some("Stream Artist"), Some("Stream Title"));
+
+    let data = drive_on(&mut app, "status").data.expect("data");
+
+    assert_eq!(data.get("title"), Some(&json!("Stream Title")));
+    assert_eq!(data.get("artist"), Some(&json!("Stream Artist")));
+    assert_eq!(data.get("station"), Some(&json!("Night FM")));
+}
+
+#[test]
+fn status_on_a_station_naming_no_track_gives_its_name_as_the_title() {
+    let mut app = app_on_a_station(None, None);
+
+    let data = drive_on(&mut app, "status").data.expect("data");
+
+    assert_eq!(data.get("title"), Some(&json!("Night FM")));
+    assert_eq!(data.get("artist"), Some(&json!("")));
+    assert_eq!(data.get("station"), Some(&json!("Night FM")));
+}
+
+#[test]
+fn status_for_a_queue_song_names_no_station() {
+    let mut app = test_app();
+    app.scrobble.tracked_song_id = Some("q1".into());
+    app.playback.title = "Queued".into();
+    app.playback.artist = "Queue Artist".into();
+
+    let data = drive_on(&mut app, "status").data.expect("data");
+
+    assert_eq!(data.get("title"), Some(&json!("Queued")));
+    assert_eq!(data.get("artist"), Some(&json!("Queue Artist")));
+    assert_eq!(data.get("station"), Some(&serde_json::Value::Null));
 }

@@ -31,8 +31,10 @@ pub(crate) enum NavFocusKey {
 
 /// The nav-highlight meaning of a named key, or `None` for a key it doesn't
 /// own. The bar runs along the arrows that walk it: Left/Right on the top bar,
-/// Up/Down on the sidebar; the arrow toward the list leaves.
-pub(crate) fn nav_focus_key(key: Named, side_nav: bool) -> Option<NavFocusKey> {
+/// Up/Down on the sidebar; the arrow toward the list leaves. `far_edge` says
+/// the pane layout docked the bar on the bottom edge (the top bar) or the
+/// right edge (the sidebar), which turns "toward the list" around.
+pub(crate) fn nav_focus_key(key: Named, side_nav: bool, far_edge: bool) -> Option<NavFocusKey> {
     let (back, forward, toward_list, away) = if side_nav {
         (
             Named::ArrowUp,
@@ -47,6 +49,11 @@ pub(crate) fn nav_focus_key(key: Named, side_nav: bool) -> Option<NavFocusKey> {
             Named::ArrowDown,
             Named::ArrowUp,
         )
+    };
+    let (toward_list, away) = if far_edge {
+        (away, toward_list)
+    } else {
+        (toward_list, away)
     };
     match key {
         k if k == back => Some(NavFocusKey::Move(false)),
@@ -71,6 +78,8 @@ pub(crate) enum EditValueRoute {
 
 /// The nav item that stands for `view`: its tab, the Harbour longship, or the
 /// Queue tab for the views with no item of their own (Settings, the editor).
+/// The bar may not draw it (a hidden tab): [`NavFocus::landing`] then picks
+/// the item the highlight starts on.
 fn nav_focus_for(view: View) -> NavFocus {
     if view == View::Harbour {
         return NavFocus::Harbour;
@@ -157,7 +166,7 @@ impl Nokkvi {
         // before anything below could act on the hidden view (Settings'
         // drill-down, the split view, the search).
         if self.theater.active {
-            return self.exit_theater_animated();
+            return self.exit_theater();
         }
 
         // Settings has its own Escape handling — must be checked before the
@@ -166,6 +175,19 @@ impl Nokkvi {
         // closing the browsing panel instead of exiting settings.
         if self.current_view == View::Settings {
             return Task::done(Message::Settings(views::SettingsMessage::Escape));
+        }
+
+        // The layout editor is a mode over the views: Escape leaves it before
+        // it reaches the focused view's panel, expansion or search.
+        if self.layout.editing {
+            return self.handle_toggle_layout_editor();
+        }
+
+        // The panes are up and none shows the focused view (a layout without
+        // a main pane): there is no list for Escape to back out of, and it
+        // must not clear, collapse or reload one the window does not show.
+        if !self.keyboard_has_list() {
+            return Task::none();
         }
 
         // In playlist edit mode: Escape exits edit mode when search is empty
@@ -184,6 +206,9 @@ impl Nokkvi {
             }
         }
 
+        // A view opened over the panes of a layout without a main pane gives
+        // them back once it has nothing of its own left to back out of.
+        let zoomed = self.main_view_zoomed();
         if let Some(page) = self.current_view_page_mut() {
             // If there's an active multi-selection, Escape clears it first
             if !page.common().slot_list.selected_indices.is_empty() {
@@ -204,6 +229,9 @@ impl Nokkvi {
             page.common_mut().search_input_focused = false;
             if remote && was_typing {
                 return crate::update::components::unfocus_all();
+            }
+            if zoomed {
+                return self.unzoom_main_view();
             }
             if !remote || theme::is_none_nav() {
                 // If search is empty, reload to ensure full list is shown
@@ -232,10 +260,23 @@ impl Nokkvi {
             return Task::none();
         }
         if theme::is_none_nav() {
-            self.toast_info("No navigation bar to highlight: Nav Layout is set to None");
+            // No bar by the setting, or a Navigation pane in a bar's place
+            // (`theme::nav_in_pane`), whose items take no highlight.
+            self.toast_info(if theme::nav_in_pane() {
+                "No navigation bar to highlight: a Navigation pane is in its place"
+            } else {
+                "No navigation bar to highlight: Nav Layout is set to None"
+            });
             return Task::none();
         }
-        self.nav_focus = Some(nav_focus_for(self.current_view));
+        let Some(focus) = nav_focus_for(self.current_view).landing(&self.nav_focus_ring()) else {
+            self.toast_info(
+                "Nothing to highlight: every tab and the Harbour button are hidden \
+                 (Settings → Interface → Navigation)",
+            );
+            return Task::none();
+        };
+        self.nav_focus = Some(focus);
         debug!(" [NAV] Tabs highlighted on {:?}", self.nav_focus);
         self.sfx_engine.play(audio::SfxType::Tab);
         // A focused search field would keep the arrows for its caret.
@@ -267,7 +308,9 @@ impl Nokkvi {
             return None;
         }
         let action = match key {
-            Key::Named(named) => nav_focus_key(*named, theme::is_side_nav()),
+            Key::Named(named) => {
+                nav_focus_key(*named, theme::is_side_nav(), self.nav_on_far_edge())
+            }
             Key::Character(_) | Key::Unidentified => None,
         };
         let Some(action) = action else {
@@ -278,7 +321,7 @@ impl Nokkvi {
         debug!(" [NAV] {key:?} on the highlighted {focus:?}: {action:?}");
         match action {
             NavFocusKey::Move(forward) => {
-                let next = focus.step(forward, &self.nav_tab_order());
+                let next = focus.step(forward, &self.nav_focus_ring());
                 if next != focus {
                     self.sfx_engine.play(audio::SfxType::Tab);
                 }
@@ -424,8 +467,10 @@ impl Nokkvi {
 
         use widgets::view_header::SortMode;
 
-        // Queue uses QueueSortMode (separate enum), handle it explicitly
-        if self.current_view == View::Queue {
+        // Queue uses QueueSortMode (separate enum), handle it explicitly. The
+        // focused list, not `current_view`: beside a focused browsing tab the
+        // queue is only the host view.
+        if self.current_target_view() == Some(View::Queue) {
             self.queue_page.common.search_input_focused = false;
             let target = next_queue_sort_target(
                 self.queue_page.queue_sort_mode,
@@ -442,7 +487,7 @@ impl Nokkvi {
         }
 
         // Standard views: use ViewPage trait dispatch
-        let current_view = self.current_view;
+        let list = self.current_target_view();
         if let Some(page) = self.current_view_page_mut() {
             // INVARIANT: If this handler runs, text_input is NOT focused (it would have consumed arrow keys)
             // Clear stale flag from Escape-unfocused state
@@ -452,7 +497,7 @@ impl Nokkvi {
                 let new_type = SortMode::cycle(current, options, forward);
                 debug!(
                     "🔄 CycleSortMode ({:?}): {:?} -> {:?}",
-                    current_view, current, new_type
+                    list, current, new_type
                 );
                 return if let Some(msg) = page.sort_mode_selected_message(new_type) {
                     Task::done(msg)
@@ -464,33 +509,72 @@ impl Nokkvi {
         Task::none()
     }
 
+    /// Shift+C: centre the playing item in the focused list.
     pub(crate) fn handle_center_on_playing(&mut self) -> Task<Message> {
-        trace!(" CenterOnPlaying hotkey pressed on {:?}", self.current_view);
+        self.center_on_playing_in(self.current_target_view())
+    }
+
+    /// Centre the playing item in `target`'s list: a view, or the Similar tab
+    /// for `None` (`current_target_view`'s terms).
+    pub(crate) fn center_on_playing_in(&mut self, target: Option<View>) -> Task<Message> {
+        trace!(" CenterOnPlaying in {target:?}");
         // Deliberately does NOT reveal the auto-hide toolbar: Shift+C only
         // scrolls the list to centre the playing track — it alters nothing in
         // the toolbar (unlike sort cycle / focus search), so surfacing it is
         // gratuitous. It also avoids stranding the 2.5s reveal window if the
         // user immediately focuses another OS window mid-reveal.
 
-        // Get the current song ID from scrobble state (already tracked)
-        let song_id = match self.scrobble.current_song_id.as_deref() {
-            Some(id) => id,
-            None => {
+        // What plays (`Nokkvi::playing`), except in the Queue view, which
+        // shows the queue's own song while a station plays (its cover, its
+        // playing row), so its Shift+C centres that row.
+        let playing = self.playing();
+        let song = if target == Some(View::Queue) {
+            self.queue_song()
+        } else {
+            playing.song()
+        };
+        let station_id = playing.station().map(|radio| radio.station.id.clone());
+        let Some((song_id, entry_id)) = song.map(|song| (song.song_id.to_owned(), song.entry_id))
+        else {
+            if station_id.is_none() {
                 trace!(" CenterOnPlaying: No current song playing");
                 self.toast_info("No song is currently playing");
                 return Task::none();
             }
+            // A station is in the Radios list only.
+            return match (target, station_id) {
+                (Some(View::Radios), Some(station_id)) => self.center_radios_on(&station_id),
+                _ => Task::none(),
+            };
+        };
+        let playing_song = crate::update::components::PlayingSong {
+            song_id: &song_id,
+            entry_id,
         };
 
-        // Look up the current song in queue for album_id/artist/genre fields
-        let current_queue_song = self.library.queue_songs.iter().find(|s| s.id == song_id);
+        // The queue's row for album_id/artist/genre fields (borrowing the
+        // queue alone: the views below collapse their expansions)
+        let current_queue_song = playing_song
+            .position_in(&self.library.queue_songs)
+            .and_then(|i| self.library.queue_songs.get(i));
 
-        let idx = match self.current_view {
-            View::Queue => {
-                // Use filtered queue since slot list is sized to filtered results
-                let filtered = self.filter_queue_songs();
-                filtered.iter().position(|s| s.id == song_id)
-            }
+        // Similar holds one answer, with nothing more to load: a song that
+        // isn't in it has no row to centre.
+        let Some(view) = target else {
+            let songs = self.similar_songs.as_ref().map_or(&[][..], |s| &s.songs);
+            let total = songs.len();
+            let Some(i) = songs.iter().position(|s| s.id == song_id) else {
+                return Task::none();
+            };
+            self.similar_page.common.clear_multi_selection();
+            self.similar_page.common.handle_set_offset(i, total);
+            return center_dispatch(&self.similar_page, i);
+        };
+
+        let idx = match view {
+            // The rows the Queue shows (the slot list is sized to a search's
+            // matches), by the playing row's rule.
+            View::Queue => playing_song.position_in(&self.filter_queue_songs()),
             View::Albums => {
                 // Collapse any expansion before centering
                 self.albums_page.expansion.clear();
@@ -500,12 +584,14 @@ impl Nokkvi {
             View::Artists => {
                 // Collapse any expansion before centering
                 self.artists_page.expansion.clear();
-                // Match by artist name (queue songs have name, not artist_id)
+                // By the row's artist id, as the find chain below looks for
+                // it: its display name is a credit ("A & B") that names no
+                // artist, and two artists can share a name.
                 current_queue_song.and_then(|qs| {
                     self.library
                         .artists
                         .iter()
-                        .position(|a| a.name == qs.artist)
+                        .position(|a| a.id == qs.artist_id)
                 })
             }
             View::Songs => self.library.songs.iter().position(|s| s.id == song_id),
@@ -515,28 +601,17 @@ impl Nokkvi {
                     .iter()
                     .position(|g| g.name.eq_ignore_ascii_case(&qs.genre))
             }),
-            View::Radios => {
-                if let crate::state::ActivePlayback::Radio(radio_state) = &self.active_playback {
-                    self.library
-                        .radio_stations
-                        .iter()
-                        .position(|r| r.id == radio_state.station.id)
-                } else {
-                    None
-                }
-            }
+            // A queue song plays: no station to centre.
+            View::Radios => None,
             View::Playlists | View::Harbour | View::Settings | View::PlaylistEditor => {
                 // No meaningful match for playlists, Harbour, settings, or the editor
-                trace!(" CenterOnPlaying: No-op for {:?} view", self.current_view);
+                trace!(" CenterOnPlaying: No-op for {view:?} view");
                 return Task::none();
             }
         };
 
         if let Some(i) = idx {
-            debug!(
-                " CenterOnPlaying: Found item at index {} in {:?}",
-                i, self.current_view
-            );
+            debug!(" CenterOnPlaying: Found item at index {} in {:?}", i, view);
             // Directly set the viewport offset on the page's slot list.
             // We can't use SlotListMessage::SetOffset because that routes through
             // handle_select_offset (click-to-highlight) when stable_viewport is on.
@@ -548,13 +623,13 @@ impl Nokkvi {
             // Clear any active multi-selection first — CenterOnPlaying is a deliberate
             // navigation action and stale selected_indices would keep
             // `has_multi_selection` true, suppressing the center slot highlight.
-            if let Some(page) = self.current_view_page_mut() {
+            if let Some(page) = self.view_page_mut(view) {
                 page.common_mut().clear_multi_selection();
             }
             // Pre-mutation phase: each view computes its own total / runs
             // its expansion-aware offset adjustment. This stays per-view —
             // not addressed by `slot_list_message`.
-            match self.current_view {
+            match view {
                 View::Queue => {
                     let total = self.filter_queue_songs().len();
                     self.queue_page.common.handle_set_offset(i, total);
@@ -594,15 +669,8 @@ impl Nokkvi {
             }
             // Dispatch phase: uniform via `slot_list_message` so the
             // per-view handler's artwork-loading code still runs.
-            self.view_page(self.current_view)
-                .map_or_else(Task::none, |p| {
-                    Task::done(
-                        p.slot_list_message(crate::widgets::SlotListPageMessage::SetOffset(
-                            i,
-                            iced::keyboard::Modifiers::default(),
-                        )),
-                    )
-                })
+            self.view_page(view)
+                .map_or_else(Task::none, |page| center_dispatch(page, i))
         } else {
             // Item not in loaded buffer — start a center-only find chain that
             // clears the active search, restarts pagination from offset 0,
@@ -615,24 +683,25 @@ impl Nokkvi {
             };
             debug!(
                 " CenterOnPlaying: item not in loaded {:?} buffer — starting center-only find chain",
-                self.current_view
+                view
             );
-            let pending = match self.current_view {
+            let for_browsing_pane = self.focused_browsing_tab().is_some();
+            let pending = match view {
                 View::Albums => crate::state::PendingExpand::Album {
                     album_id: qs.album_id.clone(),
-                    for_browsing_pane: false,
+                    for_browsing_pane,
                 },
                 View::Artists => crate::state::PendingExpand::Artist {
                     artist_id: qs.artist_id.clone(),
-                    for_browsing_pane: false,
+                    for_browsing_pane,
                 },
                 View::Songs => crate::state::PendingExpand::Song {
-                    song_id: song_id.to_string(),
-                    for_browsing_pane: false,
+                    song_id: song_id.clone(),
+                    for_browsing_pane,
                 },
                 View::Genres => crate::state::PendingExpand::Genre {
                     genre_name: qs.genre.clone(),
-                    for_browsing_pane: false,
+                    for_browsing_pane,
                 },
                 View::Queue
                 | View::Playlists
@@ -644,6 +713,36 @@ impl Nokkvi {
                 }
             };
             self.start_center_on_playing_chain(pending)
+        }
+    }
+
+    /// Centre the Radios list on the station `station_id`, when it lists it.
+    fn center_radios_on(&mut self, station_id: &str) -> Task<Message> {
+        let total = self.library.radio_stations.len();
+        let Some(i) = self
+            .library
+            .radio_stations
+            .iter()
+            .position(|r| r.id == station_id)
+        else {
+            return Task::none();
+        };
+        debug!(" CenterOnPlaying: Found the station at index {i} in Radios");
+        self.radios_page.common.clear_multi_selection();
+        self.radios_page.common.handle_set_offset(i, total);
+        center_dispatch(&self.radios_page, i)
+    }
+
+    /// Close the open menu when it hangs from a view header's toolbar (the
+    /// columns cog, the Playlists create menu, the queue's server sync:
+    /// `MenuAnchor::Header`). Any other menu stays.
+    pub(crate) fn close_header_menu(&mut self) {
+        if self
+            .open_menu
+            .as_ref()
+            .is_some_and(|menu| matches!(menu.anchor(), crate::app_message::MenuAnchor::Header(_)))
+        {
+            self.open_menu = None;
         }
     }
 
@@ -667,6 +766,13 @@ impl Nokkvi {
                 crate::widgets::trawl_modal::TRAWL_SEARCH_INPUT_ID,
             );
         }
+
+        // A dropdown hanging from the header closes: on a narrow Compact
+        // toolbar the search takes the controls' room, and a dropdown left
+        // open would vanish with its trigger while staying open in state,
+        // out of reach of the press that dismisses it (and come back open
+        // when the controls do).
+        self.close_header_menu();
 
         // Surface the auto-hide toolbar so the search field exists to receive
         // focus (the focus operation below targets a widget that only renders
@@ -709,7 +815,7 @@ impl Nokkvi {
             let ascending = page.common().sort_ascending;
             debug!(
                 "🔄 ToggleSortOrder ({:?}): {} -> {}",
-                self.current_view,
+                self.current_target_view(),
                 if ascending { "ASC" } else { "DESC" },
                 if !ascending { "ASC" } else { "DESC" }
             );
@@ -718,6 +824,17 @@ impl Nokkvi {
             Task::none()
         }
     }
+}
+
+/// The message that lands a centred row on `page`: its slot-list handler then
+/// loads the artwork the new offset shows.
+fn center_dispatch(page: &dyn views::ViewPage, index: usize) -> Task<Message> {
+    Task::done(
+        page.slot_list_message(crate::widgets::SlotListPageMessage::SetOffset(
+            index,
+            iced::keyboard::Modifiers::default(),
+        )),
+    )
 }
 
 /// Pure: the queue sort mode a cycle-sort hotkey press should apply.

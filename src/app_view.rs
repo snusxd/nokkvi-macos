@@ -6,12 +6,18 @@ use iced::{
     Element, Length, Widget as _,
     widget::{Stack, column, container},
 };
-use nokkvi_data::types::song::SongCover;
+use nokkvi_data::types::{
+    pane_layout::{Chrome, ChromeEdge, SideEdge},
+    song::SongCover,
+};
 
 use crate::{
     Nokkvi, Screen, View,
     app_message::{Message, NavigationMessage},
-    update::modals::ActiveModal,
+    update::{
+        layout::{ChromePlace, PlayingSurface, SideNavPlace},
+        modals::ActiveModal,
+    },
     views, widgets,
     widgets::base_slot_list_layout::ArtworkBleed,
 };
@@ -162,6 +168,36 @@ fn strip_context_state(
     }
 }
 
+/// The nav tab whose right-click menu (Hide Tab) is open, and where it
+/// opened: both bars hand it to `nav_bar::tab_with_menu`.
+fn nav_tab_menu_state(
+    open_menu: &Option<crate::app_message::OpenMenu>,
+) -> Option<(widgets::NavView, iced::Point)> {
+    use crate::app_message::{ContextMenuId, OpenMenu};
+    match open_menu {
+        Some(OpenMenu::Context {
+            id: ContextMenuId::NavTab(tab),
+            position,
+        }) => Some((*tab, *position)),
+        _ => None,
+    }
+}
+
+/// The nav button whose right-click menu (Move to Other End) is open, and
+/// where it opened: both bars hand it to `nav_bar::button_with_menu`.
+fn nav_button_menu_state(
+    open_menu: &Option<crate::app_message::OpenMenu>,
+) -> Option<(widgets::nav_bar::NavButton, iced::Point)> {
+    use crate::app_message::{ContextMenuId, OpenMenu};
+    match open_menu {
+        Some(OpenMenu::Context {
+            id: ContextMenuId::NavButton(button),
+            position,
+        }) => Some((*button, *position)),
+        _ => None,
+    }
+}
+
 /// Library-filter chrome state aggregated for the nav-bar trigger + popover.
 ///
 /// Built by `Nokkvi::library_filter_view_data()`; consumed by both the
@@ -178,9 +214,12 @@ pub(crate) struct LibraryFilterViewData {
 
 /// Convert a `NavBarMessage` into the root `Message` type.
 ///
-/// Shared between the horizontal nav bar (top mode) and the vertical
-/// side nav bar — avoids duplicating the `NavView → View` mapping.
-fn map_nav_bar_message(msg: widgets::NavBarMessage) -> Message {
+/// Shared between the horizontal nav bar (top mode), the vertical side nav
+/// bar and the Navigation pane — avoids duplicating the `NavView → View`
+/// mapping. It is the only way a `NavBarMessage` reaches the root: there is
+/// no root variant that carries one (the Navigation pane's app menu once
+/// sent its entries in one, which nothing handled).
+pub(crate) fn map_nav_bar_message(msg: widgets::NavBarMessage) -> Message {
     match msg {
         widgets::NavBarMessage::SwitchView(nav_view) => {
             Message::Navigation(NavigationMessage::SwitchView(nav_view.into()))
@@ -190,6 +229,12 @@ fn map_nav_bar_message(msg: widgets::NavBarMessage) -> Message {
         }
         widgets::NavBarMessage::TabDragCancelled => {
             Message::Navigation(NavigationMessage::TabDragCancelled)
+        }
+        widgets::NavBarMessage::HideItem(item) => {
+            Message::Navigation(NavigationMessage::HideNavItem(item))
+        }
+        widgets::NavBarMessage::MoveButton(button) => {
+            Message::Navigation(NavigationMessage::MoveNavButton(button))
         }
         widgets::NavBarMessage::SwitchToEditor => {
             Message::Navigation(NavigationMessage::SwitchView(View::PlaylistEditor))
@@ -220,6 +265,9 @@ fn map_nav_bar_message(msg: widgets::NavBarMessage) -> Message {
         }
         widgets::NavBarMessage::SwitchAccount => {
             Message::AccountPicker(crate::widgets::account_picker::AccountPickerMessage::Open)
+        }
+        widgets::NavBarMessage::EditLayout => {
+            Message::Layout(crate::app_message::LayoutMessage::ToggleEdit)
         }
         widgets::NavBarMessage::About => {
             Message::AboutModal(crate::widgets::about_modal::AboutModalMessage::Open)
@@ -284,6 +332,21 @@ pub(crate) enum LibraryPage {
 }
 
 impl LibraryPage {
+    /// The view whose page this is; `None` for Similar, which has no `View`
+    /// and renders only in the browsing panel.
+    pub(crate) const fn view(self) -> Option<View> {
+        match self {
+            Self::Albums => Some(View::Albums),
+            Self::Artists => Some(View::Artists),
+            Self::Genres => Some(View::Genres),
+            Self::Playlists => Some(View::Playlists),
+            Self::Songs => Some(View::Songs),
+            Self::Radios => Some(View::Radios),
+            Self::Harbour => Some(View::Harbour),
+            Self::Similar => None,
+        }
+    }
+
     pub(crate) const ALL: [Self; 8] = [
         Self::Albums,
         Self::Artists,
@@ -295,6 +358,13 @@ impl LibraryPage {
         Self::Harbour,
     ];
 }
+
+/// The toast strip's text size, its padding above and below the line, and
+/// its border: what rides above the bottom chrome reads them
+/// (`bar_over_cover::TOAST_BAND`).
+pub(crate) const TOAST_TEXT_SIZE: f32 = 14.0;
+pub(crate) const TOAST_PAD_Y: f32 = 4.0;
+pub(crate) const TOAST_BORDER: f32 = 1.0;
 
 /// What [`Nokkvi::playing_cover`] resolves: the playing item and whichever of
 /// its artwork handles the session caches hold.
@@ -374,15 +444,8 @@ impl Nokkvi {
     /// player, warm, accent, MilkDrop, Theater, the lyrics frost) so they
     /// cannot drift on which cover "what is playing" means.
     pub(crate) fn current_queue_song_cover_key(&self) -> Option<&str> {
-        if self.active_playback.is_radio() {
-            return None;
-        }
-        let sid = self.scrobble.current_song_id.as_deref()?;
-        self.library
-            .queue_songs
-            .iter()
-            .find(|s| s.id == sid)
-            .and_then(|s| s.cover_key(self.settings.track_artwork))
+        self.queue_row(self.playing().song()?)?
+            .cover_key(self.settings.track_artwork)
     }
 
     /// The artwork of what is playing: the current queue song's cover, or the
@@ -413,8 +476,8 @@ impl Nokkvi {
     /// - `track_info_display() != TrackInfoDisplay::MiniPlayer` (every other
     ///   strip mode hides the mini-player section, so resolving artwork is
     ///   wasted work — short-circuit before walking the queue).
-    /// - Radio playback is active, no `scrobble.current_song_id`, or the
-    ///   current song isn't in `library.queue_songs` (see
+    /// - No queue song plays ([`Nokkvi::playing`]: a station, or nothing), or
+    ///   the current song isn't in `library.queue_songs` (see
     ///   [`current_queue_song_cover_key`](Self::current_queue_song_cover_key)).
     /// - Neither the large nor the mini LRU has a cached handle for the song's
     ///   `album_id`.
@@ -422,8 +485,7 @@ impl Nokkvi {
     /// Otherwise returns the cached handle (large preferred, mini fallback so
     /// the thumbnail still appears while the full-size art is in flight).
     pub(crate) fn mini_player_artwork(&self) -> Option<iced::widget::image::Handle> {
-        use nokkvi_data::types::player_settings::TrackInfoDisplay;
-        if crate::theme::track_info_display() != TrackInfoDisplay::MiniPlayer {
+        if !crate::theme::is_mini_player() {
             return None;
         }
         // Radio: the playing station's cached art (uploaded logo / remembered
@@ -492,8 +554,11 @@ impl Nokkvi {
     /// `window_width` field — otherwise the Auto-mode portrait fallback
     /// shows top/bottom letterbox bars and the horizontal candidate
     /// over-counts the leftover slot-list width by the side-nav footprint.
+    ///
+    /// A sidebar the pane layout docked on a pane takes its width from that
+    /// pane instead, while the panes are drawn (`side_nav_on_window`).
     pub(crate) fn content_pane_width(&self) -> f32 {
-        let nav_chrome = if crate::theme::is_side_nav() {
+        let nav_chrome = if self.side_nav_on_window() {
             crate::widgets::side_nav_bar::side_nav_total_width()
         } else {
             0.0
@@ -530,16 +595,17 @@ impl Nokkvi {
     /// height, so the chrome riding on the player bar (`bottom_chrome_span`:
     /// the bottom-band visualizer, the toast strip) starts at this x instead
     /// of painting over its tabs.
+    ///
+    /// This is the LEFT inset: a sidebar the pane layout docked along the
+    /// window's right edge, or on a pane, leaves the content column starting
+    /// at 0 (`content_pane_width` still gives its width).
     pub(crate) fn side_nav_inset(&self) -> f32 {
-        let nav =
-            if self.screen == Screen::Home && !self.theater.active && crate::theme::is_side_nav() {
+        match self.side_nav_place() {
+            Some(SideNavPlace::Window(SideEdge::Left)) => {
                 crate::widgets::side_nav_bar::side_nav_total_width()
-            } else {
-                0.0
-            };
-        // The Now Playing sidebar sits beside it (above the player bar, which
-        // runs under it unless lowered; `bottom_chrome_span` takes that off).
-        nav + self.now_playing_sidebar_inset()
+            }
+            Some(SideNavPlace::Window(SideEdge::Right) | SideNavPlace::Pane(..)) | None => 0.0,
+        }
     }
 
     /// The x-range of the docked player bar (see [`BottomChromeSpan`]),
@@ -548,7 +614,21 @@ impl Nokkvi {
     /// column, ends where the bar does, so the chrome riding on it sits over
     /// the slot list instead of across the artwork. Theater Mode and the
     /// login screen draw no lowered bar.
+    ///
+    /// With the layout's player bar on a pane's bottom edge the span is that
+    /// pane's; with the bar on a top edge it is the content column's, along
+    /// the window's bottom edge (`bottom_chrome_reserve`).
     pub(crate) fn bottom_chrome_span(&self) -> BottomChromeSpan {
+        if let ChromePlace::Pane(_, ChromeEdge::Bottom) | ChromePlace::Panel(_) =
+            self.chrome_place(Chrome::PlayerBar)
+        {
+            let bar = self.chrome_rect(Chrome::PlayerBar);
+            return BottomChromeSpan {
+                left: bar.x,
+                width: bar.width,
+            };
+        }
+        let left = self.side_nav_inset();
         let lowered = if self.screen == Screen::Home && !self.theater.active {
             self.lowered_player_bar_width()
         } else {
@@ -563,7 +643,21 @@ impl Nokkvi {
         };
         BottomChromeSpan {
             left,
-            width: lowered.unwrap_or_else(|| (self.window.width - left).max(0.0)),
+            // The column ends at a sidebar docked along the right edge.
+            width: lowered.unwrap_or_else(|| {
+                (self.window.width - left - self.side_nav_right_inset()).max(0.0)
+            }),
+        }
+    }
+
+    /// Width a sidebar docked along the window's right edge takes there
+    /// right now (the twin of `side_nav_inset`).
+    pub(crate) fn side_nav_right_inset(&self) -> f32 {
+        match self.side_nav_place() {
+            Some(SideNavPlace::Window(SideEdge::Right)) => {
+                crate::widgets::side_nav_bar::side_nav_total_width()
+            }
+            Some(SideNavPlace::Window(SideEdge::Left) | SideNavPlace::Pane(..)) | None => 0.0,
         }
     }
 
@@ -582,8 +676,8 @@ impl Nokkvi {
     ///
     /// Lowered, the current view's Horizontal artwork column runs the
     /// window's full height, and the chrome above and below the view (the top
-    /// nav bar, the top metadata strip row, the player bar) docks beside it,
-    /// over the slot list only. The returned width is the slot list's:
+    /// nav bar, the top metadata strip row, the player bar unless Over the
+    /// Cover lifts it) docks beside it, over the slot list only. The returned width is the slot list's:
     /// `home_view` sizes that chrome to it and the view pins its slot-list
     /// column to it (`ArtworkBleed::bottom`), so the edges meet.
     ///
@@ -596,7 +690,11 @@ impl Nokkvi {
             ArtworkOrientation, BaseSlotListLayoutConfig, horizontal_artwork_side_width,
             resolve_artwork_layout,
         };
-        if self.split_view_active()
+        // A bar the layout moved off its edge leaves no band beside the
+        // artwork column for the other to dock in.
+        if self.layout_active()
+            || !self.chrome_at_home()
+            || self.split_view_active()
             || !self
                 .view_page(self.current_view)
                 .is_some_and(|p| p.uses_horizontal_artwork_column())
@@ -611,6 +709,8 @@ impl Nokkvi {
             slot_list_chrome: 0.0,
             header_reserve: None,
             bleed: ArtworkBleed::NONE,
+            // One view fills the content area here: the panes returned above.
+            in_pane: false,
         })?;
         match layout.orientation {
             ArtworkOrientation::Horizontal => {}
@@ -634,43 +734,16 @@ impl Nokkvi {
         }
     }
 
-    /// `upper` with `bar` under it across its width, or `upper` alone.
-    fn stack_bar_below<'a>(
-        upper: Element<'a, Message>,
-        bar: Option<Element<'a, Message>>,
-    ) -> Element<'a, Message> {
-        match bar {
-            Some(bar) => iced::widget::column![upper, bar]
-                .height(Length::Fill)
-                .boxed(),
-            None => upper,
-        }
-    }
-
-    /// Dock the top chrome (the top nav bar and the metadata strip row,
-    /// whichever the layout shows) above `content` and the player bar below
-    /// it. Normally each spans the content column and `content` is padded
-    /// clear of both. With the bar lowered (`lowered_width`), both sit at the
-    /// slot list's width over the bands the view keeps empty for them
-    /// (`ArtworkBleed`), and `content` runs the full height. One shape either
-    /// way (the top chrome and the bar keep their tree positions, so their
-    /// slider and marquee state survive a flip, and `content` keeps its own).
     fn dock_chrome<'a>(
         content: Element<'a, Message>,
-        top_chrome: Option<Element<'a, Message>>,
-        player_bar: Option<Element<'a, Message>>,
+        top: Vec<Element<'a, Message>>,
+        bottom: Vec<Element<'a, Message>>,
         lowered_width: Option<f32>,
+        pads: (f32, f32),
     ) -> Element<'a, Message> {
         let (top_pad, bottom_pad) = match lowered_width {
             Some(_) => (0.0, 0.0),
-            None => (
-                widgets::slot_list::top_chrome_height(),
-                if player_bar.is_some() {
-                    widgets::player_bar::player_bar_height()
-                } else {
-                    0.0
-                },
-            ),
+            None => pads,
         };
         let base = container(content)
             .width(Length::Fill)
@@ -682,19 +755,19 @@ impl Nokkvi {
             });
         let chrome_width = lowered_width.map_or(Length::Fill, Length::Fixed);
         let mut chrome_layer = iced::widget::Column::<Element<'a, Message>>::new();
-        if let Some(top) = top_chrome {
-            chrome_layer = chrome_layer.push(container(top).width(chrome_width).boxed());
+        for bar in top {
+            chrome_layer = chrome_layer.push(container(bar).width(chrome_width).boxed());
         }
-        let chrome_layer = chrome_layer
-            .push(
-                iced::widget::Space::new()
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .boxed(),
-            )
-            .extend(player_bar.map(|bar| container(bar).width(chrome_width).boxed()))
-            .width(Length::Fill)
-            .height(Length::Fill);
+        chrome_layer = chrome_layer.push(
+            iced::widget::Space::new()
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .boxed(),
+        );
+        for bar in bottom {
+            chrome_layer = chrome_layer.push(container(bar).width(chrome_width).boxed());
+        }
+        let chrome_layer = chrome_layer.width(Length::Fill).height(Length::Fill);
         iced::widget::stack![base, chrome_layer].boxed()
     }
 
@@ -733,6 +806,35 @@ impl Nokkvi {
         }
     }
 
+    /// What the metadata strip shows: the playing song, or the station and
+    /// what it announces. Borrowed from the playback state; the strip in the
+    /// bars and the pane layout's Metadata Strip panel both draw from it.
+    pub(crate) fn strip_data(&self) -> widgets::track_info_strip::TrackInfoStripData<'_> {
+        let (radio_name, radio_url, icy_artist, icy_title) = match &self.active_playback {
+            crate::state::ActivePlayback::Radio(state) => (
+                Some(state.station.name.as_str()),
+                Some(state.station.stream_url.as_str()),
+                state.icy_artist.as_deref(),
+                state.icy_title.as_deref(),
+            ),
+            crate::state::ActivePlayback::Queue => (None, None, None, None),
+        };
+        widgets::track_info_strip::TrackInfoStripData {
+            title: &self.playback.title,
+            artist: &self.playback.artist,
+            album: &self.playback.album,
+            format_suffix: &self.playback.format_suffix,
+            sample_rate: self.playback.sample_rate,
+            bit_perfect_status: self.playback.bit_perfect_status,
+            bit_perfect_holder: self.playback.bit_perfect_holder.as_deref(),
+            bitrate: self.playback.bitrate,
+            radio_name,
+            radio_url,
+            icy_artist,
+            icy_title,
+        }
+    }
+
     /// Home screen layout (nav bar + content + player bar)
     fn home_view(&self) -> Element<'_, Message> {
         // Resolve the lowered player bar once per frame; the result threads
@@ -743,16 +845,30 @@ impl Nokkvi {
         // or not.
         let bleed = self.artwork_bleed();
         let lowered_bar_width = bleed.bottom;
+        // A bar the pane layout docked on a pane lays out against that
+        // pane's width, as the lowered bar does against the slot list's.
+        // A bar that is a pane's own panel is drawn scaled up to the pane
+        // (`player_bar_scale`), so it lays out in that much less width.
+        let player_bar_scale = self.player_bar_scale();
+        // Over the Cover: a bar lifted off its dock is drawn in a layer of
+        // its own, at its host's width (`lifted_bar_layer`).
+        let lifted_box = self.lifted_bar_box();
+        let player_bar_width = match lifted_box {
+            Some((host, _)) => Some(host.width),
+            None => lowered_bar_width.or_else(|| {
+                self.chrome_pane_width(Chrome::PlayerBar)
+                    .map(|width| width / player_bar_scale)
+            }),
+        };
 
         // Optional radio metadata mapping
-        let (radio_name, radio_url, icy_artist, icy_title) = match &self.active_playback {
+        let (radio_name, icy_artist, icy_title) = match &self.active_playback {
             crate::state::ActivePlayback::Radio(state) => (
                 Some(state.station.name.as_str()),
-                Some(state.station.stream_url.as_str()),
                 state.icy_artist.as_deref(),
                 state.icy_title.as_deref(),
             ),
-            crate::state::ActivePlayback::Queue => (None, None, None, None),
+            crate::state::ActivePlayback::Queue => (None, None, None),
         };
 
         let has_queue = !self.library.queue_songs.is_empty();
@@ -763,7 +879,7 @@ impl Nokkvi {
         // modes short-circuit before walking the queue.
         let mini_player_artwork: Option<iced::widget::image::Handle> = self.mini_player_artwork();
 
-        let player_bar_data = widgets::PlayerBarViewData {
+        let mut player_bar_data = widgets::PlayerBarViewData {
             playback_position: self.playback.position,
             playback_duration: self.playback.duration,
             playback_playing: self.playback.playing,
@@ -788,9 +904,8 @@ impl Nokkvi {
             // The lowered bar lays out against its own width: its modes cull
             // into the kebab from the window-width layout, and the width gates
             // (SFX slider, MiniPlayer sections) read the bar's width too.
-            // Unlowered, it runs under the Now Playing sidebar, so the
-            // sidebar takes none of its width.
-            window_width: lowered_bar_width.unwrap_or(self.window.width),
+            window_width: player_bar_width.unwrap_or(self.window.width),
+            top_separator: !matches!(self.chrome_place(Chrome::PlayerBar), ChromePlace::Panel(_)),
             // MiniPlayer remaps per the width-driven regime: the wide
             // three-section layout passes the mode-cull count through (modes
             // expand + cull individually like the normal bar), while the compact
@@ -799,8 +914,11 @@ impl Nokkvi {
             // `self.player_bar_layout` — `effective_player_bar_layout` is a
             // render-only override.
             layout: crate::widgets::player_bar::effective_player_bar_layout(
-                lowered_bar_width.map_or(self.player_bar_layout, |width| {
-                    crate::widgets::player_bar::compute_layout(width, self.player_bar_layout)
+                player_bar_width.map_or(self.player_bar_layout, |width| {
+                    crate::widgets::player_bar::compute_layout(
+                        self.bar_fold_width(width),
+                        self.player_bar_layout,
+                    )
                 }),
             ),
             is_light_mode: crate::theme::is_light_mode(),
@@ -844,22 +962,23 @@ impl Nokkvi {
                 Some(crate::app_message::OpenMenu::PlayerModes)
             ),
         };
+        // The modes the user keeps in the kebab whatever the width, less,
+        // with Show Active Mode Buttons on, the ones that are on right now
+        // (read off the finished view data, so it is the button's own "on").
+        player_bar_data.layout = player_bar_data.layout.with_menu_modes(
+            crate::widgets::player_bar::menu_modes_in_force(
+                &player_bar_data,
+                self.bar_menu_modes(),
+                self.settings.player_bar_show_active_modes,
+            ),
+        );
+        // The app menu's button, where no navigation draws it.
+        player_bar_data.layout = player_bar_data
+            .layout
+            .with_app_menu(self.bar_has_app_menu());
 
         // Shared strip data — borrows playback state, no clones needed.
-        let strip_data = widgets::track_info_strip::TrackInfoStripData {
-            title: &self.playback.title,
-            artist: &self.playback.artist,
-            album: &self.playback.album,
-            format_suffix: &self.playback.format_suffix,
-            sample_rate: self.playback.sample_rate,
-            bit_perfect_status: self.playback.bit_perfect_status,
-            bit_perfect_holder: self.playback.bit_perfect_holder.as_deref(),
-            bitrate: self.playback.bitrate,
-            radio_name,
-            radio_url,
-            icy_artist,
-            icy_title,
-        };
+        let strip_data = self.strip_data();
 
         // The player bar's info strip in the PlayerBar / PlayerBarAbove modes,
         // wrapped in the context menu for right-click actions (if not radio).
@@ -955,9 +1074,11 @@ impl Nokkvi {
             .is_some_and(|r| r.kind == crate::state::RevealKind::Enter);
         if self.theater.active && !theater_entering {
             return self.theater_view(
-                widgets::player_bar(&player_bar_data, player_strip)
-                    .map(Message::PlayerBar)
-                    .boxed(),
+                self.player_bar_with_menu(
+                    widgets::player_bar(&player_bar_data, player_strip)
+                        .map(Message::PlayerBar)
+                        .boxed(),
+                ),
             );
         }
 
@@ -969,7 +1090,8 @@ impl Nokkvi {
         // full height.
         let top_chrome: Option<Element<'_, Message>> = if crate::theme::is_top_nav() {
             let nav_width = lowered_bar_width
-                .unwrap_or_else(|| self.window.width - self.now_playing_sidebar_inset());
+                .or_else(|| self.chrome_pane_width(Chrome::NavBar))
+                .unwrap_or(self.window.width);
             Some(
                 iced::widget::Column::new()
                     .push(self.navigation_bar(nav_width))
@@ -979,457 +1101,347 @@ impl Nokkvi {
         } else {
             build_top_strip(false)
         };
-        let player_bar = widgets::player_bar(&player_bar_data, player_strip)
-            .map(Message::PlayerBar)
-            .boxed();
-
-        // The Now Playing sidebar, left of the docked content (right of the side
-        // nav when that is on). It stops above the player bar, which runs
-        // under it across the window; lowered beside an artwork column, the
-        // bar docks over the list as usual and the sidebar runs full height.
-        let now_playing_sidebar = self
-            .now_playing_sidebar_shown()
-            .then(|| self.now_playing_sidebar_element(&strip_data));
-        let (docked_bar, bar_below) =
-            if now_playing_sidebar.is_some() && lowered_bar_width.is_none() {
-                (None, Some(player_bar))
-            } else {
-                (Some(player_bar), None)
+        // Over the Cover's Card style: the Now Playing card in the bar's
+        // place (on its cover, or floating), under its own right-click menu.
+        let card_place = self.cover_card_place();
+        let player_bar = match card_place {
+            Some(place) => self.cover_card_with_menu(
+                self.cover_card(&player_bar_data, place)
+                    .map(Message::PlayerBar)
+                    .boxed(),
+            ),
+            None => self.player_bar_with_menu(
+                widgets::player_bar(&player_bar_data, player_strip)
+                    .map(Message::PlayerBar)
+                    .boxed(),
+            ),
+        };
+        // Each bar goes where the pane layout docks it (`chrome_place`): a
+        // window edge, around the content, or an edge of one pane, inside
+        // the grid. On a shared edge the navigation is the outer one. While
+        // the layout editor is open a bar it can move carries its handle.
+        let mut window_top: Vec<Element<'_, Message>> = Vec::new();
+        let mut window_bottom: Vec<Element<'_, Message>> = Vec::new();
+        let mut pane_chrome: Vec<crate::layout_view::PaneChrome<'_>> = Vec::new();
+        let mut panel_bar: Option<Element<'_, Message>> = None;
+        let (docked_bar, lifted_bar) = match lifted_box {
+            Some(_) => (None, Some(player_bar)),
+            // Lifted but withheld in the editor: drawn in neither place (its
+            // dock keeps no room for it).
+            None if self.bar_withheld() => (None, None),
+            None => (Some(player_bar), None),
+        };
+        let bars = [
+            (Chrome::NavBar, top_chrome),
+            (Chrome::PlayerBar, docked_bar),
+        ];
+        for (chrome, bar) in bars {
+            let Some(bar) = bar else {
+                continue;
             };
-        let docked = Self::dock_chrome(
-            self.main_content(bleed),
-            top_chrome,
-            docked_bar,
-            lowered_bar_width,
-        );
-        // `[sidebar | content]` with the bar below it across the full width.
-        let with_bar_below = move |upper| Self::stack_bar_below(upper, bar_below);
-
-        let base_layer: Element<'_, Message> = if crate::theme::is_side_nav() {
-            // Settings has no NavView counterpart; the sidebar treats it
-            // as Queue (`settings_open` flag below highlights it instead).
-            let side_nav_view: widgets::NavView =
-                Option::<widgets::NavView>::from(self.current_view)
-                    .unwrap_or(widgets::NavView::Queue);
-            // Mirror the top-nav library state into the side-nav so
-            // the footer trigger + popover see the same source of
-            // truth (shared via `library_filter_view_data`).
-            let lib = self.library_filter_view_data();
-            let side_data = widgets::SideNavBarData {
-                current_view: side_nav_view,
-                tab_order: self.nav_tab_order(),
-                nav_focus: self.nav_focus,
-                settings_open: self.current_view == View::Settings,
-                editor_session_active: self.playlist_editor.is_some(),
-                editor_active: matches!(self.current_view, View::PlaylistEditor),
-                harbour_active: matches!(self.current_view, View::Harbour),
-                library_count: lib.count,
-                active_library_count: lib.active_count,
-                library_selector_open: lib.popover_open,
-                library_selector_bounds: lib.trigger_bounds,
-                library_rows: lib.rows,
-                hamburger_open: matches!(
-                    self.open_menu,
-                    Some(crate::app_message::OpenMenu::Hamburger)
-                ),
-                is_light_mode: crate::theme::is_light_mode(),
-                show_close_to_tray: self.settings.show_tray_icon,
-                private_mode: self.private_mode.is_on(),
-            };
-            // Side-nav mode: sidebar runs the FULL window height; the
-            // top-bar strip, content, and player bar all live in the
-            // right column so the sidebar is the visual leftmost band
-            // across every row of chrome (matches the flat-redesign
-            // side-nav mockups).
-            iced::widget::Row::<Element<'_, Message>>::new()
-                .push(
-                    widgets::side_nav_bar(side_data)
-                        .map(map_nav_bar_message)
-                        .boxed(),
-                )
-                .push(with_bar_below(
-                    iced::widget::Row::<Element<'_, Message>>::new()
-                        .extend(now_playing_sidebar)
-                        .push(docked)
-                        .height(Length::Fill)
-                        .boxed(),
-                ))
-                .height(Length::Fill)
-                .boxed()
-        } else if let Some(sidebar) = now_playing_sidebar {
-            // Top and None mode: the docked chrome and content span the window
-            // right of the Now Playing sidebar, the player bar under both.
-            with_bar_below(
-                iced::widget::row![sidebar, docked]
-                    .height(Length::Fill)
+            let bar = self.chrome_with_handle(chrome, bar);
+            match self.chrome_place(chrome) {
+                ChromePlace::Window(ChromeEdge::Top) => window_top.push(bar),
+                ChromePlace::Window(ChromeEdge::Bottom) => window_bottom.insert(0, bar),
+                ChromePlace::Pane(pane, edge) => {
+                    pane_chrome.push(crate::layout_view::PaneChrome { pane, edge, bar });
+                }
+                // The bar is a pane's own panel: the grid draws it there.
+                // The player bar there is drawn as large as the pane has
+                // room for.
+                ChromePlace::Panel(_) => {
+                    panel_bar =
+                        Some(crate::widgets::scaled::Scaled::new(bar, player_bar_scale).boxed());
+                }
+            }
+        }
+        // The sidebar, built once and drawn where the pane layout docked it:
+        // a side of the window (below), or a side of one pane (the grid).
+        let side_nav_place = self.side_nav_place();
+        let mut window_side_nav: Option<Element<'_, Message>> = side_nav_place.map(|place| {
+            let side_data = self.side_nav_view_data(match place {
+                SideNavPlace::Window(edge) | SideNavPlace::Pane(_, edge) => edge == SideEdge::Right,
+            });
+            self.side_nav_with_handle(
+                widgets::side_nav_bar(side_data)
+                    .map(map_nav_bar_message)
                     .boxed(),
             )
-        } else {
-            // Top and None mode with no sidebar: the docked chrome and content
-            // span the full window width.
-            docked
+        });
+        let pane_side_nav = match side_nav_place {
+            Some(SideNavPlace::Pane(pane, edge)) => window_side_nav
+                .take()
+                .map(|nav| crate::layout_view::PaneSideNav { pane, edge, nav }),
+            Some(SideNavPlace::Window(_)) | None => None,
+        };
+        let docked = Self::dock_chrome(
+            self.main_content(
+                bleed,
+                crate::layout_view::PaneDocked {
+                    bars: pane_chrome,
+                    side_nav: pane_side_nav,
+                    panel_bar,
+                },
+            ),
+            window_top,
+            window_bottom,
+            lowered_bar_width,
+            (
+                self.window_chrome_height(ChromeEdge::Top),
+                self.window_chrome_height(ChromeEdge::Bottom),
+            ),
+        );
+
+        // Side-nav mode: the sidebar runs the FULL window height beside the
+        // column of strip, content and player bar, on the window's left edge
+        // or wherever the pane layout docked it (`side_nav_place`). On a
+        // pane it was handed to the grid above. Top and None mode: no
+        // sidebar, so the docked chrome and content span the window.
+        let base_layer: Element<'_, Message> = match (window_side_nav, side_nav_place) {
+            (Some(side_nav), Some(SideNavPlace::Window(SideEdge::Left))) => {
+                iced::widget::row![side_nav, docked]
+                    .height(Length::Fill)
+                    .boxed()
+            }
+            (Some(side_nav), Some(SideNavPlace::Window(SideEdge::Right))) => {
+                iced::widget::row![docked, side_nav]
+                    .height(Length::Fill)
+                    .boxed()
+            }
+            (Some(_), Some(SideNavPlace::Pane(..)) | None) | (None, _) => docked,
         };
 
         // The visualizer (and boat) overlay rides on the player bar across
         // its span: right of the side nav's full-height sidebar, or the
         // bars/lines bleed under the icons, and beside a lowered bar over the
         // list only, clear of the artwork column.
-        // The theater panel's enter / leave animation rides on top as two
-        // extra layers pushed after the others, so no layer shifts position
-        // (and loses its state) when the animation starts or ends.
-        self.theater_reveal_layers()
+        let stack =
+            self.bottom_band_layers(Stack::new().push(base_layer), self.bottom_chrome_reserve());
+        // The lifted player bar: one layer at a fixed index, there or not.
+        let stack = stack.push(match card_place {
+            Some(place) => self.cover_card_layer(lifted_bar, place),
+            None => self.lifted_bar_layer(lifted_bar, lifted_box),
+        });
+        // Where a bar carried in the layout editor would land.
+        let stack = match self.chrome_drop_highlight() {
+            Some(highlight) => stack.push(highlight),
+            None => stack,
+        };
+        // A pane carried by its title bar: its place and a tag at the cursor.
+        self.pane_drag_layers()
             .into_iter()
-            .fold(
-                self.bottom_band_layers(
-                    Stack::new().push(base_layer),
-                    widgets::player_bar::player_bar_height(),
-                ),
-                |stack, layer| stack.push(layer),
-            )
+            .fold(stack, Stack::push)
             .boxed()
     }
 
-    /// The Now Playing sidebar, fed what the strip shows plus the playing
-    /// cover.
-    fn now_playing_sidebar_element<'a>(
-        &'a self,
-        strip: &widgets::track_info_strip::TrackInfoStripData<'a>,
+    /// The player bar lifted over a cover (Over the Cover), or a placeholder
+    /// while it is docked, so the home stack keeps one layer count. The bar
+    /// is placed on its host's edge (`lifted_bar_box`) inside a box the size
+    /// of the host, whose `OverflowPin` scissors it to the host for real
+    /// (a container's `clip` is no scissor), and slides off that edge as it
+    /// hides (`TransientChrome`, translated, never resized). It is opaque to
+    /// the pointer over its own rectangle while it shows: a press, a wheel
+    /// or a right-click on it never reaches the cover underneath, while the
+    /// cover keeps everything outside it (its own right-click menu
+    /// included). Hidden or sliding away it takes no new press, hover or
+    /// wheel (`PointerGate`), and the gate's bounds are the host, so the part
+    /// of a sliding bar past the host's edge takes none either; a drag it
+    /// took while shown keeps the pointer to its release.
+    fn lifted_bar_layer<'a>(
+        &self,
+        bar: Option<Element<'a, Message>>,
+        place: Option<(iced::Rectangle, crate::update::bar_over_cover::LiftEdge)>,
     ) -> Element<'a, Message> {
-        let is_radio = self.active_playback.is_radio();
-        let (title, artist, album) = if is_radio {
-            (
-                strip.icy_title.or(strip.radio_name).unwrap_or_default(),
-                strip.icy_artist.unwrap_or_default(),
-                strip.radio_name.unwrap_or_default(),
-            )
-        } else {
-            (strip.title, strip.artist, strip.album)
+        use crate::{
+            state::TransientChrome,
+            widgets::{overflow_pin::OverflowPin, pointer_gate::PointerGate},
         };
-        let cover = self
-            .playing_cover()
-            .and_then(|c| c.large.or(c.mini))
-            .filter(|_| !Self::theater_cover_hidden());
-        widgets::now_playing_sidebar::now_playing_sidebar(
-            &widgets::now_playing_sidebar::NowPlayingSidebarData {
-                title,
-                artist,
-                album,
-                cover,
-                is_radio,
-                has_track: is_radio || self.scrobble.current_song_id.is_some(),
-            },
-        )
-    }
-
-    /// The cover field Theater Mode paints behind its two parts: the
-    /// backdrop while the Cover Art setting hides the cover.
-    fn theater_field() -> iced::Color {
-        if Self::theater_cover_hidden() {
-            crate::widgets::base_slot_list_layout::cover_backdrop()
-        } else {
-            crate::widgets::base_slot_list_layout::artwork_outer_bg()
-        }
-    }
-
-    /// The cover that is rolling out of Theater Mode's place, as an image the
-    /// size of the cover, or an empty placeholder at rest (or when the old
-    /// track had no picture). Always one element, so the layer keeps its place.
-    fn theater_outgoing_cover(&self, side: f32) -> Element<'_, Message> {
-        let now = std::time::Instant::now();
-        match self
-            .theater
-            .roll
-            .as_ref()
-            .and_then(|roll| roll.old_cover.as_ref())
-            .filter(|_| self.theater_roll_progress(now).is_some())
-        {
-            Some(handle) => iced::widget::image(handle.clone())
-                .width(Length::Fixed(side))
-                .height(Length::Fixed(side))
-                .content_fit(iced::ContentFit::Cover)
-                .boxed(),
-            None => iced::widget::Space::new()
-                .width(Length::Fixed(side))
-                .height(Length::Fixed(side))
-                .boxed(),
-        }
-    }
-
-    /// `(outgoing, incoming)` vertical offsets of a track change's roll at
-    /// this moment, in px, over a travel of the whole window height (so the
-    /// pieces leave and arrive across the full screen, not within their own
-    /// bounds); `(0, 0)` at rest.
-    fn theater_roll_offsets(&self) -> (f32, f32) {
-        self.theater_roll_progress(std::time::Instant::now())
-            .map_or((0.0, 0.0), |(direction, progress)| {
-                crate::update::theater::roll_offsets(direction, progress, self.window.height)
-            })
-    }
-
-    /// The lyrics column in `rect`'s size. While a track change rolls, the new
-    /// sheet dissolves in (the viewport's dissolve with nothing outgoing, so
-    /// only its fade-in runs); the sheet that was showing is its own column
-    /// ([`Self::theater_outgoing_lyrics`]), fading out as it leaves.
-    ///
-    /// `appear` (`0.0..=1.0`) fades the whole sheet in on top of that: the
-    /// enter / leave reveal passes its rise, the settled layout `1.0`.
-    fn theater_lyrics_column(&self, rect: iced::Rectangle, appear: f32) -> Element<'_, Message> {
-        match self.queue_lyrics_panel_data() {
-            Some(mut lyrics) => {
-                // The audio crossfade's own dissolve is replaced by the roll's
-                // (and the reveal's fade, and a late sheet's arrival fade,
-                // when they run).
-                let now = std::time::Instant::now();
-                let roll = self
-                    .theater_roll_progress(now)
-                    .map(|(_, progress)| progress);
-                let arrival = self.lyrics.arrival_progress(now);
-                let appear = appear.clamp(0.0, 1.0);
-                lyrics.dissolve =
-                    (roll.is_some() || arrival.is_some() || appear < 1.0).then(|| {
-                        crate::widgets::lyrics_viewport::DissolveView {
-                            lines: &[],
-                            synced: false,
-                            center: 0.0,
-                            progress: roll.unwrap_or(1.0) * arrival.unwrap_or(1.0) * appear,
-                        }
-                    });
-                crate::widgets::lyrics_viewport::lyrics_text_layer(
-                    lyrics,
-                    Some(|delta| Message::Queue(views::QueueMessage::LyricsWheel(delta))),
-                    rect.width,
-                    rect.height,
-                )
-            }
-            None => iced::widget::Space::new()
-                .width(Length::Fixed(rect.width))
-                .height(Length::Fixed(rect.height))
-                .boxed(),
-        }
-    }
-
-    /// The lyric sheet rolling out during a track change: the old lines, at
-    /// the centre they had, fading out (the viewport's outgoing half of a
-    /// dissolve). An empty placeholder at rest or when no sheet was showing.
-    fn theater_outgoing_lyrics(&self, rect: iced::Rectangle) -> Element<'_, Message> {
-        let placeholder = || {
-            iced::widget::Space::new()
-                .width(Length::Fixed(rect.width))
-                .height(Length::Fixed(rect.height))
-                .boxed()
+        let (Some(bar), Some((host, edge))) = (bar, place) else {
+            return iced::widget::Space::new()
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .boxed();
         };
-        let Some((_, progress)) = self.theater_roll_progress(std::time::Instant::now()) else {
-            return placeholder();
-        };
-        let Some(old) = self
-            .theater
-            .roll
-            .as_ref()
-            .and_then(|roll| roll.old_lyrics.as_ref())
-        else {
-            return placeholder();
-        };
-        crate::widgets::lyrics_viewport::lyrics_text_layer::<Message>(
-            crate::widgets::lyrics_viewport::LyricsPanelData {
-                lines: &[],
-                synced: old.synced,
-                active_index: None,
-                empty_message: None,
-                dissolve: Some(crate::widgets::lyrics_viewport::DissolveView {
-                    lines: &old.lines,
-                    synced: old.synced,
-                    center: old.center,
-                    progress,
-                }),
-                clock_ms: 0,
-                word_highlight: nokkvi_data::types::player_settings::LyricsWordHighlight::Off,
-                align: self.settings.lyrics_alignment,
-                font_scale: self.settings.lyrics_font_size_px as f32
-                    / nokkvi_data::types::player_settings::LYRICS_FONT_SIZE_PX_DEFAULT as f32,
-            },
-            None,
-            rect.width,
-            rect.height,
-        )
-    }
-
-    /// Theater Mode at rest in a `window`: the cover on the left and the
-    /// lyrics column to its right (or the cover alone, centered, with no
-    /// lyrics), on the cover field. Always five layers (field, the cover
-    /// rolling out, the cover, the lyrics rolling out, the lyrics), so the cover's state survives a
-    /// track change and the lyrics coming and going. The moving layers are
-    /// placed in window coordinates and clip to the window, so a rolling
-    /// cover crosses the whole screen.
-    fn theater_composite(&self, window: iced::Size) -> Element<'_, Message> {
-        use crate::{update::theater::theater_geometry, widgets::overflow_pin::OverflowPin};
-
-        let geometry = theater_geometry(window, self.queue_lyrics_panel_data().is_some());
-        let field = Self::theater_field();
-        let lyrics_rect = geometry.lyrics.unwrap_or_default();
-        let (out_y, in_y) = self.theater_roll_offsets();
-        let side = geometry.cover.width;
-        let cover_at = |dy: f32| iced::Point::new(geometry.cover.x, geometry.cover.y + dy);
-        Stack::new()
-            .push(
-                container(iced::widget::Space::new())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .style(move |_theme| container::Style {
-                        background: Some(field.into()),
-                        ..Default::default()
-                    })
-                    .boxed(),
-            )
-            .push(
-                OverflowPin::new(container(self.theater_outgoing_cover(side)))
-                    .position(cover_at(out_y))
-                    .boxed(),
-            )
-            .push(
-                OverflowPin::new(
-                    container(self.theater_cover_panel())
-                        .width(Length::Fixed(side))
-                        .height(Length::Fixed(side)),
-                )
-                .position(cover_at(in_y))
-                .boxed(),
-            )
-            .push(
-                OverflowPin::new(container(self.theater_outgoing_lyrics(lyrics_rect)))
-                    .position(iced::Point::new(lyrics_rect.x, lyrics_rect.y + out_y))
-                    .boxed(),
-            )
-            .push(
-                OverflowPin::new(container(self.theater_lyrics_column(lyrics_rect, 1.0)))
-                    .position(iced::Point::new(lyrics_rect.x, lyrics_rect.y + in_y))
-                    .boxed(),
-            )
+        let bar_at = crate::update::bar_over_cover::bar_slid_rect(
+            host,
+            edge,
+            self.lifted_bar.offset(std::time::Instant::now()),
+        );
+        let in_host = container(PointerGate::new(
+            OverflowPin::new(iced::widget::opaque(bar))
+                .position(iced::Point::new(0.0, bar_at.y - host.y)),
+            self.lifted_bar.chrome.is_shown(),
+        ))
+        .width(Length::Fixed(host.width))
+        .height(Length::Fixed(host.height));
+        OverflowPin::new(in_host)
+            .position(iced::Point::new(host.x, host.y))
             .boxed()
     }
 
-    /// The theater animation, as layers for the end of the home `Stack` (empty
-    /// when none runs or an entry still waits for the sidebar cover's bounds).
-    /// A scrim over the window darkens as the panel arrives (and keeps clicks
-    /// off the layout beneath). Then either:
-    /// - the sidebar's cover is on screen: the cover travels between its card
-    ///   and its place in the theater layout while the cover field and the
-    ///   lyrics fade in around it, or
-    /// - there is none: the whole theater layout rises from below the window
-    ///   (and sinks back on the way out).
-    fn theater_reveal_layers(&self) -> Vec<Element<'_, Message>> {
+    /// The Now Playing card at `place`, or the docked placeholder: the
+    /// lifted bar's layer for the Card style. The box is the card's clip
+    /// (`place.clip`: the cover, or the card's own slot in the middle), so
+    /// its `OverflowPin` scissors the card to it and its `PointerGate` takes
+    /// the pointer only inside it, and the card rises into place from past
+    /// the cover's edge or from under its slot
+    /// ([`crate::widgets::cover_card::card_slid_rect`]) as the bar slides.
+    fn cover_card_layer<'a>(
+        &self,
+        card: Option<Element<'a, Message>>,
+        place: crate::update::bar_over_cover::CardPlace,
+    ) -> Element<'a, Message> {
         use crate::{
-            update::theater::{
-                ease_in_out_cubic, lerp_rect, reveal_fill, rising_rect, theater_geometry,
-            },
-            widgets::overflow_pin::OverflowPin,
+            state::TransientChrome,
+            widgets::{cover_card, overflow_pin::OverflowPin, pointer_gate::PointerGate},
         };
-
-        let Some(reveal) = self.theater.reveal else {
-            return Vec::new();
-        };
-        let Some(fill) = reveal_fill(&reveal, std::time::Instant::now()) else {
-            return Vec::new();
-        };
-        let window = iced::Size::new(self.window.width, self.window.height);
-        let field = Self::theater_field();
-        let black = |alpha: f32| iced::Color {
-            a: alpha,
-            ..iced::Color::BLACK
-        };
-        let scrim_alpha = 0.65 * fill;
-        let scrim = iced::widget::opaque(
-            container(iced::widget::Space::new())
+        let Some(card) = card else {
+            return iced::widget::Space::new()
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .style(move |_theme| container::Style {
-                    background: Some(black(scrim_alpha).into()),
-                    ..Default::default()
-                }),
-        )
-        .boxed();
-
-        let Some(source) = reveal.rect else {
-            let rect = rising_rect(window, fill);
-            let panel = container(self.theater_composite(window))
-                .width(Length::Fixed(rect.width))
-                .height(Length::Fixed(rect.height))
-                .style(move |_theme| container::Style {
-                    shadow: iced::Shadow {
-                        color: black(0.55 * (1.0 - fill)),
-                        offset: iced::Vector::new(0.0, -8.0),
-                        blur_radius: 28.0,
-                    },
-                    ..Default::default()
-                });
-            return vec![
-                scrim,
-                OverflowPin::new(panel).position(rect.position()).boxed(),
-            ];
+                .boxed();
         };
-
-        let geometry = theater_geometry(window, self.queue_lyrics_panel_data().is_some());
-        let cover_rect = lerp_rect(source, geometry.cover, fill);
-        let fade_field = move |alpha: f32| iced::Color {
-            a: field.a * alpha,
-            ..field
-        };
-        let mut layers = vec![
-            scrim,
-            container(iced::widget::Space::new())
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(move |_theme| container::Style {
-                    background: Some(fade_field(fill).into()),
-                    ..Default::default()
-                })
-                .boxed(),
-        ];
-        // The lyrics rise from below the window, fading in as they come, and
-        // settle with the cover (no backdrop of their own: nothing but the
-        // text moves). The column runs the window's full height with its
-        // active line centered, so the travel is a full column height: at
-        // rest every line starts under the window's bottom edge.
-        if let Some(lyrics_rect) = geometry.lyrics {
-            let rise = ease_in_out_cubic(((fill - 0.2) / 0.8).clamp(0.0, 1.0));
-            layers.push(
-                OverflowPin::new(container(self.theater_lyrics_column(lyrics_rect, rise)))
-                    .position(iced::Point::new(
-                        lyrics_rect.x,
-                        lyrics_rect.y + (1.0 - rise) * lyrics_rect.height * LYRICS_REVEAL_TRAVEL,
-                    ))
-                    .boxed(),
-            );
-        }
-        let cover = container(self.theater_cover_panel())
-            .width(Length::Fixed(cover_rect.width))
-            .height(Length::Fixed(cover_rect.height))
-            .style(move |_theme| container::Style {
-                shadow: iced::Shadow {
-                    color: black(0.45),
-                    offset: iced::Vector::new(0.0, 6.0),
-                    blur_radius: 24.0,
-                },
-                ..Default::default()
-            });
-        layers.push(
-            OverflowPin::new(cover)
-                .position(cover_rect.position())
-                .boxed(),
+        let clip = place.clip;
+        let card_at = cover_card::card_slid_rect(
+            place.area,
+            place.position,
+            self.lifted_bar.offset(std::time::Instant::now()),
         );
-        layers
+        let in_clip = container(PointerGate::new(
+            OverflowPin::new(iced::widget::opaque(card))
+                .position(iced::Point::new(card_at.x - clip.x, card_at.y - clip.y)),
+            self.lifted_bar.chrome.is_shown(),
+        ))
+        .width(Length::Fixed(clip.width))
+        .height(Length::Fixed(clip.height));
+        OverflowPin::new(in_clip)
+            .position(iced::Point::new(clip.x, clip.y))
+            .boxed()
+    }
+
+    /// The card's heart: the playing song's star, `None` with no song
+    /// playing (a station, nothing queued), where the card draws none.
+    pub(crate) fn cover_card_starred(&self) -> Option<bool> {
+        self.playing()
+            .song()
+            .map(|_| self.is_current_track_starred())
+    }
+
+    /// The Now Playing card for the cover `place` names, on the ground the
+    /// Card Surface setting picks.
+    fn cover_card(
+        &self,
+        bar: &widgets::PlayerBarViewData,
+        place: crate::update::bar_over_cover::CardPlace,
+    ) -> Element<'static, widgets::PlayerBarMessage> {
+        use crate::widgets::cover_card::{self, CoverCardData};
+        let rest = cover_card::card_rect(place.area, place.position);
+        cover_card::cover_card(CoverCardData {
+            bar,
+            starred: self.cover_card_starred(),
+            song_menu: crate::widgets::context_menu::open_state_for(
+                self.open_menu.as_ref(),
+                &crate::app_message::ContextMenuId::CoverCardSong,
+            ),
+            has_local_path: !self.settings.local_music_path.is_empty(),
+            ground: self.cover_card_ground(place.host),
+            size: rest.size(),
+            cover: place.area.size(),
+            at_top: place.at_top(),
+        })
+    }
+
+    /// The card's ground: the Card Surface setting, read against what the
+    /// cover's tint job has read. Over a cover that is not the playing one
+    /// (Browsing Art following a view) it is Theme whatever the setting: the
+    /// playing cover's colour there would be another album's. Floating
+    /// (`host` `None`) it keeps the setting: the colour is the playing
+    /// song's, which the card names, and no other picture sits under it to
+    /// contradict it. Tinted is Theme until the cover's colour is read, then
+    /// fades it in.
+    fn cover_card_ground(
+        &self,
+        host: Option<crate::update::bar_over_cover::BarHost>,
+    ) -> crate::widgets::cover_card::CardGround {
+        use nokkvi_data::types::player_settings::CoverCardSurface;
+
+        use crate::widgets::cover_card::CardGround;
+        if self.settings.player_bar_card_surface == CoverCardSurface::Theme
+            || host.is_some_and(|host| !self.host_shows_playing_cover(host))
+        {
+            return CardGround::Theme;
+        }
+        let light = crate::theme::is_light_mode();
+        self.cover_card_tint().and_then(|t| t.tint).map_or(
+            CardGround::Theme,
+            |(dark, light_tone)| CardGround::Tinted {
+                color: if light { light_tone } else { dark },
+                shown: self.cover_card_ground_shown(std::time::Instant::now()),
+            },
+        )
     }
 
     /// Theater Mode's layout (see `update/theater.rs`). A fixed four-layer
     /// `Stack`, because `Stack` matches child state by position: the panel,
     /// the two bottom-band layers (real or placeholder), and the chrome, which
     /// stays mounted at the same index and only moves.
+    /// The player bar under its right-click menu: the settings that shape
+    /// the bar (`pane_setting_menu(PanelKind::PlayerBar)`: the seek bar's
+    /// style, the mode buttons it shows, Reset to Defaults), a second door
+    /// to its Settings section like a pane's menu. A menu inside the bar
+    /// keeps its own right press (the metadata strip's song menu).
+    fn player_bar_with_menu<'a>(&'a self, bar: Element<'a, Message>) -> Element<'a, Message> {
+        use nokkvi_data::types::pane_layout::PanelKind;
+        self.chrome_with_settings_menu(
+            bar,
+            crate::app_message::ContextMenuId::PlayerBar,
+            self.pane_setting_menu(PanelKind::PlayerBar),
+        )
+    }
+
+    /// The Now Playing card under its own right-click menu
+    /// (`cover_card_menu`: the settings that shape the card, none of the
+    /// docked bar's). Its song row keeps its own right press (the song's
+    /// menu, `widgets::cover_card`).
+    fn cover_card_with_menu<'a>(&'a self, card: Element<'a, Message>) -> Element<'a, Message> {
+        self.chrome_with_settings_menu(
+            card,
+            crate::app_message::ContextMenuId::CoverCard,
+            self.cover_card_menu(),
+        )
+    }
+
+    /// `base` under a right-click menu of settings `groups`, as `id`. A menu
+    /// inside `base` keeps its own right press.
+    fn chrome_with_settings_menu<'a>(
+        &'a self,
+        base: Element<'a, Message>,
+        id: crate::app_message::ContextMenuId,
+        groups: Vec<Vec<widgets::context_menu::PanelMenuEntry<Message>>>,
+    ) -> Element<'a, Message> {
+        use crate::widgets::context_menu;
+        let entries = context_menu::join_panel_groups(groups);
+        let (is_open, position, on_change) =
+            context_menu::panel_menu_open_state(id, self.open_menu.as_ref(), Message::SetOpenMenu);
+        context_menu::context_menu(
+            base,
+            entries,
+            |entry, _length| entry.view(),
+            is_open,
+            position,
+            on_change,
+        )
+        .inner_menus_first()
+        .boxed()
+    }
+
     fn theater_view<'a>(&'a self, player_bar: Element<'a, Message>) -> Element<'a, Message> {
         use crate::widgets::overflow_pin::OverflowPin;
 
         let now = std::time::Instant::now();
         let menu_open = self.open_menu.is_some();
         // The cover on the left, the lyrics beside it, on the cover field.
-        let panel = self.theater_composite(iced::Size::new(self.window.width, self.window.height));
+        let panel = self.theater_panel();
         // The cursor hides on idle, as in a video player. `mouse_area` applies
         // this only where the content reports no interaction of its own, and
         // any other interaction (leaving theater included) restores it.
@@ -1503,21 +1515,37 @@ impl Nokkvi {
             .boxed()
     }
 
-    /// Theater Mode's cover panel: the shared artwork panel helper fed the
-    /// PLAYING subject (never the centred row). Radio shows the station's art
-    /// or the tower glyph; the queue shows the playing album's cover with the
-    /// over-cover visualizer. The lyrics are a separate column beside it
-    /// ([`Self::theater_composite`]).
-    fn theater_cover_panel(&self) -> Element<'_, Message> {
-        use crate::widgets::{
-            base_slot_list_layout::{
-                ArtworkPlaceholder, PanelShape, single_artwork_panel_with_visualizer_and_menu,
+    /// Theater Mode's now-playing panel (see [`Self::playing_panel`]).
+    fn theater_panel(&self) -> Element<'_, Message> {
+        self.playing_panel(PlayingSurface::Theater)
+    }
+
+    /// A panel showing the PLAYING subject (never the centred row), built by
+    /// the shared artwork panel helper from up to three layers: the cover,
+    /// the over-cover visualizer and the lyrics.
+    ///
+    /// Theater Mode fills the window with all three, and the pane layout's
+    /// Now Playing panel stacks them in a pane. Cover, Visualizer and Lyrics
+    /// are the same panel with one layer each, so the three can sit in panes
+    /// of their own. A layer draws in one place at a time: with a Visualizer
+    /// or Lyrics panel on screen, Now Playing leaves that layer to it
+    /// (`over_cover_host`, `lyrics_host`).
+    ///
+    /// Radio shows the station's art or the tower glyph, and no lyrics.
+    pub(crate) fn playing_panel(&self, surface: PlayingSurface) -> Element<'_, Message> {
+        use crate::{
+            app_message::ContextMenuId,
+            update::layout::OverCoverHost,
+            widgets::{
+                base_slot_list_layout::{
+                    ArtworkPlaceholder, single_artwork_panel_with_visualizer_and_menu,
+                },
+                context_menu::panel_menu_open_state,
             },
-            context_menu::{PanelMenuEntry, panel_menu_open_state},
         };
 
         let is_radio = self.active_playback.is_radio();
-        let cover_hidden = Self::theater_cover_hidden();
+        let cover_hidden = self.playing_cover_hidden(surface);
         let placeholder = if cover_hidden {
             ArtworkPlaceholder::Backdrop
         } else if is_radio {
@@ -1525,47 +1553,36 @@ impl Nokkvi {
         } else {
             ArtworkPlaceholder::Blank
         };
-        // With the cover hidden there is no picture to keep square, so the
-        // panel fills the window: Bars and Lines span its width undistorted
-        // and Scope stays a centred circle sized by the shorter side.
-        let shape = if cover_hidden {
-            PanelShape::Fill
-        } else {
-            PanelShape::FollowColumnMode
+        let shape = self.playing_panel_shape(surface);
+        let (over_art, boat) = match surface {
+            PlayingSurface::Theater | PlayingSurface::NowPlaying => {
+                self.over_cover_overlays_for(OverCoverHost::NowPlaying)
+            }
+            PlayingSurface::Artwork => self.over_cover_overlays_for(OverCoverHost::Artwork),
+            PlayingSurface::Visualizer => {
+                let (over_art, boat) = self.over_cover_overlays_for(OverCoverHost::Visualizer);
+                // The pane is the visualizer's own: Bars and Lines take its
+                // whole height, not the share the Visualizer Height setting
+                // gives them over a cover.
+                (over_art.map(|(viz, mode, _)| (viz, mode, 1.0)), boat)
+            }
+            PlayingSurface::Lyrics => (None, None),
         };
-        let (over_art, boat) = self.over_cover_overlays();
-
-        let mut entries = vec![PanelMenuEntry::exit_theater(Message::Theater(
-            crate::app_message::TheaterMessage::Exit,
-        ))];
-        if let Some(album_id) = self.current_queue_song_cover_key() {
-            entries.push(PanelMenuEntry::refresh_artwork(Message::Artwork(
-                crate::app_message::ArtworkMessage::RefreshAlbumArtwork(album_id.to_string()),
-            )));
-        }
-        if self.milkdrop_mode_active() {
-            entries.extend(crate::widgets::context_menu::milkdrop_panel_entries(
-                self.milkdrop.locked,
-                self.milkdrop
-                    .on_screen
-                    .as_deref()
-                    .is_some_and(|name| self.milkdrop.library.is_favorite(name)),
-                |c| Message::Milkdrop(crate::app_message::MilkdropMessage::Control(c)),
-            ));
-        }
-        let (menu_open, menu_position, on_menu_change) = panel_menu_open_state(
-            crate::app_message::ContextMenuId::TheaterPanel,
-            self.open_menu.as_ref(),
-            Message::SetOpenMenu,
-        );
+        let entries = self.playing_panel_menu(surface, over_art.is_some());
+        // Theater Mode's panel is alone on screen; the pane layout's can all
+        // be up at once, so each has its own menu.
+        let menu_id = surface
+            .panel()
+            .map_or(ContextMenuId::TheaterPanel, ContextMenuId::LayoutPanel);
+        let (menu_open, menu_position, on_menu_change) =
+            panel_menu_open_state(menu_id, self.open_menu.as_ref(), Message::SetOpenMenu);
 
         single_artwork_panel_with_visualizer_and_menu(
-            self.theater_now_playing_cover(),
+            self.surface_cover(surface),
             over_art,
             boat,
-            // The lyrics have their own column beside the cover.
-            None,
-            None::<fn(f32) -> Message>,
+            self.playing_lyrics(surface),
+            Some(|delta| Message::Queue(views::QueueMessage::LyricsWheel(delta))),
             placeholder,
             shape,
             crate::widgets::beat_scale::CoverScale {
@@ -1577,6 +1594,204 @@ impl Nokkvi {
             menu_position,
             on_menu_change,
         )
+    }
+
+    /// The rows of `surface`'s right-click menu. It reads as groups, like
+    /// the row menus: what the panel does, the settings a pane of the pane
+    /// layout lists with their Reset to Defaults ([`Self::pane_setting_menu`];
+    /// Theater Mode lists none), and the MilkDrop preset where the preset is
+    /// drawn (`draws_visualizer`). Browsing Art's menu opens on the name of
+    /// what it follows, the playing song here.
+    pub(crate) fn playing_panel_menu(
+        &self,
+        surface: PlayingSurface,
+        draws_visualizer: bool,
+    ) -> Vec<crate::widgets::context_menu::PanelMenuEntry<Message>> {
+        use crate::widgets::context_menu::PanelMenuEntry;
+        let mut panel_group = vec![match surface {
+            PlayingSurface::Theater => PanelMenuEntry::exit_theater(Message::Theater(
+                crate::app_message::TheaterMessage::Exit,
+            )),
+            PlayingSurface::NowPlaying
+            | PlayingSurface::Visualizer
+            | PlayingSurface::Lyrics
+            | PlayingSurface::Artwork => PanelMenuEntry::enter_theater(Message::Theater(
+                crate::app_message::TheaterMessage::Toggle,
+            )),
+        }];
+        if surface.shows_cover()
+            && let Some(album_id) = self.current_queue_song_cover_key()
+        {
+            panel_group.push(PanelMenuEntry::refresh_artwork(Message::Artwork(
+                crate::app_message::ArtworkMessage::RefreshAlbumArtwork(album_id.to_string()),
+            )));
+        }
+        let preset_group = if self.milkdrop_mode_active() && draws_visualizer {
+            crate::widgets::context_menu::milkdrop_panel_entries(
+                self.milkdrop.locked,
+                self.milkdrop
+                    .on_screen
+                    .as_deref()
+                    .is_some_and(|name| self.milkdrop.library.is_favorite(name)),
+                |c| Message::Milkdrop(crate::app_message::MilkdropMessage::Control(c)),
+            )
+        } else {
+            Vec::new()
+        };
+        let mut groups = vec![panel_group];
+        if let Some(panel) = surface.panel() {
+            groups.extend(self.pane_setting_menu(panel));
+        } else if !self.playing_cover_hidden(surface) {
+            // Theater Mode is no pane: its menu lists its own cover fit,
+            // while it shows the cover as a picture, and at Native Shape
+            // whether the cover's edges fill the screen beside it.
+            groups.push(Self::cover_fit_rows(
+                crate::update::pane_settings::PaneSetting::TheaterCoverFit,
+                crate::theme::theater_cover_fit(),
+            ));
+            groups.push(self.theater_extend_edges_rows());
+        }
+        groups.push(preset_group);
+        let entries = crate::widgets::context_menu::join_panel_groups(groups);
+        // Browsing Art follows a view or the playing song: its menu names
+        // which (`artwork_pane_view_menu` under a view).
+        match surface {
+            PlayingSurface::Artwork => crate::widgets::context_menu::with_menu_title(
+                self.browsing_art_title(crate::state::ArtSubject::Playing),
+                entries,
+            ),
+            PlayingSurface::Theater
+            | PlayingSurface::NowPlaying
+            | PlayingSurface::Visualizer
+            | PlayingSurface::Lyrics => entries,
+        }
+    }
+
+    /// How `surface`'s panel sizes itself. With the cover hidden there is
+    /// no picture to keep square, so the panel fills its rect: Bars and
+    /// Lines span its width undistorted and Scope stays a centred circle
+    /// sized by the shorter side. Theater Mode follows the Theater Cover Fit
+    /// setting and a pane of the pane layout the Cover Pane Fit setting,
+    /// each its own choice and neither the artwork column's mode, which
+    /// only the views' column and the queue's cover follow (Theater Mode
+    /// followed it until 2026-12-09, so stretching the theater cover took
+    /// a Stretched column mode plus its fit).
+    pub(crate) fn playing_panel_shape(
+        &self,
+        surface: PlayingSurface,
+    ) -> crate::widgets::base_slot_list_layout::PanelShape {
+        use crate::widgets::base_slot_list_layout::PanelShape;
+        if self.playing_cover_hidden(surface) {
+            return PanelShape::Fill;
+        }
+        match surface {
+            PlayingSurface::Theater => PanelShape::CoverPane(crate::theme::theater_cover_fit()),
+            PlayingSurface::NowPlaying | PlayingSurface::Artwork => self.cover_pane_shape(),
+            // Never reached: these two always hide the cover.
+            PlayingSurface::Visualizer | PlayingSurface::Lyrics => PanelShape::Fill,
+        }
+    }
+
+    /// The shape of a pane that shows a cover at Cover Pane Fit: Now
+    /// Playing, Browsing Art on the playing song or following a view. While
+    /// a pane is held in the layout editor a Native cover leaves the
+    /// backdrop beside it plain ([`PanelShape::PlainNative`]), so the drop
+    /// region `pane_grid` paints under the panes shows in the bands, as it
+    /// did before Extend Cover Edges. Theater Mode never has the editor open.
+    ///
+    /// [`PanelShape::PlainNative`]: crate::widgets::base_slot_list_layout::PanelShape::PlainNative
+    pub(crate) fn cover_pane_shape(&self) -> crate::widgets::base_slot_list_layout::PanelShape {
+        use nokkvi_data::types::player_settings::CoverPaneFit;
+
+        use crate::widgets::base_slot_list_layout::PanelShape;
+        match crate::theme::cover_pane_fit() {
+            CoverPaneFit::Native if self.lifted_pane().is_some() => PanelShape::PlainNative,
+            fit => PanelShape::CoverPane(fit),
+        }
+    }
+
+    /// The fit choices for the right-click menu of a surface that shows the
+    /// cover as a picture, the one in force (`current`) checked, each under
+    /// the menu's own words for what it does to the picture, each sending
+    /// `setting`: Cover Pane Fit on the panes (Now Playing, Browsing Art;
+    /// which panes list them is `pane_setting_menu`'s to say), Theater
+    /// Cover Fit on Theater Mode's.
+    pub(crate) fn cover_fit_rows(
+        setting: crate::update::pane_settings::PaneSetting,
+        current: nokkvi_data::types::player_settings::CoverPaneFit,
+    ) -> Vec<crate::widgets::context_menu::PanelMenuEntry<Message>> {
+        use nokkvi_data::types::player_settings::CoverPaneFit;
+
+        use crate::{
+            app_message::LayoutMessage, update::pane_settings::PaneSettingValue,
+            widgets::context_menu::PanelMenuEntry,
+        };
+        let mut entries: Vec<PanelMenuEntry<Message>> = CoverPaneFit::ALL
+            .into_iter()
+            .map(|fit| {
+                PanelMenuEntry::cover_fit(
+                    fit,
+                    fit == current,
+                    Message::Layout(LayoutMessage::SetPaneSetting(
+                        setting,
+                        PaneSettingValue::Choice(fit.as_label()),
+                    )),
+                )
+            })
+            .collect();
+        // The group says what its choices are about.
+        if !entries.is_empty() {
+            let first = entries.remove(0).starts_titled_group("Cover Fit");
+            entries.insert(0, first);
+        }
+        entries
+    }
+
+    /// What a Visualizer or Lyrics panel says in place of a layer it has
+    /// nothing to draw for, so an empty pane is not a mystery. `None` while
+    /// the layer draws, and for the other surfaces.
+    pub(crate) fn playing_panel_hint(&self, surface: PlayingSurface) -> Option<&'static str> {
+        use nokkvi_data::types::player_settings::{LyricsMode, VisualizationMode};
+        match surface {
+            PlayingSurface::Visualizer => (self.settings.visualization_mode
+                == VisualizationMode::Off)
+                .then_some("The visualizer is off"),
+            PlayingSurface::Lyrics => {
+                if self.playing_lyrics(surface).is_some() {
+                    None
+                } else if self.active_playback.is_radio() {
+                    Some("Stations have no lyrics")
+                } else if self.settings.lyrics_mode == LyricsMode::Off {
+                    Some("Lyrics are off")
+                } else if !(self.playback.playing || self.playback.paused) {
+                    Some("Lyrics show while a song plays")
+                } else {
+                    // Auto, and this song has none (or Toggle Lyrics hid them).
+                    Some("No lyrics showing for this song")
+                }
+            }
+            PlayingSurface::Theater | PlayingSurface::NowPlaying | PlayingSurface::Artwork => None,
+        }
+    }
+
+    /// The two visualizer slots for the active mode
+    /// (`visualizer::resolve_placement`), with the Visualizer panel's claim
+    /// on top: while that panel has the visualizer, a Bars or Lines placed
+    /// in the bottom band draws in the panel instead. One source for the
+    /// bottom-band and the over-cover render sites, so they never disagree.
+    fn visualizer_slots(
+        &self,
+        bars: crate::visualizer_config::VisualizerPlacement,
+        lines: crate::visualizer_config::VisualizerPlacement,
+    ) -> widgets::visualizer::VisualizerSlots {
+        let mut slots =
+            widgets::visualizer::resolve_placement(self.settings.visualization_mode, bars, lines);
+        if self.visualizer_panel_hosts()
+            && let Some(mode) = slots.bottom_band.take()
+        {
+            slots.over_art = Some(mode);
+        }
+        slots
     }
 
     /// Push the bottom-band visualizer and its surfing boat onto `stack`:
@@ -1606,11 +1821,7 @@ impl Nokkvi {
         // render site below, so the two can never disagree.
         let (bottom_band_mode, spills) = {
             let cfg = self.visualizer_config.read();
-            let slots = widgets::visualizer::resolve_placement(
-                self.settings.visualization_mode,
-                cfg.bars.placement,
-                cfg.lines.placement,
-            );
+            let slots = self.visualizer_slots(cfg.bars.placement, cfg.lines.placement);
             let spills = slots
                 .over_art
                 .is_some_and(|mode| widgets::visualizer::reflection_spills(&cfg, mode));
@@ -1754,7 +1965,7 @@ impl Nokkvi {
             let toast_text = iced::widget::text(&toast.message)
                 .color(crate::theme::toast_level_color(toast.level))
                 .font(crate::theme::ui_font())
-                .size(crate::theme::fs(14))
+                .size(TOAST_TEXT_SIZE)
                 .width(Length::Fill)
                 .align_x(h_align);
 
@@ -1770,7 +1981,8 @@ impl Nokkvi {
                 );
                 (1.0 - offset) * widgets::player_bar::player_bar_height() + 12.0
             } else if self.screen == Screen::Home {
-                widgets::player_bar::player_bar_height()
+                self.bottom_chrome_reserve()
+                    .max(self.lifted_bar_on_window_bottom())
             } else {
                 12.0 // Just a bit of margin from bottom
             };
@@ -1778,12 +1990,12 @@ impl Nokkvi {
             let (left_inset, right_inset) = self.toast_insets();
             let toast_bar = container(
                 container(toast_text)
-                    .padding([4, 12])
+                    .padding([TOAST_PAD_Y, 12.0])
                     .style(|_theme: &iced::Theme| container::Style {
                         background: Some(crate::theme::bg0_hard().into()),
                         border: iced::Border {
                             color: crate::theme::bg3(),
-                            width: 1.0,
+                            width: TOAST_BORDER,
                             radius: crate::theme::ui_border_radius(),
                         },
                         ..Default::default()
@@ -2069,7 +2281,7 @@ impl Nokkvi {
 
     /// Build `AlbumsViewData` from current app state. Shared by the main pane
     /// and the browsing-panel split-view branch.
-    fn build_albums_view_data(
+    pub(crate) fn build_albums_view_data(
         &self,
         in_browsing_panel: bool,
         stable_viewport: bool,
@@ -2087,7 +2299,6 @@ impl Nokkvi {
             window_width: chrome.pane_width,
             window_height: chrome.pane_height,
             chrome,
-            scale_factor: self.window.scale_factor,
             modifiers: self.window.keyboard_modifiers,
             total_album_count: self.library.counts.albums,
             loading: self.library.albums.shows_loading(),
@@ -2104,7 +2315,7 @@ impl Nokkvi {
 
     /// Build `ArtistsViewData` from current app state. Shared by the main pane
     /// and the browsing-panel split-view branch.
-    fn build_artists_view_data(
+    pub(crate) fn build_artists_view_data(
         &self,
         in_browsing_panel: bool,
         stable_viewport: bool,
@@ -2125,7 +2336,6 @@ impl Nokkvi {
             window_width: chrome.pane_width,
             window_height: chrome.pane_height,
             chrome,
-            scale_factor: self.window.scale_factor,
             modifiers: self.window.keyboard_modifiers,
             total_artist_count: self.library.counts.artists,
             loading: self.library.artists.shows_loading(),
@@ -2142,7 +2352,7 @@ impl Nokkvi {
 
     /// Build `SongsViewData` from current app state. Shared by the main pane
     /// and the browsing-panel split-view branch.
-    fn build_songs_view_data(
+    pub(crate) fn build_songs_view_data(
         &self,
         in_browsing_panel: bool,
         stable_viewport: bool,
@@ -2159,7 +2369,6 @@ impl Nokkvi {
             window_width: chrome.pane_width,
             window_height: chrome.pane_height,
             chrome,
-            scale_factor: self.window.scale_factor,
             modifiers: self.window.keyboard_modifiers,
             total_song_count: self.library.counts.songs,
             loading: self.library.songs.shows_loading(),
@@ -2176,7 +2385,7 @@ impl Nokkvi {
 
     /// Build `GenresViewData` from current app state. Shared by the main pane
     /// and the browsing-panel split-view branch.
-    fn build_genres_view_data(
+    pub(crate) fn build_genres_view_data(
         &self,
         in_browsing_panel: bool,
         stable_viewport: bool,
@@ -2194,7 +2403,6 @@ impl Nokkvi {
             window_width: chrome.pane_width,
             window_height: chrome.pane_height,
             chrome,
-            scale_factor: self.window.scale_factor,
             modifiers: self.window.keyboard_modifiers,
             total_genre_count: self.library.counts.genres,
             loading: self.library.genres.shows_loading(),
@@ -2206,6 +2414,116 @@ impl Nokkvi {
                 column_dropdown_trigger_bounds,
                 open_menu: self.open_menu.as_ref(),
             },
+        }
+    }
+
+    /// Build `PlaylistsViewData` from current app state. Shared by the view
+    /// and the pane layout's Browsing Art pane.
+    pub(crate) fn build_playlists_view_data(
+        &self,
+        bleed: ArtworkBleed,
+    ) -> views::PlaylistsViewData<'_> {
+        let (column_dropdown_open, column_dropdown_trigger_bounds) =
+            column_dropdown_state(&self.open_menu, View::Playlists);
+        let chrome = self.library_page_chrome(LibraryPage::Playlists);
+        views::PlaylistsViewData {
+            playlists: &self.library.playlists,
+            playlist_artwork: &self.artwork.playlist.mini.snapshot,
+            playlist_collage_artwork: &self.artwork.playlist.collage.snapshot,
+            album_art: &self.artwork.album_art.snapshot,
+            playlist_custom_art: &self.artwork.playlist_custom_art.snapshot,
+            playlist_custom_large_art: &self.artwork.playlist_custom_large_art.snapshot,
+            window_width: chrome.pane_width,
+            window_height: chrome.pane_height,
+            chrome,
+            modifiers: self.window.keyboard_modifiers,
+            total_playlist_count: self.library.counts.playlists,
+            loading: self.library.playlists.shows_loading(),
+            stable_viewport: self.settings.stable_viewport,
+            bleed,
+            default_playlist_name: &self.settings.default_playlist_name,
+            session_user_id: &self.session_user_id,
+            smart_available: self.rules_editor.caps_state.smart_available(),
+            caps_fetch_failed: self.rules_editor.caps_state.fetch_failed(),
+            overlay: views::OverlayMenuViewData {
+                column_dropdown_open,
+                column_dropdown_trigger_bounds,
+                open_menu: self.open_menu.as_ref(),
+            },
+        }
+    }
+
+    /// Build `HarbourViewData` from current app state. Shared by the view
+    /// and the pane layout's Browsing Art pane.
+    pub(crate) fn build_harbour_view_data(
+        &self,
+        bleed: ArtworkBleed,
+    ) -> views::HarbourViewData<'_> {
+        let chrome = self.library_page_chrome(LibraryPage::Harbour);
+        views::HarbourViewData {
+            harbour: &self.harbour,
+            shelf_style: self.harbour_shelf_style(),
+            trawl_crate: &self.trawl.mix,
+            instant_mix_playing: self.instant_mix_playing(),
+            album_art: &self.artwork.album_art.snapshot,
+            placeholders: &self.artwork.placeholders.snapshot,
+            large_artwork: &self.artwork.large_artwork.snapshot,
+            playlist_custom_art: &self.artwork.playlist_custom_art.snapshot,
+            playlist_custom_large_art: &self.artwork.playlist_custom_large_art.snapshot,
+            playlist_collage: &self.artwork.playlist.collage.snapshot,
+            genre_collage: &self.artwork.genre.collage.snapshot,
+            window_width: chrome.pane_width,
+            window_height: chrome.pane_height,
+            chrome,
+            modifiers: self.window.keyboard_modifiers,
+            bleed,
+            stable_viewport: self.settings.stable_viewport,
+            harbour_boat: &self.harbour_scene.boat,
+            harbour_sea_bars: &self.harbour_scene.sea_bars,
+            harbour_sea_phase: self.harbour_scene.sea_phase,
+            harbour_sea_cycle: self.harbour_scene.sea_cycle,
+            harbour_music: &self.harbour_scene.music,
+        }
+    }
+
+    /// Build `RadiosViewData` from current app state. Shared by the view
+    /// and the pane layout's Browsing Art pane: the station's panel is drawn by
+    /// one of the two, and the over-cover visualizer with it.
+    pub(crate) fn build_radios_view_data(&self, bleed: ArtworkBleed) -> views::RadiosViewData<'_> {
+        let filtered_stations = self.filter_radio_stations();
+        // Over-cover visualizer + boat over the station artwork — the
+        // same shared overlays as the Queue now-playing cover.
+        let (over_art_visualizer, over_art_boat) =
+            self.over_cover_overlays_for(crate::update::layout::OverCoverHost::Radios);
+        let chrome = self.library_page_chrome(LibraryPage::Radios);
+        views::RadiosViewData {
+            cover_beat_scale: self.cover_beat_scale(std::time::Instant::now()),
+            stations: filtered_stations,
+            window_width: chrome.pane_width,
+            window_height: chrome.pane_height,
+            chrome,
+            loading: false, // TODO: add loading state for radio stations
+            total_station_count: self.library.radio_stations.len(),
+            stable_viewport: self.settings.stable_viewport,
+            bleed,
+            modifiers: self.window.keyboard_modifiers,
+            open_menu: self.open_menu.as_ref(),
+            // Prefer the LIBRARY copy of the playing station (fresh
+            // coverArt token after an upload/reset reload) over the
+            // active_playback snapshot taken at play time; fall back
+            // to the snapshot when the library list lacks it. The
+            // view derives the now-playing row id from this too.
+            playing_station: self.active_playback.radio_station().map(|s| {
+                self.library
+                    .radio_stations
+                    .iter()
+                    .find(|ls| ls.id == s.id)
+                    .unwrap_or(s)
+            }),
+            radio_art: &self.artwork.radio_art.snapshot,
+            radio_large_art: &self.artwork.radio_large_art.snapshot,
+            over_art_visualizer,
+            over_art_boat,
         }
     }
 
@@ -2222,8 +2540,9 @@ impl Nokkvi {
         if !self.lyrics_layer_wanted() || !self.active_playback.is_queue() {
             return None;
         }
-        // MilkDrop replaces the cover, so there is no cover to frost.
-        if self.milkdrop_mode_active() {
+        // MilkDrop replaces the cover it draws over, so there is no cover
+        // to frost: unless the lyrics have a surface MilkDrop is not on.
+        if self.milkdrop_mode_active() && self.lyrics_share_the_visualizer() {
             return None;
         }
         let level = self.settings.lyrics_backdrop_blur;
@@ -2247,6 +2566,29 @@ impl Nokkvi {
     /// boat rides only the Lines over-cover mode while visible. Both render
     /// regardless of play state — when audio pauses no fresh FFT chunk arrives so
     /// they freeze in place rather than vanish — matching the bottom-band path.
+    /// [`Self::over_cover_overlays`] for one of the panels that can draw
+    /// them, or nothing when another panel on screen draws them instead
+    /// (`over_cover_yields`): the visualizer pipeline and the MilkDrop
+    /// renderer each hold one state, so two panels drawing them in one frame
+    /// would overwrite each other's targets.
+    pub(crate) fn over_cover_overlays_for(
+        &self,
+        host: crate::update::layout::OverCoverHost,
+    ) -> (
+        Option<(
+            widgets::visualizer::Visualizer,
+            widgets::visualizer::VisualizationMode,
+            f32,
+        )>,
+        Option<crate::widgets::base_slot_list_layout::OverCoverBoat<'_>>,
+    ) {
+        if self.over_cover_yields(host) {
+            (None, None)
+        } else {
+            self.over_cover_overlays()
+        }
+    }
+
     pub(crate) fn over_cover_overlays(
         &self,
     ) -> (
@@ -2263,12 +2605,9 @@ impl Nokkvi {
         // the per-glyph halo is what keeps text readable over the motion).
         let (over_art_mode, height_percent, opacity, mirror, reflection, spills) = {
             let cfg = self.visualizer_config.read();
-            let mode = widgets::visualizer::resolve_placement(
-                self.settings.visualization_mode,
-                cfg.bars.placement,
-                cfg.lines.placement,
-            )
-            .over_art;
+            let mode = self
+                .visualizer_slots(cfg.bars.placement, cfg.lines.placement)
+                .over_art;
             (
                 mode,
                 cfg.height_percent,
@@ -2321,9 +2660,16 @@ impl Nokkvi {
     /// slides in over it, and the lowered bar, which docks beside the
     /// artwork column instead).
     pub(crate) fn reflection_spill_floor(&self) -> f32 {
+        // In a pane the water stops at the pane's own bottom edge: under it
+        // is another pane, not the cover's own surroundings.
+        if !self.theater.active
+            && let Some(floor) = self.over_cover_pane_floor()
+        {
+            return floor;
+        }
         let bar_under_artwork = !self.theater.active && self.lowered_player_bar_width().is_none();
         let bar = if bar_under_artwork {
-            widgets::player_bar::player_bar_height()
+            self.window_chrome_height(ChromeEdge::Bottom)
         } else {
             0.0
         };
@@ -2342,11 +2688,23 @@ impl Nokkvi {
     /// Width the queue renders at: the split view's queue pane, or the full
     /// content pane. The render and `resync_slot_counts` both read this.
     pub(crate) fn queue_pane_width(&self) -> f32 {
-        if self.queue_in_split_pane() {
-            self.content_pane_width() * QUEUE_PANE_FRACTION
+        let host = self.view_box(View::Queue).width;
+        // In a pane of the layout the queue shares its width only where the
+        // split view is drawn there (`split_view_active`): a pane too narrow
+        // for both draws the queue alone.
+        let shares =
+            self.queue_in_split_pane() && (!self.layout_active() || self.queue_pane_fits_split());
+        if shares {
+            host * QUEUE_PANE_FRACTION
         } else {
-            self.content_pane_width()
+            host
         }
+    }
+
+    /// Height the queue lays out against: the window, or its pane's virtual
+    /// height (`PaneBox`). The render and `resync_slot_counts` both read this.
+    pub(crate) fn queue_pane_height(&self) -> f32 {
+        self.view_box(View::Queue).height
     }
 
     /// Whether one of the queue header's dropdowns (the columns cog or the
@@ -2371,13 +2729,17 @@ impl Nokkvi {
     /// equals the count the queue renders. See
     /// [`queue_effective_chrome`](crate::views::queue::view::queue_effective_chrome).
     pub(crate) fn queue_chrome_inputs(&self) -> crate::views::queue::view::QueueChromeInputs<'_> {
-        let toolbar_collapsed = self.queue_page.common.toolbar_collapsed(
-            crate::theme::is_autohide_toolbar(),
-            self.queue_header_menu_open(),
-        );
+        // The Compact toolbar is always the slim strip, so the queue builds
+        // its playlist identity at the strip's size and never opens the
+        // detail block (which would change the header's height).
+        let toolbar_collapsed = crate::theme::is_toolbar_compact()
+            || self.queue_page.common.toolbar_collapsed(
+                crate::theme::is_autohide_toolbar(),
+                self.queue_header_menu_open(),
+            );
         crate::views::queue::view::QueueChromeInputs {
             pane_width: self.queue_pane_width(),
-            window_height: self.window.height,
+            window_height: self.queue_pane_height(),
             toolbar_collapsed,
             toolbar_overlay: crate::theme::is_autohide_toolbar(),
             playlist_comment: self
@@ -2387,6 +2749,11 @@ impl Nokkvi {
             // The detail block renders only under the revealed toolbar.
             strip_expanded: self.queue_page.playlist_strip_expanded && !toolbar_collapsed,
             select_visible: self.queue_page.column_visibility.select,
+            // Only where the queue fills the content area: in a pane
+            // beside other panes it is the list alone.
+            show_artwork: self.queue_has_artwork_panel(),
+            // The box the width and height above come from.
+            in_pane: self.view_box(View::Queue).in_pane,
         }
     }
 
@@ -2401,9 +2768,14 @@ impl Nokkvi {
                 .playlist_editor
                 .as_ref()
                 .is_some_and(|editor| editor.rules_session().is_some());
+        // Beside the queue in a pane of the layout only where that pane has
+        // room for both; in a narrower one the split view takes the content
+        // area while the queue has the keyboard (`split_zoomed`).
         !rules_session
             && ((in_editor && self.browsing_panel.is_some())
-                || (self.current_view == View::Queue && self.queue_in_split_pane()))
+                || (self.view_on_screen(View::Queue)
+                    && self.queue_in_split_pane()
+                    && (!self.layout_active() || self.queue_pane_fits_split())))
     }
 
     /// Whether `page` renders in the browsing pane rather than the main view.
@@ -2509,17 +2881,32 @@ impl Nokkvi {
             ),
             LibraryPage::Harbour => (false, view_menu_open(View::Harbour), false),
         };
-        let (pane_width, pane_height) = if self.library_page_in_browsing_pane(page) {
+        let in_browsing_pane = self.library_page_in_browsing_pane(page);
+        let (pane_width, pane_height, in_pane) = if in_browsing_pane {
+            // The browsing panel splits whatever the queue (or the editor,
+            // which fills the content area) renders in, so its page is in a
+            // pane of a custom layout exactly where the queue is: never in
+            // the classic split view, nor in the zoomed one.
+            let host = self.view_box(View::Queue);
             (
-                self.content_pane_width() * BROWSER_PANE_FRACTION,
-                self.window.height - crate::widgets::slot_list::TAB_BAR_HEIGHT,
+                host.width * BROWSER_PANE_FRACTION,
+                host.height - crate::widgets::slot_list::TAB_BAR_HEIGHT,
+                host.in_pane,
             )
         } else {
-            (self.content_pane_width(), self.window.height)
+            let host = page
+                .view()
+                .map_or_else(|| self.full_content_box(), |view| self.view_box(view));
+            (host.width, host.height, host.in_pane)
         };
         crate::widgets::slot_list::SlotListChrome {
             pane_width,
             pane_height,
+            in_pane,
+            // The Browsing Art pane stands in for the column of every view in a
+            // pane. A page in the browsing panel is no pane's view (the
+            // pane follows the keyboard, which the queue beside it has).
+            show_artwork: in_browsing_pane || !self.artwork_pane_on_screen(),
             toolbar_collapsed: collapsible
                 && self
                     .library_page_common(page)
@@ -2537,11 +2924,30 @@ impl Nokkvi {
         let (column_dropdown_open, column_dropdown_trigger_bounds) =
             column_dropdown_state(&self.open_menu, View::Queue);
         let (sync_menu_open, sync_menu_trigger_bounds) = queue_sync_menu_state(&self.open_menu);
-        let lyrics = self.queue_lyrics_panel_data();
-        let lyrics_blurred_cover = self.lyrics_blurred_cover_for_view();
-        let (over_art_visualizer, over_art_boat) = self.over_cover_overlays();
+        // With a Lyrics or Now Playing panel on screen the sheet draws
+        // there, and the queue's cover stays a cover.
+        let hosts_lyrics = !self.lyrics_yields(crate::update::layout::LyricsHost::Queue);
+        let lyrics = hosts_lyrics
+            .then(|| self.queue_lyrics_panel_data())
+            .flatten();
+        let lyrics_blurred_cover = hosts_lyrics
+            .then(|| self.lyrics_blurred_cover_for_view())
+            .flatten();
+        let (over_art_visualizer, over_art_boat) =
+            self.over_cover_overlays_for(crate::update::layout::OverCoverHost::Queue);
         let chrome = self.queue_chrome_inputs();
         views::QueueViewData {
+            theater_corner_rise: self
+                .theater_corner_rise(crate::update::bar_over_cover::BarHost::QueueArtwork),
+            bar_over_cover_row: self
+                .queue_column_lists_bar_over_cover()
+                .then_some(self.settings.player_bar_over_cover),
+            bar_over_cover_style: (self.queue_column_lists_bar_over_cover()
+                && self.settings.player_bar_over_cover)
+                .then(|| self.settings.player_bar_over_cover_style.as_label()),
+            bar_over_cover_auto_hide: (self.queue_column_lists_bar_over_cover()
+                && self.settings.player_bar_over_cover)
+                .then_some(self.settings.player_bar_over_cover_auto_hide),
             queue_songs: self.filter_queue_songs(),
             album_art: &self.artwork.album_art.snapshot,
             placeholders: &self.artwork.placeholders.snapshot,
@@ -2549,9 +2955,11 @@ impl Nokkvi {
             window_width: chrome.pane_width,
             window_height: chrome.window_height,
             chrome,
-            scale_factor: self.window.scale_factor,
             modifiers: self.window.keyboard_modifiers,
-            current_playing_song_id: self.scrobble.current_song_id.clone(),
+            // The queue's own song, also while a station plays: the Queue
+            // view shows the queue (its playing row, its big cover), and the
+            // Radios view the station (the owner's call, 2026-12-12).
+            current_playing_song_id: self.queue_song_id().map(str::to_owned),
             current_playing_entry_id: self.queue_current.entry_id,
             // Playing locks the panel to the playing track's cover; so does a
             // pause under the lyrics layer (`lyrics` is `Some` only while the
@@ -2613,16 +3021,14 @@ impl Nokkvi {
     pub(crate) fn queue_lyrics_panel_data(
         &self,
     ) -> Option<crate::widgets::lyrics_viewport::LyricsPanelData<'_>> {
-        // `is_queue()` is the DEFAULT ActivePlayback (true when stopped/never
-        // played), and `current_song_id` is BOTH seeded from the restored
-        // queue at login and retained after a CLI/MPRIS stop (the queue cursor
-        // survives `stop()`) — so neither means audio is live. The real gate
-        // is the transport: playing or paused. Stopped / never-played leaves
-        // the cover art bare.
+        // A queue song is BOTH seeded from the restored queue at login and
+        // retained after a CLI/MPRIS stop (the queue cursor survives
+        // `stop()`), so `playing()` naming one does not mean audio is live.
+        // The real gate is the transport: playing or paused. Stopped /
+        // never-played leaves the cover art bare.
         (self.lyrics_layer_wanted()
-            && self.active_playback.is_queue()
             && (self.playback.playing || self.playback.paused)
-            && self.scrobble.current_song_id.is_some())
+            && self.playing().song().is_some())
         .then(|| {
             // The outgoing sheet's dissolve progress is read continuously here
             // (the per-frame tick redraws); the 100 ms playback tick
@@ -2661,8 +3067,7 @@ impl Nokkvi {
             let resolved_no_match = self.lyrics.doc.lines.is_empty()
                 && dissolve.is_none()
                 && self.lyrics.matched_song_id.is_some()
-                && self.lyrics.matched_song_id.as_deref()
-                    == self.scrobble.current_song_id.as_deref();
+                && self.lyrics.matched_song_id.as_deref() == self.queue_song_id();
             crate::widgets::lyrics_viewport::LyricsPanelData {
                 lines: &self.lyrics.doc.lines,
                 synced: self.lyrics.doc.synced,
@@ -2672,8 +3077,8 @@ impl Nokkvi {
                 clock_ms: self.lyrics.clock_ms,
                 word_highlight: self.settings.lyrics_word_highlight,
                 align: self.settings.lyrics_alignment,
-                font_scale: self.settings.lyrics_font_size_px as f32
-                    / nokkvi_data::types::player_settings::LYRICS_FONT_SIZE_PX_DEFAULT as f32,
+                text_size: self.settings.lyrics_text_size,
+                other_lines: self.settings.lyrics_other_lines,
             }
         })
     }
@@ -2682,6 +3087,49 @@ impl Nokkvi {
     // Navigation Bar: Delegate to nav_bar component
     // -------------------------------------------------------------------------
 
+    /// The sidebar's view data. `content_on_left` is whether the content it
+    /// leads to is on its left (the pane layout docked it on a right edge).
+    pub(crate) fn side_nav_view_data(&self, content_on_left: bool) -> widgets::SideNavBarData {
+        // Settings has no NavView counterpart; the sidebar treats it
+        // as Queue (`settings_open` flag below highlights it instead).
+        let side_nav_view: widgets::NavView =
+            Option::<widgets::NavView>::from(self.current_view).unwrap_or(widgets::NavView::Queue);
+        // Mirror the top-nav library state into the side-nav so
+        // the footer trigger + popover see the same source of
+        // truth (shared via `library_filter_view_data`).
+        let lib = self.library_filter_view_data();
+        let nav_hidden = self.nav_hidden();
+        widgets::SideNavBarData {
+            content_on_left,
+            current_view: side_nav_view,
+            tabs: self.shown_tabs(),
+            show_harbour: !nav_hidden.hides(widgets::nav_bar::NavItem::Harbour),
+            show_library_picker: !nav_hidden.hides(widgets::nav_bar::NavItem::Libraries),
+            menu_at_end: self.settings.nav_menu_at_end,
+            harbour_at_start: self.nav_tab_order().harbour_leads(&nav_hidden),
+            tab_menu: nav_tab_menu_state(&self.open_menu),
+            button_menu: nav_button_menu_state(&self.open_menu),
+            nav_focus: self.nav_focus,
+            settings_open: self.current_view == View::Settings,
+            editor_session_active: self.playlist_editor.is_some(),
+            editor_active: matches!(self.current_view, View::PlaylistEditor),
+            harbour_active: matches!(self.current_view, View::Harbour) && self.keyboard_has_list(),
+            no_view_shown: !self.keyboard_has_list(),
+            library_count: lib.count,
+            active_library_count: lib.active_count,
+            library_selector_open: lib.popover_open,
+            library_selector_bounds: lib.trigger_bounds,
+            library_rows: lib.rows,
+            hamburger_open: matches!(
+                self.open_menu,
+                Some(crate::app_message::OpenMenu::Hamburger)
+            ),
+            is_light_mode: crate::theme::is_light_mode(),
+            show_close_to_tray: self.settings.show_tray_icon,
+            private_mode: self.private_mode.is_on(),
+        }
+    }
+
     /// Navigation bar - delegates to nav_bar component with playback data.
     ///
     /// `effective_width` is the horizontal extent the nav-bar actually
@@ -2689,6 +3137,14 @@ impl Nokkvi {
     /// slot list's (`lowered_player_bar_width`). The nav bar uses this width
     /// to drive its responsive collapse breakpoints.
     fn navigation_bar(&self, effective_width: f32) -> Element<'_, Message> {
+        // Use the nav_bar component, mapping NavBarMessage to app Message
+        widgets::nav_bar(self.nav_bar_view_data(effective_width))
+            .map(map_nav_bar_message)
+            .boxed()
+    }
+
+    /// The top nav bar's view data, for a bar `effective_width` wide.
+    pub(crate) fn nav_bar_view_data(&self, effective_width: f32) -> widgets::NavBarViewData {
         // Convert app::View to widgets::NavView for the component. Settings
         // is not a nav-bar column — fall back to Queue (ignored when
         // `settings_open` is set, which highlights the settings icon instead).
@@ -2722,14 +3178,22 @@ impl Nokkvi {
 
         // One lookup feeds both the open flag and the menu position.
         let (strip_context_open, strip_context_position) = strip_context_state(&self.open_menu);
+        let nav_hidden = self.nav_hidden();
 
-        let nav_bar_data = widgets::NavBarViewData {
+        widgets::NavBarViewData {
             current_view: current_nav_view,
-            tab_order: self.nav_tab_order(),
+            tabs: self.shown_tabs(),
+            show_harbour: !nav_hidden.hides(widgets::nav_bar::NavItem::Harbour),
+            show_library_picker: !nav_hidden.hides(widgets::nav_bar::NavItem::Libraries),
+            menu_at_end: self.settings.nav_menu_at_end,
+            harbour_at_start: self.nav_tab_order().harbour_leads(&nav_hidden),
+            tab_menu: nav_tab_menu_state(&self.open_menu),
+            button_menu: nav_button_menu_state(&self.open_menu),
             nav_focus: self.nav_focus,
             editor_session_active: self.playlist_editor.is_some(),
             editor_active: matches!(self.current_view, View::PlaylistEditor),
-            harbour_active: matches!(self.current_view, View::Harbour),
+            harbour_active: matches!(self.current_view, View::Harbour) && self.keyboard_has_list(),
+            no_view_shown: !self.keyboard_has_list(),
             track_title,
             track_artist,
             track_album,
@@ -2761,20 +3225,15 @@ impl Nokkvi {
             library_selector_open,
             library_selector_bounds,
             library_rows,
-        };
-
-        // Use the nav_bar component, mapping NavBarMessage to app Message
-        widgets::nav_bar(nav_bar_data)
-            .map(map_nav_bar_message)
-            .boxed()
+        }
     }
 
     /// Main content area - dispatches to current view's page
-    fn main_content(&self, bleed: ArtworkBleed) -> Element<'_, Message> {
-        // Borrow the pre-computed large_artwork snapshot (refreshed after each LRU mutation).
-        // This avoids re-creating the HashMap on every render frame.
-        let large_artwork = &self.artwork.large_artwork.snapshot;
-
+    fn main_content<'a>(
+        &'a self,
+        bleed: ArtworkBleed,
+        pane_docked: crate::layout_view::PaneDocked<'a>,
+    ) -> Element<'a, Message> {
         // =====================================================================
         // Split-view layout for playlist edit mode or browsing panel toggle
         // =====================================================================
@@ -2834,7 +3293,25 @@ impl Nokkvi {
             return editor.rules_view(rules_data);
         }
 
+        // `pane_docked` holds bars only while the grid is drawn
+        // (`chrome_place`, `side_nav_place`), so no other branch leaves one
+        // undrawn.
+        if self.layout_active() {
+            return self.layout_content(pane_docked);
+        }
         if self.split_view_active() {
+            return self.split_view_content();
+        }
+        self.page_content(self.current_view, bleed)
+    }
+
+    /// The split view: the queue (or a Tracks playlist-editor session) beside
+    /// the browsing panel, inside whatever the queue renders in (the content
+    /// area, or its pane).
+    pub(crate) fn split_view_content(&self) -> Element<'_, Message> {
+        let large_artwork = &self.artwork.large_artwork.snapshot;
+        let in_editor = self.current_view == View::PlaylistEditor;
+        {
             use iced::widget::{column as col, row as r};
 
             // LEFT pane: the editor's own buffer on the editor view, else the
@@ -2945,7 +3422,9 @@ impl Nokkvi {
                 let similar_source = self.similar_songs.as_ref().map(|s| &s.source);
                 let is_editing = self.playlist_editor.is_some();
                 let tab_bar = panel
-                    .tab_bar(similar_source, is_editing)
+                    .tab_bar(similar_source, is_editing, |tab| {
+                        self.browsing_tab_allowed(tab)
+                    })
                     .map(Message::BrowsingPanel);
 
                 // Delegate to the active view's existing page. Each page's
@@ -2998,7 +3477,6 @@ impl Nokkvi {
                             window_width: chrome.pane_width,
                             window_height: chrome.pane_height,
                             chrome,
-                            scale_factor: self.window.scale_factor,
                             modifiers: self.window.keyboard_modifiers,
                             source,
                             loading,
@@ -3028,15 +3506,16 @@ impl Nokkvi {
                 .height(Length::Fill)
                 .style(pane_border_style(browser_focused));
 
-            return r![queue_container, browser_container]
+            r![queue_container, browser_container]
                 .height(Length::Fill)
-                .boxed();
+                .boxed()
         }
+    }
 
-        // =====================================================================
-        // Normal single-view layout
-        // =====================================================================
-        match self.current_view {
+    /// One view's page, sized for where it renders (`view_box`): the whole
+    /// content area, or its pane.
+    pub(crate) fn page_content(&self, view: View, bleed: ArtworkBleed) -> Element<'_, Message> {
+        match view {
             // The editor renders through its own split block above this match
             // (see the `current_view == View::PlaylistEditor` branch). This arm
             // is a defensive fallback for the unreachable case where a session
@@ -3080,117 +3559,26 @@ impl Nokkvi {
                     .map(Message::Genres)
                     .boxed()
             }
-            View::Playlists => {
-                let (column_dropdown_open, column_dropdown_trigger_bounds) =
-                    column_dropdown_state(&self.open_menu, View::Playlists);
-                let chrome = self.library_page_chrome(LibraryPage::Playlists);
-                let view_data = views::PlaylistsViewData {
-                    playlists: &self.library.playlists,
-                    playlist_artwork: &self.artwork.playlist.mini.snapshot,
-                    playlist_collage_artwork: &self.artwork.playlist.collage.snapshot,
-                    album_art: &self.artwork.album_art.snapshot,
-                    playlist_custom_art: &self.artwork.playlist_custom_art.snapshot,
-                    playlist_custom_large_art: &self.artwork.playlist_custom_large_art.snapshot,
-                    window_width: chrome.pane_width,
-                    window_height: chrome.pane_height,
-                    chrome,
-                    scale_factor: self.window.scale_factor,
-                    modifiers: self.window.keyboard_modifiers,
-                    total_playlist_count: self.library.counts.playlists,
-                    loading: self.library.playlists.shows_loading(),
-                    stable_viewport: self.settings.stable_viewport,
-                    bleed,
-                    default_playlist_name: &self.settings.default_playlist_name,
-                    session_user_id: &self.session_user_id,
-                    smart_available: self.rules_editor.caps_state.smart_available(),
-                    caps_fetch_failed: self.rules_editor.caps_state.fetch_failed(),
-                    overlay: views::OverlayMenuViewData {
-                        column_dropdown_open,
-                        column_dropdown_trigger_bounds,
-                        open_menu: self.open_menu.as_ref(),
-                    },
-                };
-                self.playlists_page
-                    .view(view_data)
-                    .map(Message::Playlists)
-                    .boxed()
-            }
+            View::Playlists => self
+                .playlists_page
+                .view(self.build_playlists_view_data(bleed))
+                .map(Message::Playlists)
+                .boxed(),
             View::Settings => self
                 .settings_page
                 .view(self.window.width, self.window.height)
                 .map(Message::Settings)
                 .boxed(),
-            View::Harbour => {
-                let chrome = self.library_page_chrome(LibraryPage::Harbour);
-                self.harbour_page
-                    .view(views::HarbourViewData {
-                        harbour: &self.harbour,
-                        shelf_style: self.harbour_shelf_style(),
-                        trawl_crate: &self.trawl.mix,
-                        instant_mix_playing: self.instant_mix_playing(),
-                        album_art: &self.artwork.album_art.snapshot,
-                        placeholders: &self.artwork.placeholders.snapshot,
-                        large_artwork: &self.artwork.large_artwork.snapshot,
-                        playlist_custom_art: &self.artwork.playlist_custom_art.snapshot,
-                        playlist_custom_large_art: &self.artwork.playlist_custom_large_art.snapshot,
-                        playlist_collage: &self.artwork.playlist.collage.snapshot,
-                        genre_collage: &self.artwork.genre.collage.snapshot,
-                        window_width: chrome.pane_width,
-                        window_height: chrome.pane_height,
-                        chrome,
-                        modifiers: self.window.keyboard_modifiers,
-                        bleed,
-                        stable_viewport: self.settings.stable_viewport,
-                        harbour_boat: &self.harbour_scene.boat,
-                        harbour_sea_bars: &self.harbour_scene.sea_bars,
-                        harbour_sea_phase: self.harbour_scene.sea_phase,
-                        harbour_sea_cycle: self.harbour_scene.sea_cycle,
-                        harbour_music: &self.harbour_scene.music,
-                    })
-                    .map(Message::Harbour)
-                    .boxed()
-            }
-            View::Radios => {
-                let filtered_stations = self.filter_radio_stations();
-                // Over-cover visualizer + boat over the station artwork — the
-                // same shared overlays as the Queue now-playing cover.
-                let (over_art_visualizer, over_art_boat) = self.over_cover_overlays();
-                let chrome = self.library_page_chrome(LibraryPage::Radios);
-                let view_data = views::RadiosViewData {
-                    stations: filtered_stations,
-                    window_width: chrome.pane_width,
-                    window_height: chrome.pane_height,
-                    chrome,
-                    scale_factor: self.window.scale_factor,
-                    loading: false, // TODO: add loading state for radio stations
-                    total_station_count: self.library.radio_stations.len(),
-                    stable_viewport: self.settings.stable_viewport,
-                    bleed,
-                    modifiers: self.window.keyboard_modifiers,
-                    open_menu: self.open_menu.as_ref(),
-                    // Prefer the LIBRARY copy of the playing station (fresh
-                    // coverArt token after an upload/reset reload) over the
-                    // active_playback snapshot taken at play time; fall back
-                    // to the snapshot when the library list lacks it. The
-                    // view derives the now-playing row id from this too.
-                    playing_station: self.active_playback.radio_station().map(|s| {
-                        self.library
-                            .radio_stations
-                            .iter()
-                            .find(|ls| ls.id == s.id)
-                            .unwrap_or(s)
-                    }),
-                    radio_art: &self.artwork.radio_art.snapshot,
-                    radio_large_art: &self.artwork.radio_large_art.snapshot,
-                    over_art_visualizer,
-                    over_art_boat,
-                    cover_beat_scale: self.cover_beat_scale(std::time::Instant::now()),
-                };
-                self.radios_page
-                    .view(view_data)
-                    .map(Message::Radios)
-                    .boxed()
-            }
+            View::Harbour => self
+                .harbour_page
+                .view(self.build_harbour_view_data(bleed))
+                .map(Message::Harbour)
+                .boxed(),
+            View::Radios => self
+                .radios_page
+                .view(self.build_radios_view_data(bleed))
+                .map(Message::Radios)
+                .boxed(),
         }
     }
 }

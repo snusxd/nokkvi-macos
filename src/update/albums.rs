@@ -3,16 +3,16 @@
 use iced::{Task, widget::image};
 use nokkvi_data::{
     backend::albums::AlbumUIViewData,
-    types::{ItemKind, album::AlbumInfo, paged_buffer::PageSlot},
+    types::{ItemKind, album::AlbumInfo, batch::BatchItem, paged_buffer::PageSlot},
 };
 use tracing::debug;
 
 use crate::{
     Nokkvi, View,
-    app_message::{ArtworkMessage, FindMessage, Message, MiniArt, NavigationMessage},
+    app_message::{ArtworkMessage, Message, MiniArt, NavigationMessage},
     state::CENTRE_SETTLE,
-    update::{AlbumsTarget, PagedLoad, Reload},
-    views::{self, AlbumsAction, AlbumsMessage, HasCommonAction},
+    update::{AlbumsTarget, PagedLoad, Reload, components::RowItems},
+    views::{self, AlbumsAction, AlbumsMessage},
 };
 
 /// Whether each ask about a centred row is wanted
@@ -74,6 +74,9 @@ impl Nokkvi {
     /// - the list is on screen: the current view, or the split view's active
     ///   tab, and not behind Theater Mode. It also loads at login behind the
     ///   start view and reloads in the background under any view;
+    /// - its artwork panel, the one place the answer shows, has a place to
+    ///   draw: with the pane layout's Browsing Art pane up, only the view that
+    ///   pane follows has one (`view_artwork_shown`);
     /// - no roulette spin is sweeping it, and no find-and-expand chain is
     ///   paging through it: either centres rows in passing, and the reload
     ///   an answer's broadcast triggers would feed a spin its next row or
@@ -83,6 +86,7 @@ impl Nokkvi {
     pub(crate) fn centred_ask_allowed(&self, view: View) -> bool {
         !self.theater.active
             && self.panel_art_steered(Some(view))
+            && self.view_artwork_shown(view)
             && self.roulette.is_none()
             && self.pending_expand.target.is_none()
     }
@@ -339,9 +343,13 @@ impl Nokkvi {
         {
             self.artwork.drop_large_cover(&id);
             self.artwork.large_artwork_hashes.remove(&id);
-            return self
-                .center_large_artwork_load_task(self.current_view)
-                .unwrap_or_else(Task::none);
+            // Whichever view on screen centres it.
+            let tasks: Vec<Task<Message>> = self
+                .views_on_screen()
+                .into_iter()
+                .filter_map(|view| self.center_large_artwork_load_task(view))
+                .collect();
+            return Task::batch(tasks);
         }
         Task::none()
     }
@@ -670,17 +678,12 @@ impl Nokkvi {
     }
 
     /// Whether a step in `source`'s list (`None`: the Similar tab) steers the
-    /// big panel: the current view's list, and the browsing panel's active
-    /// tab while the split view is up. The pointer scrolls either pane;
+    /// big panel: a list on screen (the current view's, or any pane's), and
+    /// the browsing panel's active tab while the split view is up. The pointer scrolls either pane;
     /// keyboard focus (`current_target_view`) names only one of them, and
     /// stays on the Queue while the mouse works a browsing tab.
     pub(crate) fn panel_art_steered(&self, source: Option<View>) -> bool {
-        source == Some(self.current_view)
-            || (self.split_view_active()
-                && self
-                    .browsing_panel
-                    .as_ref()
-                    .is_some_and(|panel| panel.active_view.view() == source))
+        source.is_some_and(|view| self.view_on_screen(view)) || self.browsing_tab_shows(source)
     }
 
     /// A navigation step in `source`'s list (`None`: the Similar tab, as in
@@ -692,9 +695,10 @@ impl Nokkvi {
     /// is on its way or its own is cached, else it waits as the newest row
     /// until that cover lands. A step in any other list (a shelf or a buffer
     /// landing behind another view) loads directly and leaves the gate
-    /// alone, so it can neither replace nor clear the waiting row. A load
-    /// with another trigger (a view switch, an expand, a page landing, the
-    /// playing song) calls its loader directly.
+    /// alone, so it can neither replace nor clear the waiting row. A step
+    /// in a list with no artwork panel to draw (`view_artwork_shown`)
+    /// loads nothing. A load with another trigger (a view switch, an
+    /// expand, a page landing, the playing song) calls its loader directly.
     pub(crate) fn panel_art_step(
         &mut self,
         source: Option<View>,
@@ -702,6 +706,13 @@ impl Nokkvi {
     ) -> Task<Message> {
         use crate::state::{PANEL_ART_OVERDUE, PanelArtStep};
 
+        // A list whose artwork panel is drawn nowhere (the pane layout's
+        // Browsing Art pane is every view's column and follows another view) has
+        // no panel to load a cover for. The pane loads the centred row's
+        // when it comes to follow this list (`artwork_subject_changed_task`).
+        if source.is_some_and(|view| !self.view_artwork_shown(view)) {
+            return Task::none();
+        }
         if !self.panel_art_steered(source) || self.artwork.panel_gate.another_list_waits(source) {
             return self.load_panel_art(target);
         }
@@ -1023,111 +1034,48 @@ impl Nokkvi {
             );
         }
 
-        // User-driven changes (search edit, sort, refresh) supersede any
-        // in-flight find-and-expand chain. FocusAndExpand dispatched by the
-        // chain itself produces ExpandAlbum, which is not in this list.
-        if matches!(
-            action,
-            AlbumsAction::SearchChanged(_)
-                | AlbumsAction::SortModeChanged(_)
-                | AlbumsAction::SortOrderChanged(_)
-                | AlbumsAction::RefreshViewData
-        ) {
-            self.cancel_pending_expand();
-        }
-
-        // Handle common actions (SearchChanged, SortModeChanged, SortOrderChanged)
-        if let Some(task) = self.handle_common_view_action(
-            action.as_common(),
-            Message::LoadAlbums,
-            "persist_albums_prefs",
-            self.albums_page.common.current_sort_mode,
-            self.albums_page.common.sort_ascending,
-            |shell, vt, asc| async move { shell.settings().set_albums_prefs(vt, asc).await },
-        ) {
-            return task;
-        }
-
         match action {
-            AlbumsAction::PlayAlbum(album_id_str, force) => {
-                // Browsing panel: redirect play → add to queue (insert at
-                // drag-drop position when one is pending, else append). An
-                // add, so it runs before the play prologue.
-                let id_ref = album_id_str.as_str();
-                if let Some(task) = self.redirect_play_to_queue_in_browsing_panel(
-                    |app| {
-                        app.add_entity_to_queue_task(
-                            &app.library.albums,
-                            id_ref,
-                            "album",
-                            |a| a.id.clone(),
-                            |a| a.name.clone(),
-                            |shell, id| async move { shell.add_album_to_queue(&id).await },
-                        )
-                    },
-                    |app, pos| {
-                        app.insert_entity_to_queue_at_position_task(
-                            &app.library.albums,
-                            id_ref,
-                            "album",
-                            pos,
-                            |a| a.id.clone(),
-                            |a| a.name.clone(),
-                            |shell, id, position| async move {
-                                shell.insert_album_at_position(&id, position).await
-                            },
-                        )
-                    },
-                ) {
-                    return task;
+            AlbumsAction::Common(common) => {
+                // A search, sort or refresh supersedes an in-flight
+                // find-and-expand chain.
+                if common.reloads() {
+                    self.cancel_pending_expand();
                 }
-                // Each branch runs its own play prologue once it has a row to
-                // play: Append and Play only guards (it keeps the queue and
-                // anything still filling it); `play_entity_task` guards and
-                // enters a new playback context.
-                // AppendAndPlay: append album songs to queue and start playing
-                use nokkvi_data::types::player_settings::EnterBehavior;
-                if self.settings.enter_behavior == EnterBehavior::AppendAndPlay
-                    && let Ok(index) = album_id_str.parse::<usize>()
-                    && let Some(album) = self.library.albums.get(index)
-                {
-                    let id = album.id.clone();
-                    let name = album.name.clone();
-                    let shuffle = self.activate_shuffle_directive(force, false);
-                    self.guard_play_action();
-                    self.clear_active_playlist();
-                    return self.shell_fire_and_forget_task(
-                        move |shell| async move { shell.add_album_and_play(&id, shuffle).await },
-                        format!("Playing '{name}'"),
-                        "append album and play",
-                    );
-                }
-                // PlayAll / PlaySingle: replace queue with album (PlaySingle = PlayAll for albums)
-                let shuffle = self.activate_shuffle_directive(force, false);
-                return self.play_entity_task(
-                    |app| &app.library.albums,
-                    &album_id_str,
-                    "album",
-                    |a| a.id.clone(),
-                    move |shell, id| async move { shell.play_album(&id, shuffle).await },
+                return self.handle_common_view_action(
+                    common,
+                    Message::LoadAlbums,
+                    "persist_albums_prefs",
+                    self.albums_page.common.current_sort_mode,
+                    self.albums_page.common.sort_ascending,
+                    |shell, vt, asc| async move { shell.settings().set_albums_prefs(vt, asc).await },
                 );
             }
-            AlbumsAction::AddBatchToQueue(payload) => {
-                return self.add_or_insert_batch_to_queue_task(payload);
+            AlbumsAction::PlayAlbum(album_id_str, force) => {
+                let Some(album) = album_id_str
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| self.library.albums.get(index))
+                else {
+                    return Task::none();
+                };
+                let album_id = album.id.clone();
+                let items = RowItems::row(BatchItem::Album(album.id.clone()), album.name.clone());
+                return self.activate_row_task(View::Albums, items, force, move |app, _| {
+                    let shuffle = app.activate_shuffle_directive(force, false);
+                    app.queue_play_task(
+                        move |shell| async move { shell.play_album(&album_id, shuffle).await },
+                        || Message::Navigation(NavigationMessage::QueueAfterPlay),
+                        "Failed to play album".into(),
+                    )
+                });
             }
-            AlbumsAction::PlayBatch(payload, force) => {
-                self.albums_page
-                    .common
-                    .slot_list
-                    .clear_selection_indices_only();
-                return self.play_batch_task(payload, force);
-            }
+            AlbumsAction::Row(action) => return self.handle_row_action(action),
             AlbumsAction::PlaySelection(payload, force) => {
                 self.albums_page
                     .common
                     .slot_list
                     .clear_selection_indices_only();
-                return self.play_selection_task(payload, force);
+                return self.play_selection_task(crate::View::Albums, payload, force);
             }
             AlbumsAction::LoadLargeArtwork(album_id_str) => {
                 if let Ok(index) = album_id_str.parse::<usize>() {
@@ -1172,9 +1120,6 @@ impl Nokkvi {
                     }
                 }
             }
-            AlbumsAction::LoadPage(offset) => {
-                return self.handle_albums_load_page(offset);
-            }
             AlbumsAction::ExpandAlbum(album_id) => {
                 // Load tracks for the album and send them back to the view
                 let id = album_id.clone();
@@ -1202,42 +1147,27 @@ impl Nokkvi {
                 return Task::batch([artwork_task, info_task, tracks_task]);
             }
             AlbumsAction::PlayAlbumFromTrack(album_id, track_idx, force) => {
-                // Browsing panel: redirect play → add song to queue, before
-                // the play prologue since it is an add.
-                if self.library_play_adds_to_queue() {
-                    let song_id = self
-                        .albums_page
-                        .expansion
-                        .children
-                        .get(track_idx)
-                        .map(|s| s.id.clone());
-                    if let Some(sid) = song_id {
-                        let title = self
-                            .albums_page
-                            .expansion
-                            .children
-                            .get(track_idx)
-                            .map_or_else(|| "song".to_string(), |s| s.title.clone());
-                        return self.shell_fire_and_forget_task(
-                            move |shell| async move {
-                                shell.add_song_to_queue_by_id(&sid, &album_id).await
-                            },
-                            format!("Added '{title}' to queue"),
-                            "add song to queue",
-                        );
-                    }
+                // The item is the track itself: Append & Play adds that one
+                // track, Play All plays its album from it.
+                let Some(track) = self.albums_page.expansion.children.get(track_idx) else {
                     return Task::none();
-                }
-                let shuffle = self.activate_shuffle_directive(force, true);
-                return self.queue_play_task(
-                    move |shell| async move {
-                        shell
-                            .play_album_from_track(&album_id, track_idx, shuffle)
-                            .await
-                    },
-                    || Message::Navigation(NavigationMessage::SwitchView(View::Queue)),
-                    "Failed to play album from track".into(),
+                };
+                let items = RowItems::row(
+                    BatchItem::Song(Box::new(track.clone().into())),
+                    track.title.clone(),
                 );
+                return self.activate_row_task(View::Albums, items, force, move |app, _| {
+                    let shuffle = app.activate_shuffle_directive(force, true);
+                    app.queue_play_task(
+                        move |shell| async move {
+                            shell
+                                .play_album_from_track(&album_id, track_idx, shuffle)
+                                .await
+                        },
+                        || Message::Navigation(NavigationMessage::QueueAfterPlay),
+                        "Failed to play album from track".into(),
+                    )
+                });
             }
 
             AlbumsAction::SetRating(item_id, kind, new_rating) => {
@@ -1262,60 +1192,15 @@ impl Nokkvi {
             AlbumsAction::ToggleStar(item_id, kind, star) => {
                 return self.toggle_star_with_revert_task(item_id, kind, star);
             }
-            AlbumsAction::AddBatchToMix(seeds) => {
-                return self.add_seeds_to_mix(seeds);
-            }
-            AlbumsAction::InstantMix(request) => {
-                return self.start_instant_mix(request);
-            }
-            AlbumsAction::AddBatchToPlaylist(payload) => {
-                return self.handle_add_batch_to_playlist(payload);
-            }
-            AlbumsAction::PlayNext(id) => {
-                use nokkvi_data::types::batch::{BatchItem, BatchPayload};
-                let payload = BatchPayload::new().with_item(BatchItem::Album(id));
-                return self.play_next_batch_task(payload);
-            }
-            AlbumsAction::ShowInfo(item) => {
-                return self.update(Message::InfoModal(
-                    crate::widgets::info_modal::InfoModalMessage::Open(item),
-                ));
-            }
-            AlbumsAction::ShowInFolder(album_id) => {
-                return self.show_album_in_folder_task(album_id);
-            }
-            AlbumsAction::ShowSongInFolder(path) => {
-                return self.handle_show_in_folder(path);
-            }
             AlbumsAction::RefreshArtwork(album_id) => {
                 return self.update(Message::Artwork(ArtworkMessage::RefreshAlbumArtwork(
                     album_id,
                 )));
             }
-            AlbumsAction::FindSimilar(id, seed_name) => {
-                return Task::done(Message::Find(FindMessage::Similar { id, seed_name }));
-            }
-            AlbumsAction::TopSongs(artist_name, artist_id) => {
-                return Task::done(Message::Find(FindMessage::TopSongs {
-                    artist_name,
-                    artist_id,
-                }));
-            }
             AlbumsAction::ColumnVisibilityChanged(col, value) => {
                 return self.persist_column_visibility(col, value);
             }
-            // Common actions: `handle_common_view_action` above returned early for
-            // each of these. `None` has nothing to do.
-            AlbumsAction::SearchChanged(_)
-            | AlbumsAction::SortModeChanged(_)
-            | AlbumsAction::SortOrderChanged(_)
-            | AlbumsAction::RefreshViewData
-            | AlbumsAction::CenterOnPlaying
-            | AlbumsAction::NavigateAndFilter(..)
-            | AlbumsAction::NavigateAndExpandArtist(_)
-            | AlbumsAction::SimilarArtists(_)
-            | AlbumsAction::NavigateAndExpandGenre(_)
-            | AlbumsAction::None => {}
+            AlbumsAction::None => {}
         }
 
         cmd.map(Message::Albums)

@@ -43,7 +43,48 @@ use items::{ActivateKind, SettingValue, SettingsEntry};
 // `ThemeRow::preview` fields without naming the type.
 #[cfg(test)]
 pub(crate) use sub_lists::ThemePreviewColors;
-pub(crate) use sub_lists::{FontSubListState, SubListState, ThemeRow, ThemeSubListState};
+pub(crate) use sub_lists::{FontRow, FontSubListState, SubListState, ThemeRow, ThemeSubListState};
+
+/// The Interface and Playback tabs' rows as the Settings view builds them,
+/// for a surface outside Settings that lists a setting under the row's own
+/// words (the pane menus, `update/pane_settings.rs`). Built from placeholder
+/// data: a row's label, its choices and its `default` are the schema's; its
+/// `value` is not the live one.
+pub(crate) fn interface_and_playback_rows() -> Vec<items::SettingItem> {
+    let interface =
+        items_interface::build_interface_items(&items_interface::InterfaceSettingsData::default());
+    let playback =
+        items_playback::build_playback_items(&items_playback::PlaybackSettingsData::default());
+    // The rows only the Mini Player bar style shows (its Visible Controls,
+    // its own Seekbar Style), after the rest: a key both hold is found in
+    // the default rows first (the Over the Cover toggle's default stays off).
+    let mini = items_interface::build_interface_items(&items_interface::InterfaceSettingsData {
+        player_bar_style: nokkvi_data::types::player_settings::PlayerBarStyle::MiniPlayer
+            .as_label()
+            .into(),
+        ..Default::default()
+    });
+    // Over the Cover's own rows (its style and Auto-Hide, and in its Card
+    // style the card's surface), which show only while it is on.
+    let over_cover =
+        items_interface::build_interface_items(&items_interface::InterfaceSettingsData {
+            player_bar_over_cover: true,
+            player_bar_over_cover_style: nokkvi_data::types::player_settings::OverCoverStyle::Card
+                .as_label()
+                .into(),
+            ..Default::default()
+        });
+    interface
+        .into_iter()
+        .chain(playback)
+        .chain(mini)
+        .chain(over_cover)
+        .filter_map(|entry| match entry {
+            SettingsEntry::Item(item) => Some(item),
+            SettingsEntry::Header { .. } => None,
+        })
+        .collect()
+}
 
 /// Normalize and validate a hex color string.
 /// Ensures the value starts with `#` and contains exactly 6 hex digits.
@@ -523,6 +564,8 @@ pub(crate) enum SettingsAction {
     OpenResetHotkeysDialog,
     /// Put the nav tabs back in the built-in order
     ResetTabOrder,
+    /// Leave Settings and open the layout editor
+    EditLayout,
     /// Open the default-playlist picker modal (root-level overlay).
     OpenDefaultPlaylistPicker,
     /// Open the masked dialog to set/clear the ListenBrainz scrobble token.
@@ -558,8 +601,9 @@ pub(crate) struct SettingsViewData {
     pub theme_file: ThemeFile,
     pub active_theme_stem: String,
     pub hotkey_config: nokkvi_data::types::hotkey_config::HotkeyConfig,
-    /// The tab order the number keys follow, `None` while they keep their views.
-    pub tab_numbers: Option<crate::widgets::nav_bar::NavTabOrder>,
+    /// The tabs the number keys count (the tabs on screen, in order), `None`
+    /// while they keep their views.
+    pub tab_numbers: Option<crate::widgets::nav_bar::ShownTabs>,
     pub is_light_mode: bool,
     pub rounded_mode: nokkvi_data::types::player_settings::RoundedMode,
     pub opacity_gradient: bool,
@@ -1022,6 +1066,9 @@ impl SettingsPage {
                                 }
                                 Some(sentinel::SentinelKind::ResetTabOrder) => {
                                     return SettingsAction::ResetTabOrder;
+                                }
+                                Some(sentinel::SentinelKind::EditLayout) => {
+                                    return SettingsAction::EditLayout;
                                 }
                                 Some(sentinel::SentinelKind::SetListenBrainzToken) => {
                                     return SettingsAction::OpenListenBrainzTokenDialog;

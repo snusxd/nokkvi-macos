@@ -161,6 +161,6 @@ fn cover<'a, Message: 'a>(data: &NowPlayingSidebarData<'a>) -> Element<'a, Messa
             .boxed()
         }
     };
-    crate::widgets::bounds_tag::BoundsTag::new(picture, crate::update::theater::SIDEBAR_COVER_TAG)
+    crate::widgets::bounds_tag::BoundsTag::new(picture, "now-playing-sidebar-cover")
         .boxed()
 }
