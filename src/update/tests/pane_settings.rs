@@ -2177,7 +2177,7 @@ fn the_resets_defaults_are_the_settings_rows_own() {
         default(PaneSetting::LyricsOtherLines),
         Some(Choice("Normal"))
     );
-    assert_eq!(default(PaneSetting::VisualizerMode), Some(Choice("Bars")));
+    assert_eq!(default(PaneSetting::VisualizerMode), Some(Choice("Off")));
     for badge in [
         PaneSetting::StripShowTitle,
         PaneSetting::StripShowArtist,

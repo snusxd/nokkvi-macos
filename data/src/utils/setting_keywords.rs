@@ -444,7 +444,6 @@ keyword_table! {
         "general.autohide_toolbar_height" => &["reveal zone", "strip height", "toolbar size"],
         "general.autohide_toolbar_grip" => &["handle", "grab bar", "pull tab", "toolbar grip"],
         "general.scrollbar_visibility" => &["scroll bar", "gutter", "handle", "thumb", "track"],
-        "general.now_playing_sidebar" => &["sidebar", "side panel", "track info", "album card", "now playing panel"],
         "general.font_size_px" => &["text size", "scale", "zoom", "bigger text", "smaller text"],
         "general.font_weight" => &["bold", "light", "thickness", "boldness", "text weight"],
         "general.icon_set" => &["phosphor", "lucide", "glyphs", "symbols", "iconography"],
@@ -603,7 +602,6 @@ keyword_table! {
             "ttml",
             "enhanced lrc",
         ],
-        "general.lyrics_font_size_px" => &["lyric text size", "lyrics size", "bigger lyrics", "text size"],
         "general.lyrics_alignment" => &[
             "align",
             "justify",

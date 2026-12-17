@@ -50,6 +50,8 @@ pub(crate) fn apply_settings_look(settings: &LivePlayerSettings) {
     super::set_mini_player_seekbar_style(settings.mini_player_seekbar_style);
 
     super::set_font_family(settings.font_family.clone());
+    super::set_font_size_px(settings.font_size_px);
+    super::set_font_weight(settings.font_weight);
 
     super::set_strip_show_title(settings.strip_show_title);
     super::set_strip_show_artist(settings.strip_show_artist);

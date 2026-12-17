@@ -431,7 +431,7 @@ mod tests {
         config.set_binding(HotkeyAction::SwitchToAlbums, "Shift + Y".parse().unwrap());
         let subtitle = hotkey_subtitle(&config, &HotkeyAction::SwitchToAlbums, Some(&dragged()));
         assert!(
-            subtitle.starts_with("Does nothing right now: Shift + Y fires Queue"),
+            subtitle.starts_with("Does nothing right now: ⇧Y fires Queue"),
             "got {subtitle:?}"
         );
     }
