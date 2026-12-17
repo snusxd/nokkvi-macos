@@ -235,7 +235,6 @@ fn policy_table_is_pinned() {
         A::SwitchToSettings,
         A::FocusSearch,
         A::ToggleBrowsingPanel,
-        A::ToggleNowPlayingSidebar,
         A::EditLayout,
         A::CenterOnPlaying,
         A::OpenTrawl,
@@ -248,6 +247,7 @@ fn policy_table_is_pinned() {
         A::FocusNavigation,
     ];
     let exit_only = [
+        A::ToggleNowPlayingSidebar,
         A::SlotListUp,
         A::SlotListDown,
         A::Activate,
