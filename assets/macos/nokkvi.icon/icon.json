@@ -1,0 +1,255 @@
+{
+  "color-space-for-untagged-svg-colors": "display-p3",
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "display-p3:0.830,0.945,0.930,1.000",
+          "display-p3:0.955,0.990,0.985,1.000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.5,
+            "y": 1.0
+          },
+          "stop": {
+            "x": 0.5,
+            "y": 0.0
+          }
+        }
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "srgb:0.012,0.045,0.048,1.000",
+          "srgb:0.035,0.145,0.150,1.000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.5,
+            "y": 1.0
+          },
+          "stop": {
+            "x": 0.5,
+            "y": 0.0
+          }
+        }
+      }
+    }
+  ],
+  "groups": [
+    {
+      "blur": 0.05,
+      "layers": [
+        {
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "display-p3:0.220,0.920,0.780,0.940",
+                  "display-p3:0.080,0.700,0.620,0.840"
+                ]
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "display-p3:0.280,0.960,0.840,0.920",
+                  "display-p3:0.120,0.760,0.680,0.780"
+                ]
+              }
+            }
+          ],
+          "glass": true,
+          "image-name": "bar-center.svg",
+          "name": "Equalizer Center"
+        },
+        {
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "display-p3:0.160,0.820,0.880,0.900",
+                  "display-p3:0.060,0.580,0.720,0.780"
+                ]
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "display-p3:0.220,0.880,0.940,0.880",
+                  "display-p3:0.100,0.660,0.800,0.720"
+                ]
+              }
+            }
+          ],
+          "glass": true,
+          "image-name": "bar-mid.svg",
+          "name": "Equalizer Mid"
+        },
+        {
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "display-p3:0.240,0.740,0.960,0.880",
+                  "display-p3:0.100,0.520,0.820,0.760"
+                ]
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "display-p3:0.300,0.820,1.000,0.860",
+                  "display-p3:0.140,0.600,0.880,0.700"
+                ]
+              }
+            }
+          ],
+          "glass": true,
+          "image-name": "bar-outer.svg",
+          "name": "Equalizer Outer"
+        }
+      ],
+      "lighting": "individual",
+      "name": "Equalizer",
+      "shadow": {
+        "kind": "layer-color",
+        "opacity": 0.24
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.4
+      }
+    },
+    {
+      "blur": 0.07,
+      "layers": [
+        {
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "display-p3:0.140,0.720,0.680,0.900",
+                  "display-p3:0.060,0.480,0.480,0.780"
+                ]
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "display-p3:0.200,0.820,0.780,0.860",
+                  "display-p3:0.080,0.560,0.560,0.680"
+                ]
+              }
+            }
+          ],
+          "glass": true,
+          "image-name": "hull.svg",
+          "name": "Hull"
+        }
+      ],
+      "lighting": "individual",
+      "name": "Hull",
+      "shadow": {
+        "kind": "layer-color",
+        "opacity": 0.24
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.42
+      }
+    },
+    {
+      "blur": 0.04,
+      "layers": [
+        {
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "display-p3:0.995,0.985,0.955,1.000",
+                  "display-p3:0.930,0.955,0.945,1.000"
+                ]
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "display-p3:0.950,0.970,0.970,1.000",
+                  "display-p3:0.780,0.860,0.870,1.000"
+                ]
+              }
+            }
+          ],
+          "glass": true,
+          "image-name": "sail.svg",
+          "name": "Sail"
+        }
+      ],
+      "lighting": "individual",
+      "name": "Sail",
+      "shadow": {
+        "kind": "layer-color",
+        "opacity": 0.18
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": false,
+        "value": 0.0
+      }
+    },
+    {
+      "blur": 0.05,
+      "layers": [
+        {
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "display-p3:1.000,0.800,0.320,0.960",
+                  "display-p3:0.860,0.560,0.120,0.860"
+                ]
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "display-p3:1.000,0.840,0.380,0.940",
+                  "display-p3:0.900,0.620,0.180,0.820"
+                ]
+              }
+            }
+          ],
+          "glass": true,
+          "image-name": "mast.svg",
+          "name": "Mast & Yardarm"
+        }
+      ],
+      "lighting": "individual",
+      "name": "Mast & Yardarm",
+      "shadow": {
+        "kind": "layer-color",
+        "opacity": 0.22
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.34
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

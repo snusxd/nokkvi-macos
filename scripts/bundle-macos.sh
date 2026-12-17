@@ -51,7 +51,27 @@ app="target/$profile/bundle/Nokkvi.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin" "$app/Contents/MacOS/nokkvi"
-cp assets/macos/nokkvi.icns "$app/Contents/Resources/nokkvi.icns"
+
+icon_plist_entries="	<key>CFBundleIconFile</key><string>nokkvi</string>"
+if [[ -d "assets/macos/nokkvi.icon" ]] && xcrun --find actool >/dev/null 2>&1; then
+  icon_tmp="target/$profile/bundle/icon_tmp"
+  rm -rf "$icon_tmp"
+  mkdir -p "$icon_tmp"
+  xcrun actool "assets/macos/nokkvi.icon" \
+    --compile "$app/Contents/Resources" \
+    --app-icon nokkvi \
+    --enable-on-demand-resources NO \
+    --development-region en \
+    --target-device mac \
+    --minimum-deployment-target 11.0 \
+    --platform macosx \
+    --output-partial-info-plist "$icon_tmp/icon-info.plist" >/dev/null
+  rm -rf "$icon_tmp"
+  icon_plist_entries="	<key>CFBundleIconFile</key><string>nokkvi</string>
+	<key>CFBundleIconName</key><string>nokkvi</string>"
+else
+  cp assets/macos/nokkvi.icns "$app/Contents/Resources/nokkvi.icns"
+fi
 
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -62,7 +82,7 @@ cat > "$app/Contents/Info.plist" <<EOF
 	<key>CFBundleName</key><string>Nokkvi</string>
 	<key>CFBundleDisplayName</key><string>Nokkvi</string>
 	<key>CFBundleExecutable</key><string>nokkvi</string>
-	<key>CFBundleIconFile</key><string>nokkvi</string>
+${icon_plist_entries}
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 	<key>CFBundleShortVersionString</key><string>$version</string>
