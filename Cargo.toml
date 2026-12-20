@@ -190,5 +190,34 @@ tokio = { version = "1.53.3", features = ["test-util"] }
 # wgpu-types still come from crates.io and there is still one of each. wgpu 31 no longer raises the
 # error; when iced moves to it and the iced pin follows, run the forced-submit repro
 # (.claude/rules/dependencies.md) on the new stack before dropping this section.
+[profile.dev]
+# Line tables preserve backtraces while shrinking .rcgu.o and test binary sizes
+# across the ~284k LOC UI crate (faster compile and link).
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Optimize third-party crates (iced, wgpu, symphonia, image) even in dev/test
+# builds and skip their DWARF debuginfo so `--debug` runs smoothly and links fast.
+opt-level = 1
+debug = false
+
+[profile.test]
+# Drop DWARF line tables in test binaries (~206 MB -> smaller & faster ld64 link);
+# assertion file:line messages still come from panic! directly.
+debug = 0
+
+[profile.test.package.nokkvi-data]
+# Speed up CPU-heavy proptest/queue suites in nokkvi-data without slowing down
+# compilation of the 284k-LOC root UI crate.
+opt-level = 1
+
+[profile.release-fast]
+# Fast local-iteration release profile (incremental + more codegen units).
+# Production and CI releases still use `--release` unchanged.
+inherits = "release"
+opt-level = 2
+incremental = true
+codegen-units = 64
+
 [patch.crates-io]
 wgpu-core = { git = "https://github.com/f-o-o-g-s/wgpu", rev = "229d9f43fca72c2782d4d926d17e140ff794b0ad" }

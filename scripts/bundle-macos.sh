@@ -11,6 +11,7 @@
 #   scripts/bundle-macos.sh --install    same, then install to ~/Applications/Nokkvi.app
 #                                        (Launchpad / Spotlight / Dock pick it up there)
 #   scripts/bundle-macos.sh --no-build   reuse the existing target/release/nokkvi
+#   scripts/bundle-macos.sh --fast       bundle the release-fast profile (incremental, fast local iteration)
 #   scripts/bundle-macos.sh --debug      bundle the debug build (target/debug/bundle)
 #
 # Development loop: edit code → run this with --install → relaunch the app.
@@ -30,14 +31,19 @@ for arg in "$@"; do
   case "$arg" in
     --install) install=1 ;;
     --no-build) build=0 ;;
+    --fast) profile=release-fast ;;
     --debug) profile=debug ;;
-    -h | --help) sed -n '2,18p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,19p' "$0"; exit 0 ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
 
 if [[ "$build" -eq 1 ]]; then
-  if [[ "$profile" == release ]]; then cargo build --release -p nokkvi; else cargo build -p nokkvi; fi
+  case "$profile" in
+    release) cargo build --release -p nokkvi ;;
+    release-fast) cargo build --profile release-fast -p nokkvi ;;
+    debug) cargo build -p nokkvi ;;
+  esac
 fi
 
 bin="target/$profile/nokkvi"

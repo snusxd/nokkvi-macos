@@ -97,14 +97,26 @@ impl StateStorage {
             }
         }
 
-        Ok(Self {
+        Ok(Self::from_db(db))
+    }
+
+    /// Test-only: an in-memory database that shares all setup with [`Self::new`]
+    /// but never touches the filesystem — no fsync, no temp file, no 0600 dance.
+    #[cfg(test)]
+    pub(crate) fn new_in_memory() -> Result<Self> {
+        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        Ok(Self::from_db(db))
+    }
+
+    fn from_db(db: Database) -> Self {
+        Self {
             db: Arc::new(db),
             retired: Arc::default(),
             #[cfg(test)]
             fail_writes: Arc::default(),
             #[cfg(test)]
             write_log: WriteLog::default(),
-        })
+        }
     }
 
     /// A handle on the same database for ONE session: its own retire switch,
@@ -450,8 +462,7 @@ mod tests {
     /// together, and an `Err` leaves the store as it was.
     #[test]
     fn transact_commits_together_or_not_at_all() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let storage = StateStorage::new(dir.path().join("txn.redb")).unwrap();
+        let storage = StateStorage::new_in_memory().unwrap();
         storage.save("kept", &1_u32).unwrap();
 
         let seen = storage
@@ -478,8 +489,7 @@ mod tests {
     /// by key.
     #[test]
     fn the_write_count_sees_every_write_path() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let root = StateStorage::new(dir.path().join("count.redb")).unwrap();
+        let root = StateStorage::new_in_memory().unwrap();
         let session = root.session_view();
         root.save("a", &1_u8).unwrap();
         session.save_binary("a", &2_u8).unwrap();
@@ -504,8 +514,7 @@ mod tests {
     /// database itself and the next session's handle carry on.
     #[test]
     fn a_retired_session_view_refuses_writes_and_only_it() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let root = StateStorage::new(dir.path().join("retire.redb")).unwrap();
+        let root = StateStorage::new_in_memory().unwrap();
         let old_session = root.session_view();
         let old_clone = old_session.clone();
         old_session.save("queue", &"old account's queue").unwrap();
@@ -534,8 +543,7 @@ mod tests {
 
     #[test]
     fn keys_with_prefix_stops_at_the_prefix() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let storage = StateStorage::new(dir.path().join("prefix.redb")).unwrap();
+        let storage = StateStorage::new_in_memory().unwrap();
         for key in ["slot\u{1f}a", "slot\u{1f}b", "slots", "other", "sloz"] {
             storage.save(key, &0_u8).unwrap();
         }
@@ -547,9 +555,7 @@ mod tests {
 
     #[test]
     fn test_save_and_load() {
-        let db_path = test_db_path("test_queue");
-
-        let storage = StateStorage::new(db_path.clone()).unwrap();
+        let storage = StateStorage::new_in_memory().unwrap();
 
         let test_queue = TestQueue {
             songs: vec!["song1".to_string(), "song2".to_string()],
@@ -562,16 +568,11 @@ mod tests {
         // Load
         let loaded: Option<TestQueue> = storage.load("current_queue").unwrap();
         assert_eq!(loaded, Some(test_queue));
-
-        // Clean up
-        std::fs::remove_file(db_path).unwrap();
     }
 
     #[test]
     fn test_binary_round_trip() {
-        let db_path = test_db_path("test_binary_rt");
-
-        let storage = StateStorage::new(db_path.clone()).unwrap();
+        let storage = StateStorage::new_in_memory().unwrap();
 
         let data = TestQueue {
             songs: vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()],
@@ -584,8 +585,6 @@ mod tests {
         // Load via load_binary
         let loaded: Option<TestQueue> = storage.load_binary("pool").unwrap();
         assert_eq!(loaded, Some(data));
-
-        std::fs::remove_file(db_path).unwrap();
     }
 
     #[test]

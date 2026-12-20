@@ -1562,7 +1562,6 @@ mod proptest_navigation {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(500))]
 
         /// Invariant: after any number of get_next_song calls, the order
         /// array must contain valid indices into song_ids.

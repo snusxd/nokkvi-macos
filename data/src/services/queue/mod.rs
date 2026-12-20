@@ -1394,8 +1394,7 @@ pub(crate) mod tests {
         current_index: Option<usize>,
     ) -> (QueueManager, tempfile::TempDir) {
         let temp = tempfile::TempDir::new().expect("temp dir");
-        let db_path = temp.path().join("queue.redb");
-        let storage = StateStorage::new(db_path).expect("temp storage");
+        let storage = StateStorage::new_in_memory().expect("in-memory storage");
         let mut qm = QueueManager::new(storage).expect("queue manager");
         let ids: Vec<String> = songs.iter().map(|s| s.id.clone()).collect();
         qm.pool.insert_many(songs);
@@ -1556,8 +1555,7 @@ pub(crate) mod tests {
             0, // consume: false
         ];
 
-        let temp = tempfile::TempDir::new().expect("temp dir");
-        let storage = StateStorage::new(temp.path().join("queue.redb")).expect("temp storage");
+        let storage = StateStorage::new_in_memory().expect("in-memory storage");
 
         // Matching pool blob. `Song`'s encode is untouched by this refactor
         // (locked by `song_pool_bincode_golden`), so encoding the pool at
@@ -1875,8 +1873,7 @@ pub(crate) mod tests {
             0, // consume: false
         ];
 
-        let temp = tempfile::TempDir::new().expect("temp dir");
-        let storage = StateStorage::new(temp.path().join("queue.redb")).expect("temp storage");
+        let storage = StateStorage::new_in_memory().expect("in-memory storage");
 
         let songs: Vec<Song> = ["a", "c"].iter().map(|id| make_test_song(id)).collect();
         let pool_blob = bincode_next::encode_to_vec(&songs, bincode_next::config::standard())
@@ -2813,9 +2810,7 @@ pub(crate) mod tests {
 
     #[test]
     fn new_recovers_from_corrupt_order_blob() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
-        let db_path = temp.path().join("queue.redb");
-        let storage = StateStorage::new(db_path).expect("temp storage");
+        let storage = StateStorage::new_in_memory().expect("in-memory storage");
 
         // Write a payload under the ORDER key whose bincode layout cannot
         // decode as a Queue (a tuple of unrelated shape).
@@ -2831,9 +2826,7 @@ pub(crate) mod tests {
 
     #[test]
     fn new_restores_valid_order_blob() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
-        let db_path = temp.path().join("queue.redb");
-        let storage = StateStorage::new(db_path).expect("temp storage");
+        let storage = StateStorage::new_in_memory().expect("in-memory storage");
 
         // Round-trip a real, populated queue.
         {
@@ -4051,7 +4044,11 @@ pub(crate) mod tests {
     #[test]
     fn remove_entries_by_ids_persists_the_result() {
         let songs = ["a", "b", "a", "c", "b"].map(make_test_song).to_vec();
-        let (mut qm, temp) = make_test_manager(songs, Some(2));
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let storage = StateStorage::new(temp.path().join("queue.redb")).expect("on-disk storage");
+        let mut qm = QueueManager::new(storage).expect("queue manager");
+        qm.pool.insert_many(songs.clone());
+        qm.replace_song_ids_for_test(songs.iter().map(|s| s.id.clone()).collect(), Some(2));
         let entry_ids = qm.entry_ids();
 
         let _ = qm.remove_entries_by_ids(&[entry_ids[0], entry_ids[4]]);

@@ -478,6 +478,7 @@ mod tests {
             None,
             "no second fetch while it is out"
         );
+        buf.loading_since = Instant::now().checked_sub(Duration::from_millis(1));
         assert!(buf.is_stale_loading(Duration::from_secs(0)));
 
         buf.set_first_page((0..60).collect(), 200);
