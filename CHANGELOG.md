@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## v0.36.1-macos.3 — 2026-12-20
+
+### Fixed
+
+- The macOS app bundle now always ships the Liquid Glass icon (`Assets.car`) and `.icns` fallback in release builds.
+- The Now Playing sidebar (`Cmd+B`) and its Settings toggle work again after the upstream v0.36.1 merge.
+
 ## v0.36.1-macos.2 — 2026-12-20
 
 ### Added

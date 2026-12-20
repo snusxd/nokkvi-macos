@@ -65,12 +65,21 @@ if [[ -d "assets/macos/nokkvi.icon" ]] && xcrun --find actool >/dev/null 2>&1; t
     --target-device mac \
     --minimum-deployment-target 11.0 \
     --platform macosx \
-    --output-partial-info-plist "$icon_tmp/icon-info.plist" >/dev/null
+    --output-partial-info-plist "$icon_tmp/icon-info.plist" >/dev/null 2>&1 || true
   rm -rf "$icon_tmp"
+fi
+
+# Xcode < 26 actool silently skips `.icon` bundles and produces nothing; fall
+# back to the precompiled Assets.car / nokkvi.icns committed in the repo.
+if [[ ! -f "$app/Contents/Resources/Assets.car" ]] && [[ -f "assets/macos/Assets.car" ]]; then
+  cp assets/macos/Assets.car "$app/Contents/Resources/Assets.car"
+fi
+if [[ ! -f "$app/Contents/Resources/nokkvi.icns" ]]; then
+  cp assets/macos/nokkvi.icns "$app/Contents/Resources/nokkvi.icns"
+fi
+if [[ -f "$app/Contents/Resources/Assets.car" ]]; then
   icon_plist_entries="	<key>CFBundleIconFile</key><string>nokkvi</string>
 	<key>CFBundleIconName</key><string>nokkvi</string>"
-else
-  cp assets/macos/nokkvi.icns "$app/Contents/Resources/nokkvi.icns"
 fi
 
 cat > "$app/Contents/Info.plist" <<EOF

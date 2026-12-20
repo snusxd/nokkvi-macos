@@ -629,18 +629,18 @@ impl Nokkvi {
                 width: bar.width,
             };
         }
-        let _left = self.side_nav_inset();
         let lowered = if self.screen == Screen::Home && !self.theater.active {
             self.lowered_player_bar_width()
         } else {
             None
         };
         // Unlowered, the player bar runs under the Now Playing sidebar
-        // (`home_view`), so only the side nav is left of it.
+        // (`home_view`), so only the side nav is left of it. Lowered beside
+        // the artwork column, it sits right of both sidebars.
         let left = if lowered.is_some() {
-            self.side_nav_inset()
+            self.side_nav_inset() + self.now_playing_sidebar_inset()
         } else {
-            self.side_nav_inset() - self.now_playing_sidebar_inset()
+            self.side_nav_inset()
         };
         BottomChromeSpan {
             left,
@@ -1092,7 +1092,7 @@ impl Nokkvi {
         let top_chrome: Option<Element<'_, Message>> = if crate::theme::is_top_nav() {
             let nav_width = lowered_bar_width
                 .or_else(|| self.chrome_pane_width(Chrome::NavBar))
-                .unwrap_or(self.window.width);
+                .unwrap_or_else(|| self.window.width - self.now_playing_sidebar_inset());
             Some(
                 iced::widget::Column::new()
                     .push(self.navigation_bar(nav_width))
@@ -1117,6 +1117,14 @@ impl Nokkvi {
                     .boxed(),
             ),
         };
+        // The Now Playing sidebar, left of the docked content (right of the
+        // side nav when that is on). It stops above the unlowered bottom
+        // player bar, which runs under it across the window; lowered beside an
+        // artwork column (or lifted Over the Cover), the sidebar runs full
+        // height.
+        let now_playing_sidebar = self
+            .now_playing_sidebar_shown()
+            .then(|| self.now_playing_sidebar_element(&strip_data));
         // Each bar goes where the pane layout docks it (`chrome_place`): a
         // window edge, around the content, or an edge of one pane, inside
         // the grid. On a shared edge the navigation is the outer one. While
@@ -1125,6 +1133,7 @@ impl Nokkvi {
         let mut window_bottom: Vec<Element<'_, Message>> = Vec::new();
         let mut pane_chrome: Vec<crate::layout_view::PaneChrome<'_>> = Vec::new();
         let mut panel_bar: Option<Element<'_, Message>> = None;
+        let mut bar_below_sidebar: Option<Element<'_, Message>> = None;
         let (docked_bar, lifted_bar) = match lifted_box {
             Some(_) => (None, Some(player_bar)),
             // Lifted but withheld in the editor: drawn in neither place (its
@@ -1143,7 +1152,16 @@ impl Nokkvi {
             let bar = self.chrome_with_handle(chrome, bar);
             match self.chrome_place(chrome) {
                 ChromePlace::Window(ChromeEdge::Top) => window_top.push(bar),
-                ChromePlace::Window(ChromeEdge::Bottom) => window_bottom.insert(0, bar),
+                ChromePlace::Window(ChromeEdge::Bottom) => {
+                    if chrome == Chrome::PlayerBar
+                        && now_playing_sidebar.is_some()
+                        && lowered_bar_width.is_none()
+                    {
+                        bar_below_sidebar = Some(bar);
+                    } else {
+                        window_bottom.insert(0, bar);
+                    }
+                }
                 ChromePlace::Pane(pane, edge) => {
                     pane_chrome.push(crate::layout_view::PaneChrome { pane, edge, bar });
                 }
@@ -1192,6 +1210,20 @@ impl Nokkvi {
                 self.window_chrome_height(ChromeEdge::Bottom),
             ),
         );
+        let docked: Element<'_, Message> = if let Some(sidebar) = now_playing_sidebar {
+            let upper = iced::widget::row![sidebar, docked]
+                .height(Length::Fill)
+                .boxed();
+            if let Some(bar) = bar_below_sidebar {
+                iced::widget::column![upper, bar]
+                    .height(Length::Fill)
+                    .boxed()
+            } else {
+                upper
+            }
+        } else {
+            docked
+        };
 
         // Side-nav mode: the sidebar runs the FULL window height beside the
         // column of strip, content and player bar, on the window's left edge
@@ -1233,6 +1265,38 @@ impl Nokkvi {
             .into_iter()
             .fold(stack, Stack::push)
             .boxed()
+    }
+
+    /// The Now Playing sidebar, fed what the strip shows plus the playing
+    /// cover.
+    fn now_playing_sidebar_element<'a>(
+        &'a self,
+        strip: &widgets::track_info_strip::TrackInfoStripData<'a>,
+    ) -> Element<'a, Message> {
+        let is_radio = self.active_playback.is_radio();
+        let (title, artist, album) = if is_radio {
+            (
+                strip.icy_title.or(strip.radio_name).unwrap_or_default(),
+                strip.icy_artist.unwrap_or_default(),
+                strip.radio_name.unwrap_or_default(),
+            )
+        } else {
+            (strip.title, strip.artist, strip.album)
+        };
+        let cover = self
+            .playing_cover()
+            .and_then(|c| c.large.or(c.mini))
+            .filter(|_| !Self::theater_cover_hidden());
+        widgets::now_playing_sidebar::now_playing_sidebar(
+            &widgets::now_playing_sidebar::NowPlayingSidebarData {
+                title,
+                artist,
+                album,
+                cover,
+                is_radio,
+                has_track: is_radio || self.playing().song().is_some(),
+            },
+        )
     }
 
     /// The player bar lifted over a cover (Over the Cover), or a placeholder

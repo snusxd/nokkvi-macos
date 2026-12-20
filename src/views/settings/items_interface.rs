@@ -106,8 +106,6 @@ pub(crate) fn build_interface_items(data: &InterfaceSettingsData) -> Vec<Setting
     let is_mini_player =
         PlayerBarStyle::from_label(data.player_bar_style.as_ref()) == PlayerBarStyle::MiniPlayer;
 
-    let _ = macro_rows.take("general.now_playing_sidebar");
-
     let mut items: Vec<SettingsEntry> = vec![
         // --- Navigation ---
         SettingsEntry::Header {
@@ -147,6 +145,7 @@ pub(crate) fn build_interface_items(data: &InterfaceSettingsData) -> Vec<Setting
         ),
         macro_rows.take("general.nav_menu_at_end"),
         macro_rows.take("general.number_keys_follow_tab_order"),
+        macro_rows.take("general.now_playing_sidebar"),
         SettingItem::text(
             SettingMeta::new(
                 SentinelKind::ResetTabOrder.to_key(),

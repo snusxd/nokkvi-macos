@@ -705,7 +705,6 @@ fn the_reflection_spill_stops_at_the_player_bar_under_the_artwork() {
 }
 
 #[test]
-#[ignore = "now_playing_sidebar removed upstream"]
 fn unlowered_player_bar_runs_under_the_now_playing_sidebar() {
     // The Now Playing sidebar stops above the player bar, which spans the
     // window right of the side nav; the band and toast riding on it follow.

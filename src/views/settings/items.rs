@@ -629,6 +629,7 @@ mod tests {
                 "__toggle_nav_buttons",
                 "general.nav_menu_at_end",
                 "general.number_keys_follow_tab_order",
+                "general.now_playing_sidebar",
                 "__reset_tab_order",
                 "__edit_layout",
                 "general.lock_pane_sizes",

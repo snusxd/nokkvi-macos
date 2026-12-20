@@ -271,6 +271,7 @@ keyword_table! {
         // ── Interface · Navigation / Slot List / Player Bar / Font ───────────
         "general.nav_layout" => &["sidebar", "menu position", "tabs"],
         "general.nav_display_mode" => &["labels", "glyphs", "tab style"],
+        "general.now_playing_sidebar" => &["sidebar", "cover", "artwork", "track", "panel"],
         "general.number_keys_follow_tab_order" => {
             &["hotkeys", "shortcuts", "digits", "position", "workspace", "rearrange"]
         },
