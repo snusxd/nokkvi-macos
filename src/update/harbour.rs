@@ -1632,7 +1632,7 @@ impl Nokkvi {
                 // play into an error toast.
                 let random_playlist_fut = async {
                     let svc = shell.playlists_api().await?;
-                    svc.load_playlists_with_libraries("random", "ASC", None, &ids)
+                    svc.load_playlists_with_libraries("random", "ASC", None, &ids, false)
                         .await
                         .map(|(playlists, _total)| playlists.into_iter().find(|p| p.song_count > 0))
                 };

@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## v0.36.1-macos.4 — 2026-12-21
+
+### Added
+
+- `Cmd+=` and `Cmd+-` adjust Interface Scale by 5%, and `Cmd+0` resets it to 100%.
+- The Now Playing pane in Edit Layout now renders the compact Now Playing sidebar.
+- The Now Playing sidebar pane can be resized and split vertically to place another pane below the artist.
+- Playlists now include a Favorites filter heart button in the toolbar.
+
+### Changed
+
+- The toolbar Favorites heart button now filters independently of the active sort mode.
+- The Favorited sort option is now labeled Recently Favorited.
+- The active Favorites heart button now shows a filled heart icon.
+
+### Fixed
+
+- Removed an empty gap above the bottom player bar when the Now Playing sidebar was shown.
+
 ## v0.36.1-macos.3 — 2026-12-20
 
 ### Fixed

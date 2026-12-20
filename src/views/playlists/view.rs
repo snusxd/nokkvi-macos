@@ -295,6 +295,12 @@ impl PlaylistsPage {
             buttons: {
                 let mut btns = vec![
                     HeaderButton::SortToggle(PlaylistsMessage::ToggleSortOrder),
+                    HeaderButton::Favorites {
+                        active: self.common.favorites_only,
+                        on_press: PlaylistsMessage::SlotList(
+                            crate::widgets::SlotListPageMessage::ToggleFavorites,
+                        ),
+                    },
                     HeaderButton::Refresh(PlaylistsMessage::SlotList(
                         crate::widgets::SlotListPageMessage::RefreshViewData,
                     )),

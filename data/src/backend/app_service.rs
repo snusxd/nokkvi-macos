@@ -2017,7 +2017,7 @@ impl AppService {
         };
         let playlists_fut = async {
             let svc = self.playlists_api().await?;
-            svc.load_playlists_with_libraries("name", "ASC", Some(q), library_ids)
+            svc.load_playlists_with_libraries("name", "ASC", Some(q), library_ids, false)
                 .await
                 .map(|(playlists, _total)| playlists)
         };

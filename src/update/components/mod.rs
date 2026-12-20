@@ -154,6 +154,9 @@ pub(crate) struct PaginatedFetch {
     pub filter: Option<nokkvi_data::types::filter::LibraryFilter>,
     pub offset: usize,
     pub page_size: usize,
+    /// When true, the request additionally filters to starred items
+    /// (`starred=true`) regardless of the active sort mode.
+    pub favorites_only: bool,
 }
 
 impl PaginatedFetch {
@@ -174,6 +177,7 @@ impl PaginatedFetch {
             filter,
             offset,
             page_size,
+            favorites_only: common.favorites_only,
         }
     }
 
@@ -188,6 +192,7 @@ impl PaginatedFetch {
             search_query: self.search_query.as_deref(),
             filter: self.filter.as_ref(),
             library_ids,
+            favorites_only: self.favorites_only,
         }
     }
 }
@@ -754,6 +759,11 @@ impl Nokkvi {
                 // Return the reload message to bust the cache and refetch from source
                 Task::done(reload_msg)
             }
+            views::CommonViewAction::ToggleFavorites => {
+                // `SlotListPageState` / `impl_expansion_update!` already flipped
+                // `common.favorites_only` and reset the viewport; just reload.
+                Task::done(reload_msg)
+            }
             views::CommonViewAction::CenterOnPlaying => Task::done(Message::Hotkey(
                 crate::app_message::HotkeyMessage::CenterOnPlaying,
             )),
@@ -1075,7 +1085,7 @@ impl Nokkvi {
                 let service = shell.playlists_api().await?;
                 let library_ids = shell.active_library_ids_vec();
                 let (playlists, _) = service
-                    .load_playlists_with_libraries("name", "ASC", None, &library_ids)
+                    .load_playlists_with_libraries("name", "ASC", None, &library_ids, false)
                     .await?;
                 // PRE-filter triples: the quick-add bypass consumer must see
                 // smart rows (flagged) to refuse a smart default playlist.

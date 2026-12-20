@@ -98,6 +98,7 @@ impl ArtistsApiService {
             query.search_query,
             query.filter,
             &library_id_strings,
+            query.favorites_only,
         );
 
         // Make API request
@@ -154,6 +155,10 @@ impl ArtistsApiService {
     /// pinned by tests — including the bare `id` key for the ArtistId
     /// filter, which is this endpoint's own primary key rather than a join
     /// column like `/api/album`'s `artist_id`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "per-endpoint wire-shape builder keeps each param explicit for the pinned tests"
+    )]
     fn build_artist_params<'a>(
         sort_param: &'a str,
         order_param: &'a str,
@@ -162,6 +167,7 @@ impl ArtistsApiService {
         search_query: Option<&'a str>,
         filter: Option<&'a crate::types::filter::LibraryFilter>,
         library_id_strings: &'a [String],
+        favorites_only: bool,
     ) -> Vec<(&'a str, &'a str)> {
         let mut params = vec![("_sort", sort_param), ("_order", order_param)];
 
@@ -192,8 +198,9 @@ impl ArtistsApiService {
             params.push(("name", query));
         }
 
-        // Filter to starred artists only when Favorited sort is selected
-        if sort_param == "starred_at" {
+        // Filter to starred artists only when the favorites heart is on OR
+        // the Favorited sort is selected.
+        if favorites_only || sort_param == "starred_at" {
             params.push(("starred", "true"));
         }
 
@@ -260,6 +267,7 @@ mod tests {
             Some("massive"),
             None,
             &[],
+            false,
         );
         assert_eq!(
             params,
@@ -274,8 +282,16 @@ mod tests {
         );
 
         // Gate off → no role param at all.
-        let params =
-            ArtistsApiService::build_artist_params("name", "ASC", &r, false, None, None, &[]);
+        let params = ArtistsApiService::build_artist_params(
+            "name",
+            "ASC",
+            &r,
+            false,
+            None,
+            None,
+            &[],
+            false,
+        );
         assert!(!params.iter().any(|(k, _)| *k == "role"));
     }
 
@@ -297,6 +313,7 @@ mod tests {
             None,
             Some(&filter),
             &[],
+            false,
         );
         assert!(params.contains(&("id", "ar-1")));
         assert!(
@@ -331,6 +348,7 @@ mod tests {
             Some("massive"),
             Some(&genre),
             &[],
+            false,
         );
         assert_eq!(params, base_only);
 
@@ -346,6 +364,7 @@ mod tests {
             Some("massive"),
             Some(&album),
             &[],
+            false,
         );
         assert_eq!(params, base_only);
     }
@@ -361,7 +380,34 @@ mod tests {
             None,
             None,
             &[],
+            false,
         );
         assert!(params.contains(&("starred", "true")));
+    }
+
+    #[test]
+    fn favorites_only_filters_to_starred_artists_on_any_sort() {
+        let r = range("0", "36");
+        // favorites_only=true with a non-starred sort still emits starred=true.
+        let params =
+            ArtistsApiService::build_artist_params("name", "ASC", &r, false, None, None, &[], true);
+        assert!(params.contains(&("starred", "true")));
+        assert!(params.contains(&("_sort", "name")));
+    }
+
+    #[test]
+    fn favorites_only_false_with_non_starred_sort_emits_no_starred() {
+        let r = range("0", "36");
+        let params = ArtistsApiService::build_artist_params(
+            "name",
+            "ASC",
+            &r,
+            false,
+            None,
+            None,
+            &[],
+            false,
+        );
+        assert!(!params.iter().any(|(k, _)| *k == "starred"));
     }
 }

@@ -136,8 +136,12 @@ pub(crate) const MEDIA_KEY_ACTIONS: &[HotkeyAction] = &[
 pub(crate) const ZOOM_ACTIONS: &[HotkeyAction] = &[
     HotkeyAction::ZoomIn,
     HotkeyAction::ZoomInShifted,
+    HotkeyAction::ZoomInFine,
+    HotkeyAction::ZoomInFineShifted,
     HotkeyAction::ZoomOut,
+    HotkeyAction::ZoomOutFine,
     HotkeyAction::ZoomReset,
+    HotkeyAction::ZoomResetCmd,
 ];
 
 /// The Trawl modal's keys beyond the list keys, Ctrl+Enter and `/`: the

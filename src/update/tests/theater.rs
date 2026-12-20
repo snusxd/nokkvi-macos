@@ -219,8 +219,12 @@ fn policy_table_is_pinned() {
         A::PrevPaneTab,
         A::ZoomIn,
         A::ZoomInShifted,
+        A::ZoomInFine,
+        A::ZoomInFineShifted,
         A::ZoomOut,
+        A::ZoomOutFine,
         A::ZoomReset,
+        A::ZoomResetCmd,
     ];
     let exit_then_perform = [
         A::SwitchToQueue,

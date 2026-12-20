@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 use iced::{
-    Alignment, Element, Length, Widget as _,
+    Alignment, Element, Length, Rectangle, Widget as _,
     widget::{
         Space, column, container, mouse_area,
         pane_grid::{self, PaneGrid},
@@ -577,7 +577,10 @@ impl Nokkvi {
                 | PanelKind::SeekBar
                 | PanelKind::PlayerBar
                 | PanelKind::Navigation
-                | PanelKind::Empty => self.panel_content(pane, *kind, &placeable),
+                | PanelKind::Empty => {
+                    let region = regions.get(&pane).copied().unwrap_or_default();
+                    self.panel_content(pane, *kind, &placeable, &region)
+                }
             };
             let body = PressFirst::new(
                 stack![panel, focus_ring(ringed)],
@@ -882,6 +885,7 @@ impl Nokkvi {
         pane: pane_grid::Pane,
         kind: PanelKind,
         placeable: &[PanelKind],
+        region: &Rectangle,
     ) -> Element<'_, Message> {
         if self.layout.adding_tab == Some(pane) {
             // The main view keeps a pane to itself: it is never a tab.
@@ -910,10 +914,18 @@ impl Nokkvi {
         match kind {
             PanelKind::Main => self.view_panel(self.layout.main_view),
             PanelKind::View(pane_view) => self.view_panel(view_of(pane_view)),
-            PanelKind::NowPlaying | PanelKind::Visualizer | PanelKind::Lyrics => {
+            PanelKind::NowPlaying => {
+                let data = self.now_playing_sidebar_data();
+                crate::widgets::now_playing_sidebar::now_playing_sidebar_pane(
+                    data,
+                    self.pane_body_width(pane, region),
+                    region.height,
+                )
+            }
+            PanelKind::Visualizer | PanelKind::Lyrics => {
                 match PlayingSurface::of_panel(kind) {
                     Some(surface) => self.playing_pane(surface),
-                    // Unreachable: the four panels above each have a surface.
+                    // Unreachable: the two panels above each have a surface.
                     None => empty_pane_picker(pane, placeable),
                 }
             }

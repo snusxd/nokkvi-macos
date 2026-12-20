@@ -90,6 +90,9 @@ impl QueuePage {
                     SlotListPageAction::SortOrderChanged(b) => {
                         (Task::none(), QueueAction::SortOrderChanged(b))
                     }
+                    SlotListPageAction::FavoritesToggled => {
+                        (Task::none(), QueueAction::None)
+                    }
                     // Queue has no AddCenterToQueue / RefreshViewData / CenterOnPlaying / SortModeChanged
                     // via SlotList arm (SortModeSelected stays per-view with QueueSortMode).
                     SlotListPageAction::None

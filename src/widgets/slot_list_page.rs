@@ -37,6 +37,9 @@ pub struct SlotListPageState {
     /// toolbar expanded behind another app's window. Search-driven reveal is
     /// not gated. Defaults to `true` (a fresh window is focused).
     pub window_focused: bool,
+    /// When true, the list is filtered to starred items only (the toolbar
+    /// heart button), independent of the active sort mode.
+    pub favorites_only: bool,
 }
 
 impl SlotListPageState {
@@ -53,6 +56,7 @@ impl SlotListPageState {
             toolbar_reveal_until: None,
             toolbar_dropdown_open: false,
             window_focused: true,
+            favorites_only: false,
         }
     }
 
@@ -101,6 +105,9 @@ pub enum SlotListPageMessage {
     SearchFocused(bool),
     SortModeSelected(crate::widgets::view_header::SortMode),
     ToggleSortOrder,
+    /// Toggle the independent favorites-only filter (the toolbar heart).
+    /// Flips `SlotListPageState::favorites_only` and resets the viewport.
+    ToggleFavorites,
     /// Cursor entered a slot's bounds in this view. Published by
     /// per-slot `mouse_area::on_enter` in `build_slot_list_slots`. Stored
     /// on `SlotListView.hovered_slot` so cross-pane drag handlers can
@@ -158,7 +165,8 @@ impl SlotListPageMessage {
             | Self::SearchQueryChanged(_)
             | Self::SearchFocused(_)
             | Self::SortModeSelected(_)
-            | Self::ToggleSortOrder => false,
+            | Self::ToggleSortOrder
+            | Self::ToggleFavorites => false,
         }
     }
 }
@@ -182,6 +190,8 @@ pub enum SlotListPageAction {
     SearchChanged(String),
     SortModeChanged(SortMode),
     SortOrderChanged(bool),
+    /// The independent favorites-only filter was toggled.
+    FavoritesToggled,
 }
 
 /// Tri-state for the column-header "select all" checkbox.
@@ -620,6 +630,12 @@ impl SlotListPageState {
             }
             SlotListPageMessage::SortModeSelected(mode) => self.handle_sort_mode_selected(mode),
             SlotListPageMessage::ToggleSortOrder => self.handle_toggle_sort_order(),
+            SlotListPageMessage::ToggleFavorites => {
+                self.favorites_only = !self.favorites_only;
+                self.slot_list.clear_selection_for_refresh();
+                self.slot_list.set_offset(0, total);
+                SlotListPageAction::FavoritesToggled
+            }
             SlotListPageMessage::RefreshViewData => SlotListPageAction::RefreshViewData,
             SlotListPageMessage::CenterOnPlaying => SlotListPageAction::CenterOnPlaying,
             SlotListPageMessage::HoverEnterSlot(h) => {

@@ -128,7 +128,7 @@ impl SongsApiService {
         {
             params.push(("title", search));
         }
-        if query.sort_mode == "favorited" {
+        if query.favorites_only || query.sort_mode == "favorited" {
             params.push(("starred", "true"));
         }
         for s in library_id_strings {
@@ -209,6 +209,7 @@ impl SongsApiService {
                     search_query: search_query.as_deref(),
                     filter: filter.as_ref(),
                     library_ids: &library_ids,
+                    favorites_only: false,
                 };
                 let library_id_strings = Self::collect_library_id_strings(&query);
                 let params =

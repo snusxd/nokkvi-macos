@@ -147,7 +147,10 @@ pub(crate) const fn repeats_while_held(action: HotkeyAction) -> bool {
         | A::DecreaseRating
         | A::ZoomIn
         | A::ZoomInShifted
+        | A::ZoomInFine
+        | A::ZoomInFineShifted
         | A::ZoomOut
+        | A::ZoomOutFine
         | A::MoveTrackUp
         | A::MoveTrackDown
         | A::EditUp
@@ -208,6 +211,7 @@ pub(crate) const fn repeats_while_held(action: HotkeyAction) -> bool {
         | A::NextPaneTab
         | A::PrevPaneTab
         | A::ZoomReset
+        | A::ZoomResetCmd
         | A::Activate
         | A::ExpandCenter
         | A::ShufflePlay
@@ -266,8 +270,10 @@ pub(crate) fn action_to_message(action: HotkeyAction) -> Message {
         HotkeyAction::ZoomIn
         // "Ctrl and +" on a US keyboard, fixed beside the configurable key.
         | HotkeyAction::ZoomInShifted => Message::Hotkey(HotkeyMessage::Zoom(ZoomStep::In)),
+        HotkeyAction::ZoomInFine | HotkeyAction::ZoomInFineShifted => Message::Hotkey(HotkeyMessage::Zoom(ZoomStep::FineIn)),
         HotkeyAction::ZoomOut => Message::Hotkey(HotkeyMessage::Zoom(ZoomStep::Out)),
-        HotkeyAction::ZoomReset => Message::Hotkey(HotkeyMessage::Zoom(ZoomStep::Reset)),
+        HotkeyAction::ZoomOutFine => Message::Hotkey(HotkeyMessage::Zoom(ZoomStep::FineOut)),
+        HotkeyAction::ZoomReset | HotkeyAction::ZoomResetCmd => Message::Hotkey(HotkeyMessage::Zoom(ZoomStep::Reset)),
         // Playback
         HotkeyAction::TogglePlay
         // The media keys' play/pause, fixed beside the configurable key.

@@ -38,6 +38,7 @@ pub enum KeyCode {
     F10,
     F11,
     F12,
+    CapsLock,
     // Remote-control and media keys: what a TV remote's USB dongle and a
     // keyboard's media row send. A remote's OK and Back are not here: they
     // arrive as Enter and Escape (`src/hotkeys/remote.rs`).
@@ -103,6 +104,7 @@ impl fmt::Display for KeyCode {
             KeyCode::F10 => write!(f, "F10"),
             KeyCode::F11 => write!(f, "F11"),
             KeyCode::F12 => write!(f, "F12"),
+            KeyCode::CapsLock => write!(f, "Caps Lock"),
             KeyCode::Menu => write!(f, "Menu"),
             KeyCode::HomePage => write!(f, "Home Page"),
             KeyCode::Search => write!(f, "Search"),
@@ -165,6 +167,7 @@ impl KeyCode {
             "f10" => Ok(KeyCode::F10),
             "f11" => Ok(KeyCode::F11),
             "f12" => Ok(KeyCode::F12),
+            "caps lock" | "capslock" => Ok(KeyCode::CapsLock),
             "menu" | "context menu" => Ok(KeyCode::Menu),
             "home page" | "homepage" => Ok(KeyCode::HomePage),
             "search" => Ok(KeyCode::Search),

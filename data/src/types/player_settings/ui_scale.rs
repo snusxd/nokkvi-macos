@@ -37,6 +37,10 @@ pub enum ZoomStep {
     In,
     /// One key step smaller.
     Out,
+    /// One fine step larger (5 %).
+    FineIn,
+    /// One fine step smaller (5 %).
+    FineOut,
     /// Back to the designed size.
     Reset,
 }
@@ -47,6 +51,8 @@ impl ZoomStep {
         match self {
             Self::In => settle_ui_scale(current + UI_SCALE_KEY_STEP),
             Self::Out => settle_ui_scale(current - UI_SCALE_KEY_STEP),
+            Self::FineIn => settle_ui_scale(current + UI_SCALE_SLIDER_STEP),
+            Self::FineOut => settle_ui_scale(current - UI_SCALE_SLIDER_STEP),
             Self::Reset => UI_SCALE_DEFAULT,
         }
     }
@@ -98,6 +104,31 @@ mod tests {
     fn reset_returns_to_the_designed_size() {
         assert!((ZoomStep::Reset.apply(1.75) - UI_SCALE_DEFAULT).abs() < 1e-6);
         assert!((ZoomStep::Reset.apply(0.5) - UI_SCALE_DEFAULT).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fine_steps_land_on_whole_percent_without_drift() {
+        let mut factor = UI_SCALE_DEFAULT;
+        for _ in 0..5 {
+            factor = ZoomStep::FineIn.apply(factor);
+        }
+        assert_eq!(ui_scale_percent(factor), 125);
+        assert!(
+            (factor - 1.25).abs() < 1e-6,
+            "five fine steps drifted: {factor}"
+        );
+        for _ in 0..5 {
+            factor = ZoomStep::FineOut.apply(factor);
+        }
+        assert!((factor - 1.0).abs() < 1e-6, "back down drifted: {factor}");
+    }
+
+    #[test]
+    fn fine_steps_stop_at_the_ends() {
+        assert!((ZoomStep::FineIn.apply(UI_SCALE_MAX) - UI_SCALE_MAX).abs() < 1e-6);
+        assert!((ZoomStep::FineIn.apply(1.96) - UI_SCALE_MAX).abs() < 1e-6);
+        assert!((ZoomStep::FineOut.apply(UI_SCALE_MIN) - UI_SCALE_MIN).abs() < 1e-6);
+        assert!((ZoomStep::FineOut.apply(0.54) - UI_SCALE_MIN).abs() < 1e-6);
     }
 
     #[test]

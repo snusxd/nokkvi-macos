@@ -920,7 +920,8 @@ define_settings! {
                     "Draws the whole window bigger or smaller, like a browser's zoom: text, \
                      icons, rows, bars and gaps. 50% fits twice as much on screen, 200% draws \
                      everything twice as big. Zoom In / Zoom Out (Ctrl+= / Ctrl+- by default) \
-                     step it 10%, Reset Zoom (Ctrl+0) goes back to 100%",
+                     step it 10%, Cmd+= / Cmd+- on macOS step it 5%. Reset Zoom (Ctrl+0) goes \
+                     back to 100%",
                 ),
                 min: f64::from(UI_SCALE_MIN),
                 max: f64::from(UI_SCALE_MAX),

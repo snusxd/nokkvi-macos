@@ -7,7 +7,7 @@ use iced::{
     widget::{Stack, column, container},
 };
 use nokkvi_data::types::{
-    pane_layout::{Chrome, ChromeEdge, SideEdge},
+    pane_layout::{Chrome, ChromeEdge, PanelKind, SideEdge},
     song::SongCover,
 };
 
@@ -571,7 +571,14 @@ impl Nokkvi {
     /// and the Home layout shows. Theater Mode replaces the layout, except
     /// while the panel grows out of the sidebar's cover (`RevealKind::Enter`),
     /// when the Home layout, the sidebar included, stays up beneath it.
+    ///
+    /// The docked 260px sidebar never double-renders alongside a
+    /// `PanelKind::NowPlaying` pane: when the active pane layout already
+    /// contains that panel the sidebar is hidden (and steals no inset).
     pub(crate) fn now_playing_sidebar_shown(&self) -> bool {
+        if self.layout.has(PanelKind::NowPlaying) {
+            return false;
+        }
         self.settings.now_playing_sidebar
             && self.screen == Screen::Home
             && (!self.theater.active
@@ -579,6 +586,37 @@ impl Nokkvi {
                     .theater
                     .reveal
                     .is_some_and(|r| r.kind == crate::state::RevealKind::Enter))
+    }
+
+    /// The data the Now Playing sidebar (docked or pane) draws from. Factored
+    /// out so the docked fallback and the pane panel feed the same fields
+    /// without duplicating the radio/title/artist/album/cover resolution.
+    pub(crate) fn now_playing_sidebar_data(
+        &self,
+    ) -> widgets::now_playing_sidebar::NowPlayingSidebarData<'_> {
+        let is_radio = self.active_playback.is_radio();
+        let strip = self.strip_data();
+        let (title, artist, album) = if is_radio {
+            (
+                strip.icy_title.or(strip.radio_name).unwrap_or_default(),
+                strip.icy_artist.unwrap_or_default(),
+                strip.radio_name.unwrap_or_default(),
+            )
+        } else {
+            (strip.title, strip.artist, strip.album)
+        };
+        let cover = self
+            .playing_cover()
+            .and_then(|c| c.large.or(c.mini))
+            .filter(|_| !Self::theater_cover_hidden());
+        widgets::now_playing_sidebar::NowPlayingSidebarData {
+            title,
+            artist,
+            album,
+            cover,
+            is_radio,
+            has_track: is_radio || self.playing().song().is_some(),
+        }
     }
 
     /// Horizontal footprint of the Now Playing sidebar on screen, or 0.
@@ -1274,32 +1312,10 @@ impl Nokkvi {
     /// cover.
     fn now_playing_sidebar_element<'a>(
         &'a self,
-        strip: &widgets::track_info_strip::TrackInfoStripData<'a>,
+        _strip: &widgets::track_info_strip::TrackInfoStripData<'a>,
     ) -> Element<'a, Message> {
-        let is_radio = self.active_playback.is_radio();
-        let (title, artist, album) = if is_radio {
-            (
-                strip.icy_title.or(strip.radio_name).unwrap_or_default(),
-                strip.icy_artist.unwrap_or_default(),
-                strip.radio_name.unwrap_or_default(),
-            )
-        } else {
-            (strip.title, strip.artist, strip.album)
-        };
-        let cover = self
-            .playing_cover()
-            .and_then(|c| c.large.or(c.mini))
-            .filter(|_| !Self::theater_cover_hidden());
-        widgets::now_playing_sidebar::now_playing_sidebar(
-            &widgets::now_playing_sidebar::NowPlayingSidebarData {
-                title,
-                artist,
-                album,
-                cover,
-                is_radio,
-                has_track: is_radio || self.playing().song().is_some(),
-            },
-        )
+        let data = self.now_playing_sidebar_data();
+        widgets::now_playing_sidebar::now_playing_sidebar(&data)
     }
 
     /// The player bar lifted over a cover (Over the Cover), or a placeholder

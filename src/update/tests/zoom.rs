@@ -193,6 +193,178 @@ fn the_default_zoom_keys_resolve() {
 }
 
 #[test]
+fn the_default_fine_zoom_keys_resolve() {
+    let cmd = Modifiers::LOGO;
+    let cmd_shift = Modifiers::LOGO | Modifiers::SHIFT;
+    // macOS: Cmd+= and Cmd++ (Shift+=) → ZoomInFine / ZoomInFineShifted.
+    assert_eq!(resolve("=", cmd), Some(HotkeyAction::ZoomInFine));
+    assert_eq!(resolve("+", cmd), Some(HotkeyAction::ZoomInFine));
+    assert_eq!(
+        resolve("=", cmd_shift),
+        Some(HotkeyAction::ZoomInFineShifted)
+    );
+    // macOS: Cmd+- → ZoomOutFine.
+    assert_eq!(resolve("-", cmd), Some(HotkeyAction::ZoomOutFine));
+    // macOS: Cmd+0 → ZoomResetCmd (Ctrl+0 keeps ZoomReset).
+    assert_eq!(resolve("0", cmd), Some(HotkeyAction::ZoomResetCmd));
+    assert_eq!(resolve("0", Modifiers::CTRL), Some(HotkeyAction::ZoomReset));
+    // Off macOS the fine actions sit on CapsLock (reserved, inert).
+    if !cfg!(target_os = "macos") {
+        assert_eq!(
+            HotkeyAction::ZoomInFine.default_binding().key,
+            KeyCode::CapsLock
+        );
+        assert_eq!(
+            HotkeyAction::ZoomInFineShifted.default_binding().key,
+            KeyCode::CapsLock
+        );
+        assert_eq!(
+            HotkeyAction::ZoomOutFine.default_binding().key,
+            KeyCode::CapsLock
+        );
+        assert_eq!(
+            HotkeyAction::ZoomResetCmd.default_binding().key,
+            KeyCode::CapsLock
+        );
+    }
+}
+
+#[test]
+fn the_fine_zoom_actions_send_their_steps() {
+    let step = |action| match crate::hotkeys::action_to_message(action) {
+        Message::Hotkey(HotkeyMessage::Zoom(step)) => Some(step),
+        _ => None,
+    };
+    assert_eq!(step(HotkeyAction::ZoomIn), Some(ZoomStep::In));
+    assert_eq!(step(HotkeyAction::ZoomInShifted), Some(ZoomStep::In));
+    assert_eq!(step(HotkeyAction::ZoomInFine), Some(ZoomStep::FineIn));
+    assert_eq!(
+        step(HotkeyAction::ZoomInFineShifted),
+        Some(ZoomStep::FineIn)
+    );
+    assert_eq!(step(HotkeyAction::ZoomOut), Some(ZoomStep::Out));
+    assert_eq!(step(HotkeyAction::ZoomOutFine), Some(ZoomStep::FineOut));
+    assert_eq!(step(HotkeyAction::ZoomReset), Some(ZoomStep::Reset));
+    assert_eq!(step(HotkeyAction::ZoomResetCmd), Some(ZoomStep::Reset));
+}
+
+#[test]
+fn fine_zoom_steps_five_percent() {
+    let mut app = test_app();
+
+    let _ = app.handle_zoom(ZoomStep::FineIn);
+    assert!(
+        close(app.settings.ui_scale, 1.05),
+        "got {}",
+        app.settings.ui_scale
+    );
+    let _ = app.handle_zoom(ZoomStep::FineIn);
+    assert!(
+        close(app.settings.ui_scale, 1.10),
+        "got {}",
+        app.settings.ui_scale
+    );
+    // 5 fine steps from 1.0 → 1.25, drift-free.
+    let mut app = test_app();
+    for _ in 0..5 {
+        let _ = app.handle_zoom(ZoomStep::FineIn);
+    }
+    assert!(
+        close(app.settings.ui_scale, 1.25),
+        "got {}",
+        app.settings.ui_scale
+    );
+
+    // 5 fine steps back down → 1.0.
+    for _ in 0..5 {
+        let _ = app.handle_zoom(ZoomStep::FineOut);
+    }
+    assert!(
+        close(app.settings.ui_scale, 1.0),
+        "got {}",
+        app.settings.ui_scale
+    );
+}
+
+#[test]
+fn fine_zoom_stops_at_both_ends() {
+    let mut app = test_app();
+    app.settings.ui_scale = UI_SCALE_MAX;
+    let _ = app.handle_zoom(ZoomStep::FineIn);
+    assert!(close(app.settings.ui_scale, UI_SCALE_MAX));
+
+    app.settings.ui_scale = UI_SCALE_MIN;
+    let _ = app.handle_zoom(ZoomStep::FineOut);
+    assert!(close(app.settings.ui_scale, UI_SCALE_MIN));
+}
+
+#[test]
+fn fine_zoom_toasts_the_new_percentage() {
+    let mut app = test_app();
+
+    let _ = app.handle_zoom(ZoomStep::FineIn);
+
+    let last = app.toast.toasts.back().expect("a zoom toast");
+    assert_eq!(last.message, "Interface Scale: 105%");
+}
+
+/// The fine zoom keys draw the whole window bigger or smaller and touch
+/// nothing on it, so they work over every modal and in Theater Mode.
+#[test]
+fn fine_zoom_keys_pass_every_modal_and_theater() {
+    use crate::update::{
+        modals::ActiveModal,
+        theater::{TheaterKeyPolicy, theater_key_policy},
+    };
+    for action in [
+        HotkeyAction::ZoomInFine,
+        HotkeyAction::ZoomInFineShifted,
+        HotkeyAction::ZoomOutFine,
+        HotkeyAction::ZoomResetCmd,
+    ] {
+        for modal in ActiveModal::STACK {
+            assert!(modal.takes_action(action), "{modal:?} swallows {action:?}");
+        }
+        assert_eq!(
+            theater_key_policy(action),
+            TheaterKeyPolicy::Passthrough,
+            "{action:?}"
+        );
+    }
+}
+
+#[test]
+fn the_fine_zoom_actions_are_reserved() {
+    for action in [
+        HotkeyAction::ZoomInFine,
+        HotkeyAction::ZoomInFineShifted,
+        HotkeyAction::ZoomOutFine,
+        HotkeyAction::ZoomResetCmd,
+    ] {
+        assert!(HotkeyAction::RESERVED.contains(&action));
+        assert!(!HotkeyAction::ALL.contains(&action));
+    }
+    // The configurable ZoomIn keeps its Ctrl+= default.
+    assert_eq!(
+        HotkeyAction::ZoomIn.default_binding().key,
+        KeyCode::Char('=')
+    );
+    // ZoomReset keeps Ctrl+0; ZoomResetCmd is the reserved Cmd+0.
+    assert_eq!(
+        HotkeyAction::ZoomReset.default_binding().key,
+        KeyCode::Char('0')
+    );
+    assert!(HotkeyAction::ZoomReset.default_binding().ctrl);
+    if cfg!(target_os = "macos") {
+        assert_eq!(
+            HotkeyAction::ZoomResetCmd.default_binding().key,
+            KeyCode::Char('0')
+        );
+        assert!(HotkeyAction::ZoomResetCmd.default_binding().logo);
+    }
+}
+
+#[test]
 fn the_zoom_actions_send_their_steps() {
     let step = |action| match crate::hotkeys::action_to_message(action) {
         Message::Hotkey(HotkeyMessage::Zoom(step)) => Some(step),

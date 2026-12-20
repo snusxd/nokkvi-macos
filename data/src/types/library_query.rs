@@ -29,4 +29,7 @@ pub struct LibraryQuery<'a> {
     /// via repeatable `library_id` params. Empty omits the param: Navidrome
     /// already limits results to the libraries the user can access.
     pub library_ids: &'a [i32],
+    /// When true, the request is additionally filtered to starred items
+    /// (`starred=true`), independent of the active sort mode.
+    pub favorites_only: bool,
 }

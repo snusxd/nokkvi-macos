@@ -111,6 +111,7 @@ impl PlaylistsApiService {
         sort_order: &str,
         search_query: Option<&str>,
         library_ids: &[i32],
+        favorites_only: bool,
     ) -> Result<(Vec<Playlist>, u32)> {
         // Touch the param so callers passing a non-empty set in good faith
         // don't trip `unused_variables`. We make a no-op consume here
@@ -124,7 +125,8 @@ impl PlaylistsApiService {
         let sort_param = sort::map_sort_mode(SortDomain::Playlists, actual_sort_mode);
         let order_param = sort::resolve_order(SortDomain::Playlists, actual_sort_mode, sort_order);
 
-        let params = Self::build_playlist_params(sort_param, order_param, search_query);
+        let params =
+            Self::build_playlist_params(sort_param, order_param, search_query, favorites_only);
 
         // The native read is the Playlists view and every playlist picker.
         // A request the server rejects or fails, or a body that doesn't
@@ -167,7 +169,7 @@ impl PlaylistsApiService {
     /// Every other consumer goes through
     /// [`Self::load_playlists_with_libraries`]; keep it that way.
     pub async fn load_playlists_with_libraries_raw(&self) -> Result<Vec<Playlist>> {
-        let params = Self::build_playlist_params("name", "ASC", None);
+        let params = Self::build_playlist_params("name", "ASC", None, false);
         let (response_text, _) = self
             .client
             .get_with_headers("/api/playlist", &params)
@@ -183,10 +185,15 @@ impl PlaylistsApiService {
     /// build_song_params`) so the wire shape is pinned by tests — playlists
     /// search on `q` (not `name`/`title`) and NEVER send `library_id`; see
     /// [`Self::load_playlists_with_libraries`] for the Navidrome citation.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "per-endpoint wire-shape builder keeps each param explicit for the pinned tests"
+    )]
     fn build_playlist_params<'a>(
         sort_param: &'a str,
         order_param: &'a str,
         search_query: Option<&'a str>,
+        favorites_only: bool,
     ) -> Vec<(&'a str, &'a str)> {
         let mut params = vec![
             ("_sort", sort_param),
@@ -200,6 +207,12 @@ impl PlaylistsApiService {
             && !query.is_empty()
         {
             params.push(("q", query));
+        }
+
+        // Filter to starred playlists only when the favorites heart is on OR
+        // the Favorited sort is selected.
+        if favorites_only || sort_param == "starred_at" {
+            params.push(("starred", "true"));
         }
         params
     }
@@ -912,7 +925,7 @@ mod tests {
     #[tokio::test]
     async fn load_playlists_turns_a_failed_native_request_into_an_error() {
         let err = service_at(&one_shot_server("401 Unauthorized", "{}").await)
-            .load_playlists_with_libraries("name", "ASC", None, &[])
+            .load_playlists_with_libraries("name", "ASC", None, &[], false)
             .await
             .expect_err("a rejected session must be an error");
         assert!(
@@ -924,7 +937,7 @@ mod tests {
         );
 
         let err = service_at(&one_shot_server("500 Internal Server Error", "boom").await)
-            .load_playlists_with_libraries("name", "ASC", None, &[])
+            .load_playlists_with_libraries("name", "ASC", None, &[], false)
             .await
             .expect_err("a server failure must be an error");
         assert!(
@@ -933,7 +946,7 @@ mod tests {
         );
 
         let (playlists, total) = service_at(&one_shot_server("200 OK", "[]").await)
-            .load_playlists_with_libraries("name", "ASC", None, &[])
+            .load_playlists_with_libraries("name", "ASC", None, &[], false)
             .await
             .expect("no playlists is not an error");
         assert!(playlists.is_empty());
@@ -1426,7 +1439,7 @@ mod tests {
     /// `q` — NOT `name`/`title`, which are the other endpoints' search keys.
     #[test]
     fn browse_params_pin_wire_shape_with_q_search() {
-        let params = PlaylistsApiService::build_playlist_params("name", "ASC", Some("road"));
+        let params = PlaylistsApiService::build_playlist_params("name", "ASC", Some("road"), false);
         assert_eq!(
             params,
             vec![
@@ -1447,7 +1460,7 @@ mod tests {
     /// compile time; the assert pins the exact base-only shape.
     #[test]
     fn browse_params_never_emit_library_id() {
-        let params = PlaylistsApiService::build_playlist_params("name", "ASC", None);
+        let params = PlaylistsApiService::build_playlist_params("name", "ASC", None, false);
         assert_eq!(
             params,
             vec![

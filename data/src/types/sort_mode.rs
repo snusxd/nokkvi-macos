@@ -59,7 +59,7 @@ const TABLE: &[(SortMode, SortModeMeta)] = &[
     (
         SortMode::Favorited,
         SortModeMeta {
-            display: "Favorited",
+            display: "Recently Favorited",
             toml_key: "favorited",
         },
     ),

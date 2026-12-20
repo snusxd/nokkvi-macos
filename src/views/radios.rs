@@ -206,6 +206,8 @@ impl RadiosPage {
                     SlotListPageAction::SortOrderChanged(b) => {
                         (Task::none(), RadiosAction::SortOrderChanged(b))
                     }
+                    // Radios has no favorites filter; the action is a no-op here.
+                    SlotListPageAction::FavoritesToggled => (Task::none(), RadiosAction::None),
                     SlotListPageAction::RefreshViewData => {
                         (Task::none(), RadiosAction::RefreshViewData)
                     }

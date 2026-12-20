@@ -167,8 +167,12 @@ pub(crate) fn theater_key_policy(action: HotkeyAction) -> TheaterKeyPolicy {
         // The zoom scales the panel and the bar alike.
         | A::ZoomIn
         | A::ZoomInShifted
+        | A::ZoomInFine
+        | A::ZoomInFineShifted
         | A::ZoomOut
-        | A::ZoomReset => P::Passthrough,
+        | A::ZoomOutFine
+        | A::ZoomReset
+        | A::ZoomResetCmd => P::Passthrough,
         A::SwitchToQueue
         | A::SwitchToAlbums
         | A::SwitchToArtists

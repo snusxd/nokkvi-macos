@@ -82,17 +82,13 @@ impl ArtistsPage {
             show_search: true,
             on_search_change: Box::new(ArtistsMessage::SearchQueryChanged),
             buttons: {
-                let is_favorited = self.common.current_sort_mode == SortMode::Favorited;
-                let fav_target = if is_favorited {
-                    SortMode::Name
-                } else {
-                    SortMode::Favorited
-                };
                 let mut btns = vec![
                     HeaderButton::SortToggle(ArtistsMessage::ToggleSortOrder),
                     HeaderButton::Favorites {
-                        active: is_favorited,
-                        on_press: ArtistsMessage::SortModeSelected(fav_target),
+                        active: self.common.favorites_only,
+                        on_press: ArtistsMessage::SlotList(
+                            crate::widgets::SlotListPageMessage::ToggleFavorites,
+                        ),
                     },
                     HeaderButton::Refresh(ArtistsMessage::SlotList(
                         crate::widgets::SlotListPageMessage::RefreshViewData,

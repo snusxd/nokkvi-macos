@@ -56,20 +56,14 @@ impl SongsPage {
                 SongsMessage::SlotList(crate::widgets::SlotListPageMessage::SearchQueryChanged(q))
             }),
             buttons: {
-                let is_favorited = self.common.current_sort_mode == SortMode::Favorited;
-                let fav_target = if is_favorited {
-                    SortMode::RecentlyAdded
-                } else {
-                    SortMode::Favorited
-                };
                 let mut btns = vec![
                     HeaderButton::SortToggle(SongsMessage::SlotList(
                         crate::widgets::SlotListPageMessage::ToggleSortOrder,
                     )),
                     HeaderButton::Favorites {
-                        active: is_favorited,
+                        active: self.common.favorites_only,
                         on_press: SongsMessage::SlotList(
-                            crate::widgets::SlotListPageMessage::SortModeSelected(fav_target),
+                            crate::widgets::SlotListPageMessage::ToggleFavorites,
                         ),
                     },
                     HeaderButton::Refresh(SongsMessage::SlotList(

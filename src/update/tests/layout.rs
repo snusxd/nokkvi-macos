@@ -7334,3 +7334,100 @@ fn theaters_cover_fit_is_its_own_settings_row() {
         Some(PaneSettingValue::Choice(CoverPaneFit::Native.as_label()))
     );
 }
+
+// ============================================================================
+// Now Playing sidebar pane (no double-render, resizable + vertically split)
+// ============================================================================
+
+#[test]
+fn now_playing_sidebar_shown_is_false_when_a_pane_shows_now_playing() {
+    // The docked 260px sidebar must not double-render alongside a
+    // `PanelKind::NowPlaying` pane, and must steal no inset.
+    let mut app = test_app();
+    app.screen = crate::Screen::Home;
+    app.settings.now_playing_sidebar = true;
+    let _ = app.apply_pane_layout(&PaneLayout::parse("now-playing").unwrap());
+    let _ = app.settle_pane_layout();
+    assert!(!app.now_playing_sidebar_shown());
+    assert_eq!(app.now_playing_sidebar_inset(), 0.0);
+}
+
+#[test]
+fn now_playing_sidebar_shown_is_true_without_a_now_playing_pane() {
+    // With no Now Playing pane in the layout the docked sidebar still shows.
+    let mut app = test_app();
+    app.screen = crate::Screen::Home;
+    app.settings.now_playing_sidebar = true;
+    let _ = app.apply_pane_layout(&PaneLayout::parse("main").unwrap());
+    let _ = app.settle_pane_layout();
+    assert!(app.now_playing_sidebar_shown());
+    assert!(app.now_playing_sidebar_inset() > 0.0);
+}
+
+#[test]
+fn splitting_a_now_playing_pane_column_places_a_pane_underneath() {
+    // A Now Playing pane split with `SplitAxis::Column` puts the second pane
+    // below it, and both panes resize cleanly (no square lock on Now Playing).
+    let mut app = app_with_layout(View::Albums, "now-playing");
+    let now_playing = pane(&app, PanelKind::NowPlaying);
+
+    let _ = app.update(Message::Layout(LayoutMessage::Split(
+        now_playing,
+        SplitAxis::Column,
+    )));
+
+    let spec = app.layout.layout().to_spec();
+    assert!(
+        spec.starts_with("col("),
+        "expected a column split, got {spec}"
+    );
+    assert!(
+        spec.contains("now-playing"),
+        "the Now Playing pane survived the split: {spec}"
+    );
+    // No square lock was applied to the split.
+    let split = app
+        .layout
+        .grid
+        .layout()
+        .splits()
+        .next()
+        .expect("the split exists");
+    assert!(
+        !app.layout.fixed.contains_key(split),
+        "no fixed side lock on the Now Playing split"
+    );
+
+    // Resizing the pane width works.
+    let _ = app.handle_window_resized(1200.0, 800.0);
+    let regions = app.layout.regions(app.layout_grid_size());
+    let now_playing_region = regions.get(&pane(&app, PanelKind::NowPlaying));
+    assert!(
+        now_playing_region.is_some(),
+        "the Now Playing pane still has a region after resize"
+    );
+}
+
+#[test]
+fn now_playing_pane_resizes_in_width_and_height() {
+    // `PanelKind::NowPlaying` has no default square lock: the user can drag
+    // its gap to resize width and height freely.
+    let mut app = app_with_layout(View::Albums, "row(50, now-playing, main)");
+    let now_playing = pane(&app, PanelKind::NowPlaying);
+
+    // No split is square-locked by default.
+    let splits: Vec<_> = app.layout.grid.layout().splits().collect();
+    for split in &splits {
+        if let Some(side) = app.layout.fixed.get(split) {
+            assert!(
+                !side.is_square(),
+                "no default square lock on Now Playing splits"
+            );
+        }
+    }
+
+    // The pane keeps a region after a resize.
+    let _ = app.handle_window_resized(1000.0, 700.0);
+    let regions = app.layout.regions(app.layout_grid_size());
+    assert!(regions.contains_key(&now_playing));
+}

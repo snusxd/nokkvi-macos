@@ -92,6 +92,10 @@ impl SongsPage {
                         Task::none(),
                         SongsAction::Common(CommonViewAction::SortOrderChanged(b)),
                     ),
+                    SlotListPageAction::FavoritesToggled => (
+                        Task::none(),
+                        SongsAction::Common(CommonViewAction::ToggleFavorites),
+                    ),
                     SlotListPageAction::RefreshViewData => (
                         Task::none(),
                         SongsAction::Common(CommonViewAction::RefreshViewData),

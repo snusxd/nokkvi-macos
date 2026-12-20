@@ -103,6 +103,7 @@ impl AlbumsApiService {
             query.search_query,
             query.filter,
             &library_id_strings,
+            query.favorites_only,
         );
 
         // Make API request
@@ -135,6 +136,10 @@ impl AlbumsApiService {
     /// its Navidrome repository's filter registry).
     ///
     /// [`SongsApiService::build_song_params`]: crate::services::api::songs::SongsApiService
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "per-endpoint wire-shape builder keeps each param explicit for the pinned tests"
+    )]
     fn build_album_params<'a>(
         sort_param: &'a str,
         order_param: &'a str,
@@ -142,6 +147,7 @@ impl AlbumsApiService {
         search_query: Option<&'a str>,
         filter: Option<&'a crate::types::filter::LibraryFilter>,
         library_id_strings: &'a [String],
+        favorites_only: bool,
     ) -> Vec<(&'a str, &'a str)> {
         let mut params = vec![
             ("_sort", sort_param),
@@ -172,8 +178,9 @@ impl AlbumsApiService {
             params.push(("name", query));
         }
 
-        // Filter to starred albums only when Favorited sort is selected
-        if sort_param == "starred_at" {
+        // Filter to starred albums only when the favorites heart is on OR
+        // the Favorited sort is selected.
+        if favorites_only || sort_param == "starred_at" {
             params.push(("starred", "true"));
         }
 
@@ -209,6 +216,7 @@ mod tests {
             Some("mezzanine"),
             None,
             &ids,
+            false,
         );
         assert_eq!(
             params,
@@ -240,8 +248,15 @@ mod tests {
             id: "ar-1".to_string(),
             name: "Massive Attack".to_string(),
         };
-        let params =
-            AlbumsApiService::build_album_params("name", "ASC", &r, None, Some(&filter), &[]);
+        let params = AlbumsApiService::build_album_params(
+            "name",
+            "ASC",
+            &r,
+            None,
+            Some(&filter),
+            &[],
+            false,
+        );
         assert!(params.contains(&("artist_id", "ar-1")));
         assert!(!params.iter().any(|(k, _)| *k == "artists_id"));
     }
@@ -262,6 +277,7 @@ mod tests {
             Some("mezzanine"),
             Some(&filter),
             &[],
+            false,
         );
         assert!(params.contains(&("genre_id", "g-1")));
         assert!(!params.iter().any(|(k, _)| *k == "name"));
@@ -278,8 +294,15 @@ mod tests {
             id: "g-1".to_string(),
             name: "Trip-Hop".to_string(),
         };
-        let params =
-            AlbumsApiService::build_album_params("name", "ASC", &r, None, Some(&filter), &[]);
+        let params = AlbumsApiService::build_album_params(
+            "name",
+            "ASC",
+            &r,
+            None,
+            Some(&filter),
+            &[],
+            false,
+        );
         assert!(params.contains(&("genre_id", "g-1")));
         assert!(!params.iter().any(|(_, v)| *v == "Trip-Hop"));
     }
@@ -288,7 +311,25 @@ mod tests {
     fn starred_at_sort_filters_to_starred_albums() {
         let r = range("0", "36");
         let params =
-            AlbumsApiService::build_album_params("starred_at", "DESC", &r, None, None, &[]);
+            AlbumsApiService::build_album_params("starred_at", "DESC", &r, None, None, &[], false);
         assert!(params.contains(&("starred", "true")));
+    }
+
+    #[test]
+    fn favorites_only_filters_to_starred_albums_on_any_sort() {
+        let r = range("0", "36");
+        // favorites_only=true with a non-starred sort (e.g. "name") still emits starred=true.
+        let params = AlbumsApiService::build_album_params("name", "ASC", &r, None, None, &[], true);
+        assert!(params.contains(&("starred", "true")));
+        // The _sort stays "name" — the heart filter does not change the sort.
+        assert!(params.contains(&("_sort", "name")));
+    }
+
+    #[test]
+    fn favorites_only_false_with_non_starred_sort_emits_no_starred() {
+        let r = range("0", "36");
+        let params =
+            AlbumsApiService::build_album_params("name", "ASC", &r, None, None, &[], false);
+        assert!(!params.iter().any(|(k, _)| *k == "starred"));
     }
 }

@@ -193,6 +193,7 @@ impl Nokkvi {
             self.playlists_page.common.current_sort_mode,
         );
         let sort_ascending = self.playlists_page.common.sort_ascending;
+        let favorites_only = self.playlists_page.common.favorites_only;
         let search_query_clone = self.playlists_page.common.search_query.clone();
 
         // Mark buffer as loading to prevent duplicate fetches. A background
@@ -225,6 +226,7 @@ impl Nokkvi {
                             Some(search_query_clone.as_str())
                         },
                         &library_ids,
+                        favorites_only,
                     )
                     .await
                 {

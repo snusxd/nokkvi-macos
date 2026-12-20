@@ -79,6 +79,7 @@ impl Nokkvi {
             // NavigateAndFilter) so the full-resolve shuffles the
             // FILTERED population, not the whole library.
             let filter = self.songs_page.common.active_filter.clone();
+            let favorites_only = self.songs_page.common.favorites_only;
             return self.queue_play_task(
                 move |shell| async move {
                     let library_ids = shell.active_library_ids_vec();
@@ -91,6 +92,7 @@ impl Nokkvi {
                                 search_query: search_query.as_deref(),
                                 filter: filter.as_ref(),
                                 library_ids: &library_ids,
+                                favorites_only,
                             },
                             0,
                             total_count,

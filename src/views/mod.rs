@@ -166,6 +166,10 @@ pub enum CommonViewAction {
     CenterOnPlaying,
     /// User manually requested a data refresh, bypassing the local cache.
     RefreshViewData,
+    /// Toggle the independent favorites-only filter (the toolbar heart).
+    /// Flips `SlotListPageState::favorites_only`, resets the pagination
+    /// buffer, and triggers a paged reload — without touching the sort mode.
+    ToggleFavorites,
     /// Navigate to a different view and apply an ID filter.
     /// Used by inline link clicks (e.g. artist name → Artists view).
     NavigateAndFilter(crate::View, nokkvi_data::types::filter::LibraryFilter),
@@ -189,7 +193,8 @@ impl CommonViewAction {
             Self::SearchChanged
             | Self::SortModeChanged(_)
             | Self::SortOrderChanged(_)
-            | Self::RefreshViewData => true,
+            | Self::RefreshViewData
+            | Self::ToggleFavorites => true,
             Self::CenterOnPlaying
             | Self::NavigateAndFilter(..)
             | Self::NavigateAndExpandAlbum(_)
@@ -378,6 +383,15 @@ macro_rules! impl_expansion_update {
                         ),
                         None => (Task::none(), $action_none),
                     }
+                }
+                Slot::ToggleFavorites => {
+                    // Flip the independent favorites-only filter and reset
+                    // the viewport; the reload is triggered by the
+                    // `CommonViewAction::ToggleFavorites` arm.
+                    $self.common.favorites_only = !$self.common.favorites_only;
+                    $self.common.slot_list.clear_selection_for_refresh();
+                    $self.common.slot_list.set_offset(0, $total_items);
+                    (Task::none(), $common_action($crate::views::CommonViewAction::ToggleFavorites))
                 }
                 Slot::SearchQueryChanged(query) => {
                     match $self.expansion.handle_search_query_changed(query, $total_items, &mut $self.common) {

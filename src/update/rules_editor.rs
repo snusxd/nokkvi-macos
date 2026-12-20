@@ -229,7 +229,7 @@ impl Nokkvi {
                 let service = shell.playlists_api().await?;
                 let library_ids = shell.active_library_ids_vec();
                 let (playlists, _) = service
-                    .load_playlists_with_libraries("name", "ASC", None, &library_ids)
+                    .load_playlists_with_libraries("name", "ASC", None, &library_ids, false)
                     .await?;
                 Ok(playlists
                     .into_iter()

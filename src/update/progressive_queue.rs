@@ -59,6 +59,7 @@ impl Nokkvi {
                             search_query: search_q.as_deref(),
                             filter: filter_c.as_ref(),
                             library_ids: &library_ids,
+                            favorites_only: false,
                         },
                         offset,
                         page_size,

@@ -826,5 +826,68 @@ define_hotkey_actions! {
             settings_key: "hotkey.go_home",
             default: KeyCombo::key(KeyCode::HomePage),
         },
+        // Fine zoom: Cmd+= / Cmd++ (Shift+=) / Cmd+- on macOS, 5 % steps.
+        // Reserved like the media keys: fixed bindings, hidden from the
+        // settings hotkey editor. Elsewhere CapsLock — a key no binding uses
+        // and that iced reports as an unbindable named key — keeps the row
+        // inert without colliding with any shipped default.
+        ZoomInFine {
+            display: "Zoom In Fine",
+            description: "Draw the whole window 5% bigger (Interface Scale, up to 200%)",
+            toml_key: "zoom_in_fine",
+            settings_key: "hotkey.zoom_in_fine",
+            default: if cfg!(target_os = "macos") {
+                KeyCombo::logo(KeyCode::Char('='))
+            } else {
+                KeyCombo::key(KeyCode::CapsLock)
+            },
+        },
+        ZoomInFineShifted {
+            display: "Zoom In Fine (Shift)",
+            description: "Draw the whole window 5% bigger (Interface Scale, up to 200%)",
+            toml_key: "zoom_in_fine_shifted",
+            settings_key: "hotkey.zoom_in_fine_shifted",
+            default: if cfg!(target_os = "macos") {
+                KeyCombo {
+                    shift: true,
+                    ..KeyCombo::logo(KeyCode::Char('='))
+                }
+            } else {
+                KeyCombo {
+                    shift: true,
+                    ..KeyCombo::key(KeyCode::CapsLock)
+                }
+            },
+        },
+        ZoomOutFine {
+            display: "Zoom Out Fine",
+            description: "Draw the whole window 5% smaller (Interface Scale, down to 50%)",
+            toml_key: "zoom_out_fine",
+            settings_key: "hotkey.zoom_out_fine",
+            default: if cfg!(target_os = "macos") {
+                KeyCombo::logo(KeyCode::Char('-'))
+            } else {
+                KeyCombo {
+                    ctrl: true,
+                    ..KeyCombo::key(KeyCode::CapsLock)
+                }
+            },
+        },
+        // Cmd+0 on macOS (Ctrl+0 stays the configurable ZoomReset). Reserved
+        // like the media keys: hidden from the editor, fixed binding.
+        ZoomResetCmd {
+            display: "Reset Zoom (Cmd+0)",
+            description: "Draw the window at its normal size again (Interface Scale 100%)",
+            toml_key: "zoom_reset_cmd",
+            settings_key: "hotkey.zoom_reset_cmd",
+            default: if cfg!(target_os = "macos") {
+                KeyCombo::logo(KeyCode::Char('0'))
+            } else {
+                KeyCombo {
+                    logo: true,
+                    ..KeyCombo::key(KeyCode::CapsLock)
+                }
+            },
+        },
     ]
 }

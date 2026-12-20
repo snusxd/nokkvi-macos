@@ -719,8 +719,13 @@ fn header_button_cells<'a, Message: Clone + 'a>(
                 } else {
                     "Show Favorites Only"
                 };
+                let icon_path = if active {
+                    "assets/icons/heart-filled.svg"
+                } else {
+                    "assets/icons/heart.svg"
+                };
                 button_cells.push(header_icon_cell_colored(
-                    "assets/icons/heart.svg",
+                    icon_path,
                     tooltip_text,
                     on_press,
                     if active {
@@ -728,6 +733,7 @@ fn header_button_cells<'a, Message: Clone + 'a>(
                     } else {
                         theme::fg0()
                     },
+                    active,
                 ));
             }
         }
@@ -1228,19 +1234,20 @@ pub(crate) fn header_icon_cell<'a, Message: Clone + 'a>(
     tooltip_text: &str,
     on_press: Message,
 ) -> Element<'a, Message> {
-    header_icon_cell_colored(icon_path, tooltip_text, on_press, theme::fg0())
+    header_icon_cell_colored(icon_path, tooltip_text, on_press, theme::fg0(), false)
 }
 
 fn header_icon_cell_colored<'a, Message: Clone + 'a>(
     icon_path: &str,
     tooltip_text: &str,
     on_press: Message,
-    _icon_color: iced::Color,
+    icon_color: iced::Color,
+    active: bool,
 ) -> Element<'a, Message> {
     use iced::widget::{svg, tooltip};
 
     // The Compact toolbar draws the same button at the strip's size.
-    let (icon_size, cell_width, cell_height, color) = if theme::is_toolbar_compact() {
+    let (icon_size, cell_width, cell_height, default_color) = if theme::is_toolbar_compact() {
         (
             HINT_ICON_SIZE,
             COMPACT_CELL_WIDTH,
@@ -1250,6 +1257,9 @@ fn header_icon_cell_colored<'a, Message: Clone + 'a>(
     } else {
         (18.0, ICON_CELL_WIDTH, HEADER_HEIGHT, theme::fg0())
     };
+    // The active state (the favorites heart) uses the accent color; the
+    // caller passes `theme::accent()` when `active` is true.
+    let color = if active { icon_color } else { default_color };
     let icon_svg = crate::embedded_svg::svg_widget(icon_path)
         .width(Length::Fixed(icon_size))
         .height(Length::Fixed(icon_size))

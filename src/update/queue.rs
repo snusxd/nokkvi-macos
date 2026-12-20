@@ -270,6 +270,10 @@ impl Nokkvi {
                 }
                 return Task::none();
             }
+            QueueMessage::SlotList(SlotListPageMessage::ToggleFavorites) => {
+                // The queue view has no favorites filter; ignore.
+                return Task::none();
+            }
             // Drag motion: `DragColumn` publishes `Dragged` on EVERY
             // `CursorMoved` while a row is held (`drag_column.rs`). When the
             // body below still cloned the queue per message, this froze the
@@ -702,7 +706,13 @@ impl Nokkvi {
                             let service = shell.playlists_api().await?;
                             let library_ids = shell.active_library_ids_vec();
                             let (playlists, _) = service
-                                .load_playlists_with_libraries("name", "ASC", None, &library_ids)
+                                .load_playlists_with_libraries(
+                                    "name",
+                                    "ASC",
+                                    None,
+                                    &library_ids,
+                                    false,
+                                )
                                 .await?;
                             // Smart rows filtered by the shared helper — an
                             // overwrite target must be track-editable (D4).
