@@ -4,20 +4,27 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## v0.36.1-macos.2 — 2026-12-20
+
+### Added
+
+- The macOS app icon is now Liquid Glass.
+
+### Changed
+
+- Syncs with upstream `main` through v0.36.1: the Over the Cover player bar, Extend Cover Edges, and cover artwork fixes.
+- Preserves macOS fork features: CoreAudio playback, Cover Beat visualizer, Now Playing sidebar, font size/weight settings, and Cmd shortcuts.
+
+### Fixed
+
+- Cover Beat is listed in the playback mode menu again after the upstream merge.
+
 ## v0.33.1-macos.1 — 2026-12-02
 
 ### Changed
 
 - Syncs with upstream `main` through v0.33.1: parametric EQ with AutoEq profiles, saved account switcher, draggable nav tabs, and Private Mode.
 - Preserves macOS fork features: CoreAudio playback, Cover Beat visualizer, Now Playing sidebar, font size/weight settings, and Cmd shortcuts.
-
-### Added
-
-### Changed
-
-### Fixed
-
-### Removed
 
 ## v0.36.1 — 2026-12-16
 

@@ -32,12 +32,13 @@ pub enum VisualizationMode {
 
 impl VisualizationMode {
     /// Every mode, in the order `next()` cycles through them.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Off,
         Self::Bars,
         Self::Lines,
         Self::Scope,
         Self::Milkdrop,
+        Self::CoverBeat,
     ];
 
     /// Every mode's name, in the order of [`Self::ALL`]: the choices a menu
@@ -48,6 +49,7 @@ impl VisualizationMode {
         Self::Lines.label(),
         Self::Scope.label(),
         Self::Milkdrop.label(),
+        Self::CoverBeat.label(),
     ];
 
     /// The mode's name as the UI shows it (the player bar's visualizer

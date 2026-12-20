@@ -119,6 +119,7 @@ fn zoom_at_an_end_leaves_the_window_size_alone() {
 /// settings load: a changed factor rescales the stored window size there too.
 #[test]
 fn a_settings_load_with_a_new_scale_rescales_the_window() {
+    let _guard = crate::theme::THEME_MODE_LOCK.lock();
     let mut app = test_app();
     app.window.width = 1250.0;
     app.window.height = 1000.0;
@@ -137,6 +138,7 @@ fn a_settings_load_with_a_new_scale_rescales_the_window() {
 /// 100%, never as the smallest scale.
 #[test]
 fn an_unset_scale_reads_as_one_hundred_percent() {
+    let _guard = crate::theme::THEME_MODE_LOCK.lock();
     let mut app = test_app();
     app.window.width = 1200.0;
     app.window.height = 800.0;

@@ -960,10 +960,7 @@ mod tests {
     /// moves, the pin fails and the entry must be removed.
     #[test]
     fn ui_meta_defaults_match_persisted_player_settings_defaults() {
-        // general.suppress_library_refresh_toasts: ui_meta default is `false`
-        // (matching the serde-fill default for pre-feature redb rows) while
-        // the struct `Default` impl ships `true` (settings.rs).
-        const KNOWN_SPLITS: &[&str] = &["general.suppress_library_refresh_toasts"];
+        const KNOWN_SPLITS: &[&str] = &[];
 
         let p = PersistedPlayerSettings::default();
         let mut live = crate::types::player_settings::LivePlayerSettings::default();

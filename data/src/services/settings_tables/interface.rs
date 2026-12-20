@@ -1090,23 +1090,25 @@ mod tests {
         }
     }
 
-    /// 39 entries get ui_meta — 7 Layout + 1 Navigation (menu at the end) +
-    /// 6 Slot List (toolbar style + autohide toggle + collapsed-appearance +
-    /// hidden-height + grip + scrollbar visibility) + 1 Views + 1 Appearance
-    /// (icon set) + 9 Player Bar (the bar's style, Over the Cover, its style,
-    /// card surface, card position and Auto-Hide, the two seek bar styles,
-    /// Show Active Mode Buttons) + 4 Metadata Strip + 6 Artwork Column
-    /// (mode dropdown + cover art dropdown + cover pane fit dropdown +
-    /// Extend Cover Edges + auto-max-pct slider + vertical-height slider) + 3 Theater (cover fit + controls + fills the screen) +
-    /// 1 Interface Scale slider (Font & Icons). The
-    /// mini-player show-volume/show-modes toggles and the 8 ToggleSet sub-keys
-    /// (`strip_show_*`, `*_artwork_overlay`) plus the conditional
-    /// `artwork_column_stretch_fit` stay hand-written.
+    /// 43 entries get ui_meta — 8 Layout (including Now Playing Sidebar) +
+    /// 1 Navigation (menu at the end) + 6 Slot List (toolbar style + autohide
+    /// toggle + collapsed-appearance + hidden-height + grip + scrollbar
+    /// visibility) + 1 Views + 1 Appearance (icon set) + 3 Font & Icons (font
+    /// size + font weight + Interface Scale slider) + 9 Player Bar (the bar's
+    /// style, Over the Cover, its style, card surface, card position and
+    /// Auto-Hide, the two seek bar styles, Show Active Mode Buttons) +
+    /// 4 Metadata Strip + 7 Artwork Column (mode dropdown + cover art dropdown +
+    /// cover pane fit dropdown + Extend Cover Edges + Cover Beat Strength +
+    /// auto-max-pct slider + vertical-height slider) + 3 Theater (cover fit +
+    /// controls + fills the screen). The mini-player show-volume/show-modes
+    /// toggles and the 8 ToggleSet sub-keys (`strip_show_*`,
+    /// `*_artwork_overlay`) plus the conditional `artwork_column_stretch_fit`
+    /// stay hand-written.
     #[test]
-    fn build_interface_tab_settings_items_emits_thirty_nine_rows() {
+    fn build_interface_tab_settings_items_emits_forty_three_rows() {
         let data = default_interface_data();
         let entries = build_interface_tab_settings_items(&data);
-        assert_eq!(entries.len(), 39);
+        assert_eq!(entries.len(), 43);
         for e in &entries {
             assert!(matches!(e, SettingsEntry::Item(_)));
         }
@@ -1423,7 +1425,7 @@ mod tests {
         assert!(keys.contains(&"general.player_bar_card_position"));
         assert!(keys.contains(&"general.player_bar_over_cover_auto_hide"));
         assert!(keys.contains(&"general.ui_scale"));
-        assert_eq!(keys.len(), 52);
+        assert_eq!(keys.len(), 55);
     }
 
     /// Read-side: `dump_interface_tab_player_settings` copies the migrated
