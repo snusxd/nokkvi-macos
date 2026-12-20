@@ -1193,6 +1193,12 @@ impl Nokkvi {
                 .map(|nav| crate::layout_view::PaneSideNav { pane, edge, nav }),
             Some(SideNavPlace::Window(_)) | None => None,
         };
+        let bottom_pad = if bar_below_sidebar.is_some() {
+            (self.window_chrome_height(ChromeEdge::Bottom) - self.chrome_extent(Chrome::PlayerBar))
+                .max(0.0)
+        } else {
+            self.window_chrome_height(ChromeEdge::Bottom)
+        };
         let docked = Self::dock_chrome(
             self.main_content(
                 bleed,
@@ -1205,10 +1211,7 @@ impl Nokkvi {
             window_top,
             window_bottom,
             lowered_bar_width,
-            (
-                self.window_chrome_height(ChromeEdge::Top),
-                self.window_chrome_height(ChromeEdge::Bottom),
-            ),
+            (self.window_chrome_height(ChromeEdge::Top), bottom_pad),
         );
         let docked: Element<'_, Message> = if let Some(sidebar) = now_playing_sidebar {
             let upper = iced::widget::row![sidebar, docked]

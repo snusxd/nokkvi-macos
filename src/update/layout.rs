@@ -1459,7 +1459,7 @@ impl Nokkvi {
     }
 
     /// Height `chrome` takes right now: the bar and its handle.
-    fn chrome_extent(&self, chrome: Chrome) -> f32 {
+    pub(crate) fn chrome_extent(&self, chrome: Chrome) -> f32 {
         Self::chrome_height(chrome) + self.chrome_handle_height(chrome)
     }
 
