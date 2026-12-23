@@ -16,9 +16,14 @@ use crate::Nokkvi;
 /// so turning the mode on never replays a stale one).
 pub(crate) fn step(app: &mut Nokkvi, now: Instant) {
     let Some((seq, strength)) = app.visualizer.as_ref().map(|viz| viz.cover_kick()) else {
+        if !app.cover_beat.in_motion(now) {
+            app.cover_beat.reset();
+        }
         return;
     };
-    let swelling = app.cover_beat_on() && app.playback.playing && !app.playback.paused;
+    let swelling = (app.cover_beat_on() || (app.theater.active && app.theater.auto_beat))
+        && app.playback.playing
+        && !app.playback.paused;
     app.cover_beat.observe(seq, strength, swelling, now);
 }
 
@@ -35,5 +40,15 @@ impl Nokkvi {
             return 1.0;
         }
         1.0 + self.settings.cover_beat_strength.peak_growth() * self.cover_beat.level(now)
+    }
+
+    /// Theater Mode beat level (`0.0..=1.0`) for the cover pulse, backdrop
+    /// flex and DeepGlow exposure recoil. Returns `0.0` while experimental
+    /// Auto-Beat is off.
+    pub(crate) fn theater_beat_level(&self, now: Instant) -> f32 {
+        if !self.theater.auto_beat || !(self.theater.active || self.theater.reveal.is_some()) {
+            return 0.0;
+        }
+        self.cover_beat.level(now)
     }
 }

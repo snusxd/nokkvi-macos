@@ -268,9 +268,27 @@ impl Nokkvi {
     /// `SLIDE_DURATION`. A bar at rest, shown or hidden, needs no frame; the
     /// 10 Hz tick re-reads the subscription, so a hide deadline is met within
     /// a tick, and a mouse move raises its own update.
-    fn theater_in_motion(&self, now: Instant) -> bool {
+    pub(crate) fn theater_in_motion(&self, now: Instant) -> bool {
+        if self.theater.reveal.is_some() {
+            return true;
+        }
         if !self.theater.active {
             return false;
+        }
+        // Experimental Theater Auto-Beat keeps stepping while enabled and the
+        // transport runs, even with the global visualizer Off.
+        if self.theater.auto_beat && self.transport_running() {
+            return true;
+        }
+        // The cover's horizontal glide eases toward the split target on
+        // every frame until it lands, paused or not.
+        let split_target = if self.theater_split_layout() {
+            1.0
+        } else {
+            0.0
+        };
+        if (split_target - self.theater.split_anim).abs() > 0.001 {
+            return true;
         }
         let target = super::theater::chrome_target(
             &self.theater,

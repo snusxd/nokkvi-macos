@@ -66,6 +66,14 @@ impl Nokkvi {
             // re-dispatch hop: that extra Task indirection is inert in
             // test_app and adds nothing here.
             PlayerBarMessage::ToggleLyrics => self.toggle_lyrics(),
+            PlayerBarMessage::ToggleAutoBeat => {
+                self.theater.auto_beat = !self.theater.auto_beat;
+                if !self.theater.auto_beat {
+                    self.cover_beat.reset();
+                }
+                self.sync_visualizer_feed();
+                Task::none()
+            }
             PlayerBarMessage::ScrollVolume(delta) => Task::done(
                 scroll_volume_to_committed_message(self.settings.volume, delta),
             ),

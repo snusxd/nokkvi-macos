@@ -895,25 +895,51 @@ fn inline_modes(data: &PlayerBarViewData) -> impl Iterator<Item = ModeDescriptor
 
 /// The kebab's rows for every mode folded into it, in [`KEBAB_GROUPS`]
 /// order. Empty when no mode is folded in.
+fn auto_beat_menu_row(
+    data: &PlayerBarViewData,
+) -> crate::widgets::player_modes_menu::ModeMenuRow<PlayerBarMessage> {
+    crate::widgets::player_modes_menu::mode_menu_experimental_item(
+        if data.auto_beat_enabled {
+            "Auto-Beat: On"
+        } else {
+            "Auto-Beat: Off"
+        },
+        data.auto_beat_enabled,
+        PlayerBarMessage::ToggleAutoBeat,
+        true,
+    )
+}
+
 fn kebab_rows(
     data: &PlayerBarViewData,
 ) -> Vec<crate::widgets::player_modes_menu::ModeMenuRow<PlayerBarMessage>> {
     use crate::widgets::player_modes_menu::{mode_menu_item, mode_menu_separator};
-    let mut rows = Vec::with_capacity(data.layout.kebab_mode_count as usize + 1);
+    let mut rows = Vec::with_capacity(data.layout.kebab_mode_count as usize + 2);
+    let mut placed_auto_beat = false;
     for group in KEBAB_GROUPS {
-        let mut items = group
-            .iter()
-            .copied()
-            .filter(|&mode| data.layout.is_in_kebab(mode))
-            .map(|mode| {
+        let mut group_rows = Vec::new();
+        for &mode in group {
+            if data.layout.is_in_kebab(mode) {
                 let d = mode_descriptor(mode, data);
-                mode_menu_item(d.kebab_label, d.active, d.message, d.enabled)
-            })
-            .peekable();
-        if items.peek().is_some() && !rows.is_empty() {
+                group_rows.push(mode_menu_item(
+                    d.kebab_label,
+                    d.active,
+                    d.message,
+                    d.enabled,
+                ));
+                if mode == ModeId::Visualizer {
+                    group_rows.push(auto_beat_menu_row(data));
+                    placed_auto_beat = true;
+                }
+            }
+        }
+        if !group_rows.is_empty() && !rows.is_empty() {
             rows.push(mode_menu_separator());
         }
-        rows.extend(items);
+        rows.extend(group_rows);
+    }
+    if !placed_auto_beat {
+        rows.push(auto_beat_menu_row(data));
     }
     rows
 }
@@ -949,21 +975,25 @@ pub(crate) fn card_mode_rows(
     use crate::widgets::player_modes_menu::{mode_menu_item, mode_menu_separator};
     let mut rows = Vec::new();
     for group in KEBAB_GROUPS {
-        let mut items = group
-            .iter()
-            .copied()
-            .filter(|&mode| {
-                with_shuffle_repeat || !matches!(mode, ModeId::Shuffle | ModeId::Repeat)
-            })
-            .map(|mode| {
+        let mut group_rows = Vec::new();
+        for &mode in group {
+            if with_shuffle_repeat || !matches!(mode, ModeId::Shuffle | ModeId::Repeat) {
                 let d = mode_descriptor(mode, data);
-                mode_menu_item(d.kebab_label, d.active, d.message, d.enabled)
-            })
-            .peekable();
-        if items.peek().is_some() && !rows.is_empty() {
+                group_rows.push(mode_menu_item(
+                    d.kebab_label,
+                    d.active,
+                    d.message,
+                    d.enabled,
+                ));
+                if mode == ModeId::Visualizer {
+                    group_rows.push(auto_beat_menu_row(data));
+                }
+            }
+        }
+        if !group_rows.is_empty() && !rows.is_empty() {
             rows.push(mode_menu_separator());
         }
-        rows.extend(items);
+        rows.extend(group_rows);
     }
     rows
 }
@@ -1256,6 +1286,8 @@ pub(crate) struct PlayerBarViewData {
     pub autoplay_enabled: bool,
     pub eq_enabled: bool,
     pub sound_effects_enabled: bool,
+    /// Experimental Theater Mode Auto-Beat toggle (`Nokkvi.theater.auto_beat`).
+    pub auto_beat_enabled: bool,
     pub sfx_volume: f32, // 0.0-1.0 for sound effects volume
     pub crossfade_enabled: bool,
     /// The Lyrics setting (`general.lyrics_mode`). Drives the Lyrics mode
@@ -1337,6 +1369,7 @@ pub enum PlayerBarMessage {
     ToggleRepeat,
     ToggleConsume,
     ToggleAutoplay,
+    ToggleAutoBeat,
     ToggleEq,
     ToggleSoundEffects,
     SfxVolumeChanged(f32),
@@ -3266,6 +3299,7 @@ pub(crate) mod mode_descriptor_tests {
             autoplay_enabled: false,
             eq_enabled: false,
             sound_effects_enabled: false,
+            auto_beat_enabled: false,
             sfx_volume: 1.0,
             crossfade_enabled: false,
             lyrics_mode: nokkvi_data::types::player_settings::LyricsMode::Off,
@@ -3664,6 +3698,7 @@ pub(crate) mod mode_descriptor_tests {
                 Some("Bit-Perfect: Off".into()),
                 Some("Equalizer: Off".into()),
                 Some("Visualizer: Off".into()),
+                Some("Auto-Beat: Off".into()),
                 Some("UI Sound Effects: Off".into()),
                 Some("Lyrics: Off".into()),
             ]
@@ -3749,9 +3784,9 @@ pub(crate) mod mode_descriptor_tests {
             assert_eq!(data.layout.inline_mode_count(), 0);
             assert!(data.layout.has_kebab());
             assert_eq!(inline_modes(&data).count(), 0);
-            // Every mode is a row of the menu, where it still toggles.
+            // Every mode is a row of the menu (+ Auto-Beat), where it still toggles.
             let rows = kebab_items(&data).into_iter().flatten().count();
-            assert_eq!(rows, CULL_ORDER.len());
+            assert_eq!(rows, CULL_ORDER.len() + 1);
         }
     }
 
@@ -3821,11 +3856,16 @@ pub(crate) mod mode_descriptor_tests {
             data.layout = layout_with_kebab(count);
 
             let items = kebab_items(&data);
+            // +1 for the permanent experimental Auto-Beat row at the bottom.
             let item_count = items.iter().flatten().count();
-            assert_eq!(item_count, count as usize, "kebab items at count {count}");
+            assert_eq!(
+                item_count,
+                count as usize + 1,
+                "kebab items at count {count}"
+            );
             assert_eq!(
                 inline_modes(&data).count() + item_count,
-                CULL_ORDER.len(),
+                CULL_ORDER.len() + 1,
                 "inline + kebab at count {count}",
             );
 

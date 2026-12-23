@@ -241,7 +241,7 @@ mod cover_beat {
         app.settings.visualization_mode = VisualizationMode::Scope;
         let t0 = Instant::now();
         kick(&mut app, t0);
-        let at_peak = t0 + Duration::from_millis(35);
+        let at_peak = t0 + Duration::from_secs_f32(crate::state::SWELL_ATTACK_SECS);
         assert!((app.cover_beat_scale(at_peak) - 1.0).abs() < f32::EPSILON);
     }
 
@@ -252,7 +252,8 @@ mod cover_beat {
         app.cover_beat.observe(7, 1.0, true, t0);
         assert!(app.cover_beat.swell.is_none(), "the first read only syncs");
         app.cover_beat.observe(8, 1.0, true, t0);
-        let peak = app.cover_beat_scale(t0 + Duration::from_millis(35));
+        let peak =
+            app.cover_beat_scale(t0 + Duration::from_secs_f32(crate::state::SWELL_ATTACK_SECS));
         let growth = CoverBeatStrength::Punchy.peak_growth();
         assert!(
             (peak - (1.0 + growth)).abs() < 1e-3,
@@ -271,7 +272,7 @@ mod cover_beat {
         let peak = |strength| {
             let mut app = cover_beat_app(strength);
             kick(&mut app, t0);
-            app.cover_beat_scale(t0 + Duration::from_millis(35))
+            app.cover_beat_scale(t0 + Duration::from_secs_f32(crate::state::SWELL_ATTACK_SECS))
         };
         assert!(peak(CoverBeatStrength::Punchy) > peak(CoverBeatStrength::Subtle));
         assert!(peak(CoverBeatStrength::Subtle) > 1.0);
@@ -322,5 +323,34 @@ mod cover_beat {
         let now = Instant::now();
         kick(&mut app, now);
         assert!(app.frames_wanted(), "a swell in flight needs frames");
+    }
+
+    #[test]
+    fn auto_beat_toggle_gates_theater_beat_and_feed() {
+        let mut app = test_app();
+        app.theater.active = true;
+        app.settings.visualization_mode = VisualizationMode::Off;
+        app.playback.playing = true;
+        app.playback.paused = false;
+
+        // Off by default: no feed, no theater beat level.
+        assert!(!app.theater.auto_beat);
+        assert!(!app.visualizer_feed_wanted());
+        let t0 = Instant::now();
+        kick(&mut app, t0);
+        let at_peak = t0 + Duration::from_secs_f32(crate::state::SWELL_ATTACK_SECS);
+        assert_eq!(app.theater_beat_level(at_peak), 0.0);
+
+        // Toggle On: opens feed and exposes theater beat level.
+        let _ = app.handle_player_bar(crate::widgets::PlayerBarMessage::ToggleAutoBeat);
+        assert!(app.theater.auto_beat);
+        assert!(app.visualizer_feed_wanted());
+        assert!(app.theater_beat_level(at_peak) > 0.5);
+
+        // Toggle Off: closes feed, clears swell, returns 0.0.
+        let _ = app.handle_player_bar(crate::widgets::PlayerBarMessage::ToggleAutoBeat);
+        assert!(!app.theater.auto_beat);
+        assert!(!app.visualizer_feed_wanted());
+        assert_eq!(app.theater_beat_level(at_peak), 0.0);
     }
 }

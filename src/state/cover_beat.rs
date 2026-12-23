@@ -27,9 +27,9 @@ pub struct Swell {
 }
 
 /// The swell's rise: quick, so the cover lands on the kick.
-const SWELL_ATTACK_SECS: f32 = 0.035;
+pub(crate) const SWELL_ATTACK_SECS: f32 = 0.022;
 /// The fall's time constant after the peak.
-const SWELL_RELEASE_SECS: f32 = 0.14;
+const SWELL_RELEASE_SECS: f32 = 0.145;
 /// Below this the swell is over.
 const SWELL_DONE: f32 = 0.002;
 
@@ -72,14 +72,127 @@ impl CoverPulse {
         self.seen = Some(seq);
         if fresh && live {
             let from = self.level(now);
+            let clamped = strength.clamp(0.0, 1.0);
+            let peak = clamped.max((from + 0.15 * clamped).min(1.0));
             self.swell = Some(Swell {
                 since: now,
                 from,
-                peak: strength.clamp(0.0, 1.0).max(from),
+                peak,
             });
         }
         if !self.in_motion(now) {
             self.swell = None;
         }
+    }
+
+    /// Clear the in-flight swell without forgetting the last-seen sequence,
+    /// so a track change or stop never replays a stale kick.
+    pub fn reset(&mut self) {
+        self.swell = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(ms: u64) -> Instant {
+        Instant::now() + std::time::Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn first_observe_only_syncs_seen_and_starts_no_swell() {
+        let mut cp = CoverPulse::default();
+        let now = ms(0);
+        cp.observe(1, 1.0, true, now);
+        assert!(cp.seen == Some(1));
+        assert!(cp.swell.is_none());
+    }
+
+    #[test]
+    fn full_strength_kick_reaches_1_0_at_attack_and_decays_to_zero() {
+        let mut cp = CoverPulse::default();
+        let t0 = ms(0);
+        // First observe syncs seen, no swell.
+        cp.observe(1, 1.0, true, t0);
+        // Second observe with a new seq starts the swell.
+        cp.observe(2, 1.0, true, t0);
+        assert!(cp.swell.is_some());
+
+        // At SWELL_ATTACK_SECS the level should be at peak (1.0).
+        let t1 = t0 + std::time::Duration::from_secs_f32(SWELL_ATTACK_SECS);
+        let level_at_peak = cp.level(t1);
+        assert!(
+            (level_at_peak - 1.0).abs() < 1e-6,
+            "level at attack end = {level_at_peak}, expected 1.0"
+        );
+
+        // After release the level should decay to 0.0 and in_motion becomes false.
+        let t2 = t1 + std::time::Duration::from_secs_f32(SWELL_RELEASE_SECS * 10.0);
+        assert!(!cp.in_motion(t2));
+        assert!(cp.level(t2) == 0.0);
+    }
+
+    #[test]
+    fn mid_fall_retrigger_softer_kick_no_jump_and_rises_above_from() {
+        let mut cp = CoverPulse::default();
+        let t0 = ms(0);
+        cp.observe(1, 1.0, true, t0);
+        // Start a full swell.
+        cp.observe(2, 1.0, true, t0);
+
+        // Let it fall for a while.
+        let fall_time = SWELL_ATTACK_SECS + SWELL_RELEASE_SECS * 2.0;
+        let t_fall = t0 + std::time::Duration::from_secs_f32(fall_time);
+        let from = cp.level(t_fall);
+        assert!(from > 0.0 && from < 1.0, "from = {from}");
+
+        // Re-trigger mid-fall with a softer kick (strength < from).
+        let softer = from * 0.5;
+        cp.observe(3, softer, true, t_fall);
+
+        // At t1 (immediately) there should be no jump: level == from.
+        let level_t1 = cp.level(t_fall);
+        assert!(
+            (level_t1 - from).abs() < 1e-6,
+            "level at t1 = {level_t1}, expected no jump from {from}"
+        );
+
+        // By t1 + SWELL_ATTACK_SECS the level should be strictly above `from`
+        // (no plateau).
+        let t_rise_end = t_fall + std::time::Duration::from_secs_f32(SWELL_ATTACK_SECS);
+        let level_rise_end = cp.level(t_rise_end);
+        assert!(
+            level_rise_end > from,
+            "level at rise end = {level_rise_end}, expected > {from} (no plateau)"
+        );
+    }
+
+    #[test]
+    fn live_false_advances_seen_without_starting_swell() {
+        let mut cp = CoverPulse::default();
+        let now = ms(0);
+        cp.observe(1, 1.0, true, now);
+        // live = false: seen advances, no swell.
+        cp.observe(2, 1.0, false, now);
+        assert!(cp.seen == Some(2));
+        assert!(cp.swell.is_none());
+    }
+
+    #[test]
+    fn reset_clears_swell_keeps_seen_and_reobserve_same_seq_does_not_fire() {
+        let mut cp = CoverPulse::default();
+        let t0 = ms(0);
+        cp.observe(1, 1.0, true, t0);
+        cp.observe(2, 1.0, true, t0);
+        assert!(cp.swell.is_some());
+
+        cp.reset();
+        assert!(cp.swell.is_none());
+        assert!(cp.seen == Some(2));
+
+        // Re-observing the same seq must not start a new swell.
+        cp.observe(2, 1.0, true, t0);
+        assert!(cp.swell.is_none());
     }
 }

@@ -2,6 +2,8 @@
 //!
 //! Modular audio visualizer supporting multiple visualization modes.
 
+#[cfg(debug_assertions)]
+pub(crate) mod beat_debug;
 mod flash;
 mod horizon;
 mod kick;
@@ -747,6 +749,12 @@ impl Visualizer {
     /// `0.55..=1.0`. Theater Mode's Cover Beat polls it each frame.
     pub(crate) fn cover_kick(&self) -> (u32, f32) {
         self.state.cover_kick()
+    }
+
+    /// The Beat Debug session recorder for Theater Mode (debug builds only).
+    #[cfg(debug_assertions)]
+    pub(crate) fn beat_debug(&self) -> &std::sync::Arc<beat_debug::BeatDebugRecorder> {
+        self.state.beat_debug()
     }
 
     /// Point the FFT worker at `mode` (MilkDrop feeds its analyzer instead of

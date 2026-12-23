@@ -1659,6 +1659,10 @@ pub enum TheaterMessage {
     Activity,
     /// The cursor entered (`true`) or left (`false`) the bar.
     BarHover(bool),
+    /// The cursor entered (`true`) or left (`false`) the trigger strip along
+    /// the bottom edge of the theater panel (a separate flag from `BarHover`
+    /// so the two never fight over one boolean).
+    BottomZoneHover(bool),
     /// The cursor entered (`true`) or left (`false`) the corner exit icon
     /// above the bar (a separate flag: two `mouse_area`s updated in tree
     /// order would otherwise let one's exit overwrite the other's enter).
@@ -1670,6 +1674,21 @@ pub enum TheaterMessage {
     /// Where the Queue's cover panel sat on screen at entry (`None`: no cover
     /// in view); starts the enter animation.
     CoverBounds(Option<iced::Rectangle>),
+    /// Expand or collapse the top-right Beat Debug overlay in Theater Mode.
+    #[cfg(debug_assertions)]
+    BeatDebugToggle,
+    /// Start playing from the beginning of the track and record PCM + taps.
+    #[cfg(debug_assertions)]
+    BeatDebugStart,
+    /// Stop playback, rewind to 0:00, and delete the current Beat Debug recording.
+    #[cfg(debug_assertions)]
+    BeatDebugReset,
+    /// Pause at the current position and save `audio.wav` + `session.json`.
+    #[cfg(debug_assertions)]
+    BeatDebugSave,
+    /// Record a user beat tap (mouse click on the tap pad or `J` key).
+    #[cfg(debug_assertions)]
+    BeatDebugTap { via_key: bool },
 }
 
 /// Toast notification messages, namespaced under `Message::Toast(..)`

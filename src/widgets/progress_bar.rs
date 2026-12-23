@@ -60,6 +60,9 @@ pub(crate) struct State {
     /// reaches it: the position still reports the old point for a moment
     /// after a seek, and drawing it flicked the playhead back and forth.
     pending_seek: Option<(f32, Instant)>,
+    /// The position already emitted on `ButtonPressed` for a track click, so
+    /// releasing without dragging does not publish a duplicate seek.
+    press_seek_pos: Option<f32>,
     /// The cursor's position over the track as a `0..=1` fraction, for the
     /// handle-less styles' hover preview. `None` while the cursor is elsewhere.
     hover: Option<f32>,
@@ -607,6 +610,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ProgressBar<'_, 
                         // Start dragging from current position
                         state.is_dragging = true;
                         state.drag_progress = current_progress;
+                        state.press_seek_pos = None;
                         shell.capture_event();
                         shell.request_redraw();
                     } else {
@@ -617,6 +621,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ProgressBar<'_, 
                         // click-and-drag scrub from anywhere along the bar.
                         state.is_dragging = true;
                         state.pending_seek = Some((seek_pos, Instant::now()));
+                        state.press_seek_pos = Some(seek_pos);
                         shell.publish((self.on_seek)(seek_pos));
                         shell.capture_event();
                         shell.request_redraw();
@@ -630,8 +635,14 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ProgressBar<'_, 
                 // C++ pattern: ONLY seek to final position when user releases after drag
                 // This prevents seek spam during dragging
                 let seek_pos = state.drag_progress * self.duration;
-                state.pending_seek = Some((seek_pos, Instant::now()));
-                shell.publish((self.on_seek)(seek_pos));
+                let duplicate_press_seek = state
+                    .press_seek_pos
+                    .take()
+                    .is_some_and(|pressed| (seek_pos - pressed).abs() < 0.001);
+                if !duplicate_press_seek {
+                    state.pending_seek = Some((seek_pos, Instant::now()));
+                    shell.publish((self.on_seek)(seek_pos));
+                }
                 state.is_dragging = false;
             }
             Event::Mouse(mouse::Event::CursorMoved { .. })

@@ -360,26 +360,23 @@ fn theater_wants_frames_only_while_its_chrome_slides_or_is_due_to_flip() {
         "shown with no recent activity: the hide is due, the tick must run"
     );
 
-    app.theater.last_activity = Some(Instant::now());
+    app.theater.bar_hovered = true;
     assert!(
         !app.frames_wanted(),
-        "shown and in use: at rest until the hide delay runs out"
+        "shown and hovered: at rest while the pointer stays on the bar"
     );
 
     app.theater.chrome = ChromeMotion::Hidden {
         since: settled,
         from: 0.0,
     };
-    assert!(
-        app.frames_wanted(),
-        "hidden but just touched: the show is due"
-    );
+    assert!(app.frames_wanted(), "hidden while hovered: the show is due");
 
     app.theater.chrome = ChromeMotion::Hidden {
         since: Instant::now(),
         from: 0.5,
     };
-    app.theater.last_activity = None;
+    app.theater.bar_hovered = false;
     assert!(app.frames_wanted(), "a slide in flight");
 
     app.settings.theater_controls = TheaterControls::AlwaysShown;

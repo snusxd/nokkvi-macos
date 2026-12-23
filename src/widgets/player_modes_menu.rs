@@ -58,6 +58,13 @@ const TRIGGER_BORDER_WIDTH: f32 = 1.0;
 
 const MENU_ROW_INSET: f32 = 6.0;
 const MENU_CHECK_GAP: f32 = 8.0;
+/// Warm orange tint for experimental menu rows (stays orange even under
+/// dynamic album accents).
+const EXPERIMENTAL_ORANGE: iced::Color = iced::Color::from_rgb(
+    0xfe as f32 / 255.0,
+    0x80 as f32 / 255.0,
+    0x19 as f32 / 255.0,
+);
 
 // The leading checkbox glyph (geometry + colors) is the shared
 // `super::checkbox_glyph` recipe — see `super::checkbox_glyph::draw`. This
@@ -88,6 +95,9 @@ pub(crate) struct ModeMenuItem<Message> {
     /// dimmed label, unchecked glyph, no hover wash, and a press does
     /// nothing.
     pub enabled: bool,
+    /// `true` tints the row with a warm orange background and orange label to
+    /// mark an experimental feature.
+    pub experimental: bool,
 }
 
 impl<Message> ModeMenuItem<Message> {
@@ -111,6 +121,23 @@ pub(crate) fn mode_menu_item<Message>(
         is_active,
         on_action,
         enabled,
+        experimental: false,
+    })
+}
+
+/// Convenience builder for an experimental item row (orange tint + orange label).
+pub(crate) fn mode_menu_experimental_item<Message>(
+    label: impl Into<String>,
+    is_active: bool,
+    on_action: Message,
+    enabled: bool,
+) -> ModeMenuRow<Message> {
+    ModeMenuRow::Item(ModeMenuItem {
+        label: label.into(),
+        is_active,
+        on_action,
+        enabled,
+        experimental: true,
     })
 }
 
@@ -568,7 +595,23 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOv
 
                         let is_hovered =
                             item.enabled && cursor_pos.is_some_and(|p| item_bounds.contains(p));
-                        if is_hovered {
+                        if item.experimental {
+                            let bg = iced::Color {
+                                a: if is_hovered { 0.24 } else { 0.14 },
+                                ..EXPERIMENTAL_ORANGE
+                            };
+                            renderer.fill_quad(
+                                renderer::Quad {
+                                    bounds: item_bounds,
+                                    border: iced::Border {
+                                        radius: theme::ui_radius_sm_player(),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                },
+                                bg,
+                            );
+                        } else if is_hovered {
                             renderer.fill_quad(
                                 renderer::Quad {
                                     bounds: item_bounds,
@@ -600,6 +643,8 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOv
                         let text_x = check_x + super::checkbox_glyph::GLYPH_SIZE + MENU_CHECK_GAP;
                         let text_color = if !item.enabled {
                             theme::fg4()
+                        } else if item.experimental {
+                            EXPERIMENTAL_ORANGE
                         } else if is_hovered {
                             theme::fg0()
                         } else {

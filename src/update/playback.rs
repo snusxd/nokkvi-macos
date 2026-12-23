@@ -2498,26 +2498,31 @@ impl Nokkvi {
         // Cover Beat draws no shader but reads the feed: the worker runs the
         // spectrum path (its kick detector runs in every mode), never MilkDrop's
         // analyzer left over from the mode before it.
-        let worker_mode =
-            if mode == nokkvi_data::types::player_settings::VisualizationMode::CoverBeat {
-                Some(crate::widgets::visualizer::VisualizationMode::Bars)
-            } else {
-                crate::widgets::visualizer::VisualizationMode::from_setting(mode)
-            };
+        let worker_mode = if mode
+            == nokkvi_data::types::player_settings::VisualizationMode::CoverBeat
+            || (mode == nokkvi_data::types::player_settings::VisualizationMode::Off
+                && self.theater.active
+                && self.theater.auto_beat)
+        {
+            Some(crate::widgets::visualizer::VisualizationMode::Bars)
+        } else {
+            crate::widgets::visualizer::VisualizationMode::from_setting(mode)
+        };
         if let Some(worker_mode) = worker_mode {
             viz.set_mode(worker_mode);
         }
     }
 
     /// Whether the audio analysis should run: a visualizer is on (Cover Beat
-    /// included: its kick detector reads the same feed), or the Harbour Trawl
-    /// scene is on screen (its night light follows the music with the
-    /// visualizer Off too). The one predicate behind both the
-    /// UI-side FFT feed and the engine's audio tap.
+    /// included: its kick detector reads the same feed), the Harbour Trawl
+    /// scene is on screen, or Theater Mode has experimental Auto-Beat enabled.
+    /// The one predicate behind both the UI-side FFT feed and the engine's
+    /// audio tap.
     pub(crate) fn visualizer_feed_wanted(&self) -> bool {
         self.settings.visualization_mode
             != nokkvi_data::types::player_settings::VisualizationMode::Off
             || self.harbour_scene_on_screen()
+            || (self.theater.active && self.theater.auto_beat)
     }
 
     /// Push [`Self::visualizer_feed_wanted`] to the UI-side feed now and to
@@ -2835,6 +2840,10 @@ impl Nokkvi {
             // Jump the bar at once rather than waiting up to 100 ms for a
             // tick; its interpolation restarts from this value.
             self.playback.position = landed as u32;
+            #[cfg(debug_assertions)]
+            if let Some(ref viz) = self.visualizer {
+                viz.beat_debug().record_seek(f64::from(landed));
+            }
             // MPRIS infers `Seeked` from whole-second tick jumps over 2 s, so
             // a 1 s or 5 s step would emit nothing. Emit it here with the
             // exact microseconds instead — but only when the second hand

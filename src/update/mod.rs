@@ -575,6 +575,7 @@ impl Nokkvi {
                 self.theater.window_focused = false;
                 self.window.focused = false;
                 self.theater.bar_hovered = false;
+                self.theater.bottom_zone_hovered = false;
                 self.theater.corner_hovered = false;
                 self.theater.last_activity = None;
                 self.close_theater_bar_menus();

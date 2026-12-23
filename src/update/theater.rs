@@ -23,13 +23,79 @@ pub(crate) use crate::state::{HIDE_DELAY, slide_offset};
 use crate::{
     Nokkvi, Screen,
     app_message::{Message, TheaterMessage},
-    state::{ChromeMotion, TheaterState, TransientChrome},
+    state::{ChromeMotion, Reveal, RevealKind, TheaterState, TransientChrome},
     update::layout::{LyricsHost, OverCoverHost, PlayingSurface},
 };
+
+/// Whether a lyrics payload actually has lines to show in Theater Mode
+/// (either live lines on the current sheet or an outgoing sheet still
+/// dissolving). An empty resolved sheet ("No lyrics for this track") or
+/// an unresolved in-flight sheet returns `false`, so Theater Mode keeps
+/// the cover centered instead of reserving an empty column.
+pub(crate) fn lyrics_has_content(
+    lyrics: &crate::widgets::lyrics_viewport::LyricsPanelData<'_>,
+) -> bool {
+    !lyrics.lines.is_empty()
+        || lyrics
+            .dissolve
+            .as_ref()
+            .is_some_and(|d| !d.lines.is_empty())
+}
 
 /// How long after an exit's restore request a contradicting mode report is
 /// treated as the compositor not having caught up yet.
 pub(crate) const RESTORE_SETTLE: Duration = Duration::from_secs(1);
+
+/// How long the theater enter / leave reveal takes. Uses `ease_out_cubic` so
+/// pressing F11 / Esc reacts immediately on frame 1 with zero start lag.
+pub(crate) const REVEAL_DURATION: Duration = Duration::from_millis(500);
+
+/// Maximum dt (in seconds) a single frame step may advance the reveal by.
+/// Caps the first-frame GPU pipeline-compile stall (~400ms) so the reveal
+/// animation never teleports to completion.
+pub(crate) const MAX_REVEAL_FRAME_DT: f32 = 0.04;
+
+/// Ease `t` (0..=1) through a cubic ease-out: immediate motion on frame 1,
+/// silky deceleration into rest.
+fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// Current reveal progress in `0.0..=1.0` (`0.0` = hidden / home layout,
+/// `1.0` = fully in Theater Mode). Drives the DissolveLuma background and
+/// cover Blur In/Out animations simultaneously.
+pub(crate) fn reveal_progress(state: &TheaterState, now: Instant) -> f32 {
+    match state.reveal {
+        Some(Reveal {
+            kind,
+            since,
+            from,
+            elapsed_s,
+            ..
+        }) => {
+            let extra = since.map_or(0.0, |last| {
+                now.saturating_duration_since(last)
+                    .as_secs_f32()
+                    .min(MAX_REVEAL_FRAME_DT)
+            });
+            let t = ease_out_cubic(
+                ((elapsed_s + extra) / REVEAL_DURATION.as_secs_f32()).clamp(0.0, 1.0),
+            );
+            match kind {
+                RevealKind::Enter => (from + (1.0 - from) * t).clamp(0.0, 1.0),
+                RevealKind::Leave => (from * (1.0 - t)).clamp(0.0, 1.0),
+            }
+        }
+        None => {
+            if state.active {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    }
+}
 
 /// The prior mode to record on entry. `reported` is the window's answer;
 /// when an exit asked for a different mode within [`RESTORE_SETTLE`], the
@@ -51,11 +117,11 @@ pub(crate) fn effective_prior_mode(
 }
 
 /// Where the chrome should be right now. `AutoHide` shows it while the
-/// window has focus and the cursor is on the bar, an overlay menu is open, or
-/// there was activity within [`HIDE_DELAY`].
+/// window has focus and the cursor is on the bar, the corner exit icon, or
+/// an overlay menu is open. Activity alone no longer shows the bar.
 pub(crate) fn chrome_target(
     state: &TheaterState,
-    now: Instant,
+    _now: Instant,
     menu_open: bool,
     setting: TheaterControls,
 ) -> bool {
@@ -65,9 +131,9 @@ pub(crate) fn chrome_target(
         TheaterControls::AutoHide => {
             state.window_focused
                 && (state.bar_hovered
+                    || state.bottom_zone_hovered
                     || state.corner_hovered
-                    || menu_open
-                    || activity_recent(state, now))
+                    || menu_open)
         }
     }
 }
@@ -91,8 +157,44 @@ pub(crate) fn cursor_hidden(state: &TheaterState, now: Instant, menu_open: bool)
 /// changed, recording the offset it leaves from. The only place the chrome
 /// flips.
 pub(crate) fn tick(app: &mut Nokkvi, now: Instant) {
+    // A reveal that has run its full length clears on the next frame, even a
+    // `RevealKind::Leave` whose `active` is already `false`.
+    if let Some(reveal) = app.theater.reveal.as_mut() {
+        match reveal.since {
+            None => {
+                // Stamp the start on the first frame tick AFTER the initial
+                // paint/pipeline-compile so even the very first F11 in a
+                // session plays the full reveal animation.
+                reveal.since = Some(now);
+            }
+            Some(last) => {
+                let dt = now
+                    .saturating_duration_since(last)
+                    .as_secs_f32()
+                    .min(MAX_REVEAL_FRAME_DT);
+                reveal.elapsed_s += dt;
+                reveal.since = Some(now);
+                if reveal.elapsed_s >= REVEAL_DURATION.as_secs_f32() {
+                    app.theater.reveal = None;
+                }
+            }
+        }
+    }
     if !app.theater.active {
         return;
+    }
+    app.theater.split_layout = app.theater_split_layout();
+    let split_target = if app.theater.split_layout { 1.0 } else { 0.0 };
+    let dt = app.theater.split_last_tick.map_or(0.016, |last| {
+        now.saturating_duration_since(last).as_secs_f32().min(0.04)
+    });
+    app.theater.split_last_tick = Some(now);
+    let diff = split_target - app.theater.split_anim;
+    if diff.abs() < 0.001 {
+        app.theater.split_anim = split_target;
+    } else {
+        let alpha = 1.0 - (-dt * 9.0).exp();
+        app.theater.split_anim = (app.theater.split_anim + diff * alpha).clamp(0.0, 1.0);
     }
     let target = chrome_target(
         &app.theater,
@@ -280,7 +382,86 @@ impl Nokkvi {
                 }
                 Task::none()
             }
+            TheaterMessage::BottomZoneHover(hovered) => {
+                if self.theater.active {
+                    self.theater.bottom_zone_hovered = hovered;
+                }
+                Task::none()
+            }
             TheaterMessage::CoverBounds(_) => Task::none(),
+            #[cfg(debug_assertions)]
+            TheaterMessage::BeatDebugToggle => {
+                self.theater.beat_debug_open = !self.theater.beat_debug_open;
+                Task::none()
+            }
+            #[cfg(debug_assertions)]
+            TheaterMessage::BeatDebugStart => self.handle_beat_debug_start(),
+            #[cfg(debug_assertions)]
+            TheaterMessage::BeatDebugReset => self.handle_beat_debug_reset(),
+            #[cfg(debug_assertions)]
+            TheaterMessage::BeatDebugSave => self.handle_beat_debug_save(),
+            #[cfg(debug_assertions)]
+            TheaterMessage::BeatDebugTap { via_key } => {
+                if let Some(viz) = &self.visualizer {
+                    let source = if via_key { "key_j" } else { "click" };
+                    let _ = viz.beat_debug().record_tap(source);
+                }
+                Task::none()
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn handle_beat_debug_start(&mut self) -> Task<Message> {
+        let track_id = self.playing_cover().map(|c| c.owner).unwrap_or_default();
+        let track_title = if self.playback.title.is_empty() {
+            String::from("track")
+        } else {
+            self.playback.title.clone()
+        };
+        let track_artist = self.playback.artist.clone();
+        self.theater.auto_beat = true;
+        self.sync_visualizer_feed();
+        if let Some(viz) = &self.visualizer {
+            viz.beat_debug().start(track_id, track_title, track_artist);
+        }
+        if self.playback.has_track() {
+            Task::batch([self.handle_seek(0.0), self.handle_play()])
+        } else {
+            self.handle_play()
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn handle_beat_debug_reset(&mut self) -> Task<Message> {
+        if let Some(viz) = &self.visualizer {
+            viz.beat_debug().reset();
+        }
+        self.playback.position = 0;
+        self.handle_stop()
+    }
+
+    #[cfg(debug_assertions)]
+    fn handle_beat_debug_save(&mut self) -> Task<Message> {
+        let save_result = self
+            .visualizer
+            .as_ref()
+            .map(|viz| viz.beat_debug().save_to_disk());
+        match save_result {
+            Some(Ok(path)) => {
+                self.toast_success(format!("Beat debug saved: {}", path.display()));
+            }
+            Some(Err(err)) => {
+                self.toast_error(format!("Beat debug save failed: {err}"));
+            }
+            None => {
+                self.toast_warn("Visualizer unavailable — nothing to save");
+            }
+        }
+        if self.playback.playing && !self.playback.paused {
+            self.handle_toggle_play()
+        } else {
+            Task::none()
         }
     }
 
@@ -301,15 +482,28 @@ impl Nokkvi {
         if self.screen != Screen::Home || self.theater.active {
             return Task::none();
         }
-        self.theater.active = true;
         let now = Instant::now();
-        self.theater.last_activity = Some(now);
+        let from = reveal_progress(&self.theater, now);
+        self.theater.active = true;
+        let split = self.theater_lyrics().is_some();
+        self.theater.split_layout = split;
+        self.theater.split_anim = if split { 1.0 } else { 0.0 };
+        self.theater.split_last_tick = Some(now);
+        self.theater.last_activity = None;
         self.theater.bar_hovered = false;
+        self.theater.bottom_zone_hovered = false;
         self.theater.corner_hovered = false;
-        self.theater.chrome = ChromeMotion::Shown {
+        self.theater.chrome = ChromeMotion::Hidden {
             since: now,
-            from: 0.0,
+            from: 1.0,
         };
+        self.theater.reveal = Some(Reveal {
+            kind: RevealKind::Enter,
+            since: None,
+            rect: None,
+            from,
+            elapsed_s: 0.0,
+        });
 
         self.open_menu = None;
         // The nav bar it would highlight is hidden.
@@ -338,10 +532,12 @@ impl Nokkvi {
 
         // Theater may be entered from a view that is not a lyrics surface, so
         // the playing track's cover and lyrics may never have been fetched.
+        self.sync_visualizer_feed();
         Task::batch([
             window_mode,
             self.theater_large_art_task().unwrap_or_else(Task::none),
             self.lyrics_kick_if_unresolved(),
+            self.dynamic_accent_tick(),
         ])
     }
 
@@ -349,8 +545,19 @@ impl Nokkvi {
     /// closes with it. Never touches the current view, the browsing panel,
     /// the editor or any search query.
     pub(crate) fn exit_theater(&mut self) -> Task<Message> {
+        let now = Instant::now();
+        let from = reveal_progress(&self.theater, now);
         if !self.leave_theater_state() {
             return Task::none();
+        }
+        if from > 0.0 {
+            self.theater.reveal = Some(Reveal {
+                kind: RevealKind::Leave,
+                since: Some(now),
+                rect: None,
+                from,
+                elapsed_s: 0.0,
+            });
         }
         // Restore the window mode Theater Fills the Screen replaced. Taken even
         // without a window, so a stale prior never outlives this exit.
@@ -406,6 +613,7 @@ impl Nokkvi {
     /// normally.
     pub(crate) fn exit_theater_for_closing_window(&mut self) {
         self.theater.prior_window_mode = None;
+        self.theater.reveal = None;
         self.leave_theater_state();
     }
 
@@ -418,8 +626,11 @@ impl Nokkvi {
         self.theater.active = false;
         // The bar unmounts, so its `on_exit` may never fire.
         self.theater.bar_hovered = false;
+        self.theater.bottom_zone_hovered = false;
         self.theater.corner_hovered = false;
+        self.theater.split_last_tick = None;
         self.open_menu = None;
+        self.sync_visualizer_feed();
         true
     }
 
@@ -539,6 +750,41 @@ impl Nokkvi {
         hosts.then(|| self.queue_lyrics_panel_data()).flatten()
     }
 
+    /// The lyrics sheet Theater Mode renders beside the cover: `Some` only
+    /// when lyrics are enabled/active AND there are actual lines to display.
+    /// `None` when lyrics are off, stopped, radio, or the track has no lyrics
+    /// — in all of those cases Theater Mode centers the cover.
+    pub(crate) fn theater_lyrics(
+        &self,
+    ) -> Option<crate::widgets::lyrics_viewport::LyricsPanelData<'_>> {
+        self.playing_lyrics(PlayingSurface::Theater)
+            .filter(lyrics_has_content)
+    }
+
+    /// Whether Theater Mode should place the cover on the left (split layout)
+    /// or centered. Holds the previous split state while a newly switched
+    /// track's lyrics are still resolving so the cover never jumps to center
+    /// and stretches mid-skip.
+    pub(crate) fn theater_split_layout(&self) -> bool {
+        if self.theater_lyrics().is_some() {
+            return true;
+        }
+        if !self.settings.lyrics_mode.is_active()
+            || !(self.playback.playing || self.playback.paused)
+            || self.active_playback.is_radio()
+        {
+            return false;
+        }
+        let resolving = self
+            .queue_song_id()
+            .is_some_and(|id| self.lyrics.matched_song_id.as_deref() != Some(id));
+        if resolving {
+            self.theater.split_layout
+        } else {
+            false
+        }
+    }
+
     /// The picture `surface` shows under its layers. `None` means the
     /// placeholder.
     ///
@@ -550,8 +796,13 @@ impl Nokkvi {
     /// Playing, the Browsing Art pane on the playing song): a blur of the
     /// picture next to it reads as a second, worse copy. The Visualizer
     /// panel shows none.
+    ///
+    /// Theater Mode always keeps its cover sharp: lyrics sit beside the
+    /// cover there, never over it, so the frosted substitution is skipped.
     pub(crate) fn surface_cover(&self, surface: PlayingSurface) -> Option<&Handle> {
-        let blurred = if self.playing_lyrics(surface).is_some() {
+        let blurred = if !matches!(surface, PlayingSurface::Theater)
+            && self.playing_lyrics(surface).is_some()
+        {
             self.lyrics_blurred_cover_for_view()
         } else {
             None

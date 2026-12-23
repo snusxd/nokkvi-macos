@@ -934,6 +934,7 @@ impl Nokkvi {
             autoplay_enabled: self.settings.autoplay_enabled,
             eq_enabled: self.playback.eq_state.is_enabled(),
             sound_effects_enabled: self.settings.sound_effects_enabled,
+            auto_beat_enabled: self.theater.auto_beat,
             sfx_volume: self.settings.sfx_volume,
             crossfade_enabled: self.settings.crossfade_enabled,
             lyrics_mode: self.settings.lyrics_mode,
@@ -1104,14 +1105,11 @@ impl Nokkvi {
         // `main_content` are all left out (nothing is torn down by omitting
         // them: the split view, the editor and the search come back as they
         // were).
-        // While the panel grows out of the cover (`RevealKind::Enter`) the home
-        // layout stays up beneath it: the layout below draws it, and the
-        // panel rides on top as the last layers.
-        let theater_entering = self
-            .theater
-            .reveal
-            .is_some_and(|r| r.kind == crate::state::RevealKind::Enter);
-        if self.theater.active && !theater_entering {
+        // While Theater Mode is entering or leaving (`self.theater.reveal` is
+        // `Some`), the home layout stays up beneath it so the DissolveLuma
+        // backdrop and cover blur-in/out transition directly over the UI.
+        let theater_revealing = self.theater.reveal.is_some();
+        if self.theater.active && !theater_revealing {
             return self.theater_view(
                 self.player_bar_with_menu(
                     widgets::player_bar(&player_bar_data, player_strip)
@@ -1302,10 +1300,14 @@ impl Nokkvi {
             None => stack,
         };
         // A pane carried by its title bar: its place and a tag at the cursor.
-        self.pane_drag_layers()
-            .into_iter()
-            .fold(stack, Stack::push)
-            .boxed()
+        let stack = self.pane_drag_layers().into_iter().fold(stack, Stack::push);
+        // Theater Mode enter/leave DissolveLuma + cover blur overlay.
+        let stack = if theater_revealing {
+            stack.push(self.theater_panel(std::time::Instant::now()))
+        } else {
+            stack
+        };
+        stack.boxed()
     }
 
     /// The Now Playing sidebar, fed what the strip shows plus the playing
@@ -1525,7 +1527,7 @@ impl Nokkvi {
         let now = std::time::Instant::now();
         let menu_open = self.open_menu.is_some();
         // The cover on the left, the lyrics beside it, on the cover field.
-        let panel = self.theater_panel();
+        let panel = self.theater_panel(now);
         // The cursor hides on idle, as in a video player. `mouse_area` applies
         // this only where the content reports no interaction of its own, and
         // any other interaction (leaving theater included) restores it.
@@ -1576,7 +1578,26 @@ impl Nokkvi {
             bottom: CORNER_INSET,
             left: 0.0,
         });
-        let chrome_h = widgets::player_bar::player_bar_height() + CORNER_BUTTON_SIZE + CORNER_INSET;
+        let bar_h = widgets::player_bar::player_bar_height();
+        let chrome_h = bar_h + CORNER_BUTTON_SIZE + CORNER_INSET;
+        // Invisible bottom hover strip so moving the cursor to the bottom of
+        // the window summons the hidden player bar (which sits off-screen at
+        // `y = window.height` while hidden).
+        let bottom_trigger = OverflowPin::new(
+            iced::widget::mouse_area(
+                iced::widget::Space::new()
+                    .width(Length::Fill)
+                    .height(Length::Fixed(bar_h)),
+            )
+            .on_enter(Message::Theater(
+                crate::app_message::TheaterMessage::BottomZoneHover(true),
+            ))
+            .on_exit(Message::Theater(
+                crate::app_message::TheaterMessage::BottomZoneHover(false),
+            )),
+        )
+        .position(iced::Point::new(0.0, self.window.height - bar_h))
+        .boxed();
         let bar = iced::widget::mouse_area(player_bar)
             .on_enter(Message::Theater(
                 crate::app_message::TheaterMessage::BarHover(true),
@@ -1587,6 +1608,41 @@ impl Nokkvi {
             .interaction(iced::mouse::Interaction::Idle);
         let chrome = column![corner_row, bar].width(Length::Fill);
         let offset = crate::update::theater::slide_offset(self.theater.chrome, now);
+        let stack = stack.push(bottom_trigger);
+        #[cfg(debug_assertions)]
+        let stack = {
+            let debug_snap = self
+                .visualizer
+                .as_ref()
+                .map(|viz| viz.beat_debug().snapshot(now));
+            let debug_overlay = crate::widgets::theater_beat_debug::theater_beat_debug_overlay(
+                crate::widgets::theater_beat_debug::BeatDebugPanelProps {
+                    open: self.theater.beat_debug_open,
+                    recording: debug_snap.as_ref().is_some_and(|s| s.recording),
+                    elapsed_secs: debug_snap.as_ref().map_or(0.0, |s| s.elapsed_secs),
+                    tap_count: debug_snap.as_ref().map_or(0, |s| s.tap_count),
+                    detector_count: debug_snap.as_ref().map_or(0, |s| s.detector_count),
+                    overwrite_count: debug_snap.as_ref().map_or(0, |s| s.overwrite_count),
+                    last_replaced: debug_snap.as_ref().and_then(|s| s.last_replaced),
+                    estimated_bpm: debug_snap.as_ref().and_then(|s| s.estimated_bpm),
+                    tap_flash: debug_snap.as_ref().is_some_and(|s| s.tap_flash),
+                    has_data: debug_snap.as_ref().is_some_and(|s| s.has_data),
+                    last_saved_path: debug_snap
+                        .as_ref()
+                        .and_then(|s| s.last_saved_path.as_deref()),
+                    on_toggle: Message::Theater(
+                        crate::app_message::TheaterMessage::BeatDebugToggle,
+                    ),
+                    on_start: Message::Theater(crate::app_message::TheaterMessage::BeatDebugStart),
+                    on_reset: Message::Theater(crate::app_message::TheaterMessage::BeatDebugReset),
+                    on_save: Message::Theater(crate::app_message::TheaterMessage::BeatDebugSave),
+                    on_tap: Message::Theater(crate::app_message::TheaterMessage::BeatDebugTap {
+                        via_key: false,
+                    }),
+                },
+            );
+            stack.push(debug_overlay)
+        };
         stack
             .push(
                 OverflowPin::new(chrome)
@@ -1599,9 +1655,63 @@ impl Nokkvi {
             .boxed()
     }
 
-    /// Theater Mode's now-playing panel (see [`Self::playing_panel`]).
-    fn theater_panel(&self) -> Element<'_, Message> {
-        self.playing_panel(PlayingSurface::Theater)
+    /// Theater Mode's now-playing panel: smooth fBM backdrop in the cover's
+    /// accent colors (with DissolveLuma enter/leave), DeepGlow under the cover,
+    /// cover blur-in/blur-out, and lyrics on the right when present.
+    fn theater_panel(&self, now: std::time::Instant) -> Element<'_, Message> {
+        use crate::{
+            app_message::ContextMenuId,
+            update::layout::OverCoverHost,
+            widgets::{
+                base_slot_list_layout::ArtworkPlaceholder, context_menu::panel_menu_open_state,
+                theater_backdrop::theater_palette_from_cover, theater_panel::theater_panel,
+            },
+        };
+
+        let surface = PlayingSurface::Theater;
+        let is_radio = self.active_playback.is_radio();
+        let cover_hidden = self.playing_cover_hidden(surface);
+        let placeholder = if cover_hidden {
+            ArtworkPlaceholder::Backdrop
+        } else if is_radio {
+            ArtworkPlaceholder::RadioTower
+        } else {
+            ArtworkPlaceholder::Blank
+        };
+        let shape = self.playing_panel_shape(surface);
+        let (over_art, boat) = self.over_cover_overlays_for(OverCoverHost::NowPlaying);
+        let entries = self.playing_panel_menu(surface, over_art.is_some());
+        let (menu_open, menu_position, on_menu_change) = panel_menu_open_state(
+            ContextMenuId::TheaterPanel,
+            self.open_menu.as_ref(),
+            Message::SetOpenMenu,
+        );
+        let backdrop_colors = theater_palette_from_cover(self.theater_cover_palette());
+        let reveal = crate::update::theater::reveal_progress(&self.theater, now);
+        let animate_backdrop =
+            self.theater.window_focused && (self.theater.active || self.theater.reveal.is_some());
+
+        theater_panel(
+            self.surface_cover(surface),
+            self.playing_cover().map(|c| c.owner),
+            over_art,
+            boat,
+            self.theater_lyrics(),
+            self.theater.split_anim,
+            Some(|delta| Message::Queue(views::QueueMessage::LyricsWheel(delta))),
+            Some(|secs| Message::Playback(crate::app_message::PlaybackMessage::Seek(secs))),
+            placeholder,
+            shape,
+            backdrop_colors,
+            self.theater.started_at,
+            reveal,
+            self.theater_beat_level(now),
+            animate_backdrop,
+            entries,
+            menu_open,
+            menu_position,
+            on_menu_change,
+        )
     }
 
     /// A panel showing the PLAYING subject (never the centred row), built by

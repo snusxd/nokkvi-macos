@@ -64,7 +64,15 @@ pub(crate) mod smooth_scroll;
 pub(crate) mod tail_row;
 pub(crate) mod text_field;
 pub(crate) mod text_measure;
+pub(crate) mod theater_backdrop;
+#[cfg(debug_assertions)]
+pub(crate) mod theater_beat_debug;
 pub(crate) mod theater_corner;
+pub(crate) mod theater_cover_fx;
+pub(crate) mod theater_lyrics;
+pub(crate) mod theater_lyrics_layout;
+pub(crate) mod theater_lyrics_scale;
+pub(crate) mod theater_panel;
 pub(crate) mod track_info_strip;
 pub(crate) mod visualizer;
 

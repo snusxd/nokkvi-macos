@@ -565,14 +565,26 @@ fn stopped_queue_shows_sharp_cursor_cover_without_blur() {
             .map(Handle::id),
         Some(sharp_id)
     );
+    assert_eq!(
+        app.surface_cover(crate::update::layout::PlayingSurface::NowPlaying)
+            .map(Handle::id),
+        Some(sharp_id)
+    );
 
-    // Playing: the lyrics layer shows, so the frost takes over.
+    // Playing: the lyrics layer shows on Now Playing, so the frost takes over
+    // there; Theater Mode keeps its cover sharp because lyrics sit beside it.
     app.playback.playing = true;
     assert!(app.queue_lyrics_panel_data().is_some());
     assert_ne!(
-        app.surface_cover(crate::update::layout::PlayingSurface::Theater)
+        app.surface_cover(crate::update::layout::PlayingSurface::NowPlaying)
             .map(Handle::id),
         Some(sharp_id)
+    );
+    assert_eq!(
+        app.surface_cover(crate::update::layout::PlayingSurface::Theater)
+            .map(Handle::id),
+        Some(sharp_id),
+        "Theater Mode never substitutes the frosted cover"
     );
 }
 
@@ -670,7 +682,10 @@ mod transient {
         let auto = TheaterControls::AutoHide;
 
         let s = active_state(now);
-        assert!(chrome_target(&s, now, false, auto), "recent activity shows");
+        assert!(
+            !chrome_target(&s, now, false, auto),
+            "activity alone no longer shows the bar"
+        );
         assert!(
             !chrome_target(&s, later, false, auto),
             "idle past the delay hides"
@@ -697,7 +712,10 @@ mod transient {
 
         let mut never = active_state(now);
         never.last_activity = None;
-        assert!(!chrome_target(&never, now, false, auto), "no activity yet");
+        assert!(
+            !chrome_target(&never, now, false, auto),
+            "no hover, no menu"
+        );
 
         assert!(chrome_target(
             &s,
@@ -773,6 +791,10 @@ mod transient {
     fn unfocus_clears_bar_hover_and_hides() {
         let mut app = home_app();
         let _ = app.enter_theater();
+        assert!(
+            !app.theater.chrome.is_shown(),
+            "enter_theater starts with the chrome hidden"
+        );
         app.theater.bar_hovered = true;
         let _ = app.update(Message::WindowUnfocused);
         assert!(!app.theater.window_focused);
@@ -785,7 +807,7 @@ mod transient {
             TheaterControls::AutoHide
         ));
 
-        // Refocus alone does not bring the bar back; activity does.
+        // Refocus alone does not bring the bar back; hover or a menu does.
         let _ = app.update(Message::WindowFocused);
         assert!(app.theater.window_focused);
         assert!(!chrome_target(
@@ -794,7 +816,16 @@ mod transient {
             false,
             TheaterControls::AutoHide
         ));
+        // Activity alone no longer shows the bar.
         let _ = app.update(Message::Theater(TheaterMessage::Activity));
+        assert!(!chrome_target(
+            &app.theater,
+            Instant::now(),
+            false,
+            TheaterControls::AutoHide
+        ));
+        // Hovering the bar shows it.
+        app.theater.bar_hovered = true;
         assert!(chrome_target(
             &app.theater,
             Instant::now(),
@@ -846,14 +877,141 @@ mod transient {
     }
 
     #[test]
+    fn bottom_zone_hover_shows_and_holds_chrome() {
+        let now = Instant::now();
+        let later = now + HIDE_DELAY + Duration::from_millis(1);
+        let auto = TheaterControls::AutoHide;
+
+        // The bottom trigger strip alone shows the chrome.
+        let mut zone = active_state(now);
+        zone.bottom_zone_hovered = true;
+        assert!(
+            chrome_target(&zone, later, false, auto),
+            "bottom-zone hover holds the bar"
+        );
+
+        // It hands off to `bar_hovered` without a gap: the strip leaving is
+        // not a flicker while the bar itself is still under the cursor.
+        let mut handed_off = active_state(now);
+        handed_off.bottom_zone_hovered = false;
+        handed_off.bar_hovered = true;
+        assert!(
+            chrome_target(&handed_off, later, false, auto),
+            "BarHover keeps the chrome the BottomZoneHover let go of"
+        );
+
+        // Neither alone, with the window unfocused, shows it.
+        let mut unfocused = active_state(now);
+        unfocused.window_focused = false;
+        unfocused.bottom_zone_hovered = true;
+        unfocused.bar_hovered = true;
+        assert!(
+            !chrome_target(&unfocused, later, true, auto),
+            "an unfocused window never shows the bar"
+        );
+    }
+
+    #[test]
+    fn bottom_zone_hover_tracks_enter_and_exit() {
+        let mut app = home_app();
+        let _ = app.enter_theater();
+        let _ = app.update(Message::Theater(TheaterMessage::BottomZoneHover(true)));
+        assert!(app.theater.bottom_zone_hovered);
+        let _ = app.update(Message::Theater(TheaterMessage::BottomZoneHover(false)));
+        assert!(!app.theater.bottom_zone_hovered);
+    }
+
+    #[test]
+    fn exit_clears_bottom_zone_hover_and_split_tick() {
+        let mut app = home_app();
+        let _ = app.enter_theater();
+        app.theater.bottom_zone_hovered = true;
+        app.theater.split_last_tick = Some(Instant::now());
+        let _ = app.exit_theater();
+        assert!(!app.theater.bottom_zone_hovered);
+        assert!(app.theater.split_last_tick.is_none());
+    }
+
+    #[test]
+    fn split_anim_glides_toward_target_without_snapping() {
+        use nokkvi_data::types::player_settings::LyricsMode;
+
+        // A playing track with resolved, non-empty lyrics makes the split
+        // layout the target (cover left).
+        let mut app = home_app();
+        app.library.queue_songs = vec![super::make_queue_song("s1", "T", "A", "Al")];
+        app.scrobble.tracked_song_id = Some("s1".to_string());
+        app.settings.lyrics_mode = LyricsMode::On;
+        app.playback.playing = true;
+        app.lyrics.doc.lines = vec![nokkvi_data::types::lyrics::LrcLine {
+            time_ms: 0,
+            text: "hello".into(),
+            words: vec![],
+        }];
+        app.lyrics.matched_song_id = Some("s1".to_string());
+        let _ = app.enter_theater();
+        assert!(
+            app.theater.split_layout,
+            "lyrics on → split layout is the target"
+        );
+        assert!(
+            (app.theater.split_anim - 1.0).abs() < 1e-6,
+            "enter snaps split_anim to the target"
+        );
+
+        // Mid-glide back to center (0.0): the next tick eases toward 1.0
+        // without landing in one frame.
+        app.theater.split_anim = 0.0;
+        let t0 = Instant::now();
+        crate::update::theater::tick(&mut app, t0);
+        let first = app.theater.split_anim;
+        assert!(
+            first > 0.0 && first < 1.0,
+            "first tick eases toward 1.0 ({first}) instead of snapping"
+        );
+        crate::update::theater::tick(&mut app, t0 + Duration::from_millis(16));
+        let second = app.theater.split_anim;
+        assert!(
+            second > first && second <= 1.0,
+            "second tick keeps easing ({first} -> {second})"
+        );
+
+        // Turning the lyrics off flips the derived target to 0.0; the cover
+        // eases back toward centered without snapping.
+        app.settings.lyrics_mode = LyricsMode::Off;
+        app.theater.split_anim = 1.0;
+        crate::update::theater::tick(&mut app, t0 + Duration::from_millis(32));
+        let back = app.theater.split_anim;
+        assert!(
+            back < 1.0 && back > 0.0,
+            "turning the split off eases back toward 0.0 ({back})"
+        );
+
+        // A landed glide stops asking for frames while paused (the reveal and
+        // live-transport Cover Beat terms are turned off here to isolate the
+        // glide term).
+        app.theater.reveal = None;
+        app.playback.paused = true;
+        app.theater.split_anim = 1.0;
+        app.settings.lyrics_mode = LyricsMode::On;
+        crate::update::theater::tick(&mut app, t0 + Duration::from_millis(48));
+        assert!(!app.theater_in_motion(t0 + SLIDE_DURATION + Duration::from_millis(1)));
+    }
+
+    #[test]
     fn tick_flips_chrome_once() {
         let mut app = home_app();
         let _ = app.enter_theater();
-        assert!(app.theater.chrome.is_shown());
+        assert!(
+            !app.theater.chrome.is_shown(),
+            "enter_theater starts with the chrome hidden"
+        );
+        // Hovering the bar flips chrome to shown on the next tick.
+        app.theater.bar_hovered = true;
         let t1 = Instant::now() + HIDE_DELAY + Duration::from_millis(10);
         crate::update::theater::tick(&mut app, t1);
         let first = app.theater.chrome;
-        assert!(!first.is_shown(), "idle past the delay flips to hidden");
+        assert!(first.is_shown(), "hovering flips to shown");
         crate::update::theater::tick(&mut app, t1 + Duration::from_millis(16));
         assert_eq!(
             app.theater.chrome, first,
@@ -1291,5 +1449,543 @@ mod r2 {
             Mode::Fullscreen,
         )));
         assert_eq!(app.theater.prior_window_mode, Some(Mode::Windowed));
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Theater Mode side-by-side layout: `theater_lyrics` and `lyrics_has_content`
+// ----------------------------------------------------------------------------
+
+mod theater_lyrics {
+    use nokkvi_data::types::{lyrics::LrcLine, player_settings::LyricsMode};
+
+    use crate::{
+        state::{AutoOverride, OutgoingLyrics},
+        widgets::lyrics_viewport::{DissolveView, LyricsPanelData},
+    };
+
+    fn app_with_lyrics(
+        mode: LyricsMode,
+        playing: bool,
+        paused: bool,
+        lines: Vec<LrcLine>,
+        matched: bool,
+    ) -> crate::Nokkvi {
+        let mut app = super::home_app();
+        app.library.queue_songs = vec![super::make_queue_song("s1", "T", "A", "Al")];
+        app.scrobble.tracked_song_id = Some("s1".to_string());
+        app.settings.lyrics_mode = mode;
+        app.playback.playing = playing;
+        app.playback.paused = paused;
+        app.lyrics.doc.lines = lines;
+        if matched {
+            app.lyrics.matched_song_id = Some("s1".to_string());
+        }
+        app
+    }
+
+    fn dissolve_app(
+        mode: LyricsMode,
+        playing: bool,
+        dissolve_lines: Vec<LrcLine>,
+    ) -> crate::Nokkvi {
+        let mut app = app_with_lyrics(mode, playing, false, vec![], true);
+        app.lyrics.outgoing = Some(OutgoingLyrics {
+            doc: nokkvi_data::types::lyrics::LrcDocument {
+                lines: dissolve_lines,
+                synced: false,
+            },
+            synced: false,
+            center: 0.0,
+            started: std::time::Instant::now(),
+            duration_ms: 10_000,
+        });
+        app
+    }
+
+    #[test]
+    fn lyrics_off_returns_none() {
+        let app = app_with_lyrics(LyricsMode::Off, true, false, vec![LrcLine::default()], true);
+        assert!(
+            app.theater_lyrics().is_none(),
+            "lyrics off → cover centered"
+        );
+    }
+
+    #[test]
+    fn lyrics_on_unresolved_returns_none() {
+        let app = app_with_lyrics(LyricsMode::On, true, false, vec![], false);
+        assert!(
+            app.theater_lyrics().is_none(),
+            "unresolved in-flight sheet → cover centered"
+        );
+    }
+
+    #[test]
+    fn lyrics_on_resolved_empty_returns_none() {
+        let app = app_with_lyrics(LyricsMode::On, true, false, vec![], true);
+        assert!(
+            app.theater_lyrics().is_none(),
+            "resolved empty sheet → cover centered"
+        );
+    }
+
+    #[test]
+    fn lyrics_on_playing_with_lines_returns_some() {
+        let app = app_with_lyrics(
+            LyricsMode::On,
+            true,
+            false,
+            vec![LrcLine {
+                time_ms: 0,
+                text: "hello".into(),
+                words: vec![],
+            }],
+            true,
+        );
+        assert!(
+            app.theater_lyrics().is_some(),
+            "playing with lines → split layout"
+        );
+    }
+
+    #[test]
+    fn lyrics_on_paused_with_lines_returns_some() {
+        let app = app_with_lyrics(
+            LyricsMode::On,
+            false,
+            true,
+            vec![LrcLine {
+                time_ms: 0,
+                text: "hello".into(),
+                words: vec![],
+            }],
+            true,
+        );
+        assert!(
+            app.theater_lyrics().is_some(),
+            "paused with lines → split layout"
+        );
+    }
+
+    #[test]
+    fn lyrics_on_stopped_with_loaded_lines_returns_none() {
+        let app = app_with_lyrics(
+            LyricsMode::On,
+            false,
+            false,
+            vec![LrcLine {
+                time_ms: 0,
+                text: "hello".into(),
+                words: vec![],
+            }],
+            true,
+        );
+        assert!(
+            app.theater_lyrics().is_none(),
+            "stopped even with lines → cover centered"
+        );
+    }
+
+    #[test]
+    fn lyrics_auto_with_lines_returns_some() {
+        let app = app_with_lyrics(
+            LyricsMode::Auto,
+            true,
+            false,
+            vec![LrcLine {
+                time_ms: 0,
+                text: "hello".into(),
+                words: vec![],
+            }],
+            true,
+        );
+        assert!(
+            app.theater_lyrics().is_some(),
+            "Auto with lines → split layout"
+        );
+    }
+
+    #[test]
+    fn lyrics_auto_with_no_lines_returns_none() {
+        let app = app_with_lyrics(LyricsMode::Auto, true, false, vec![], true);
+        assert!(
+            app.theater_lyrics().is_none(),
+            "Auto with no lines → cover centered"
+        );
+    }
+
+    #[test]
+    fn lyrics_auto_override_false_returns_none() {
+        let mut app = app_with_lyrics(
+            LyricsMode::Auto,
+            true,
+            false,
+            vec![LrcLine {
+                time_ms: 0,
+                text: "hello".into(),
+                words: vec![],
+            }],
+            true,
+        );
+        app.lyrics.auto_override = Some(AutoOverride {
+            song_id: "s1".to_string(),
+            show: false,
+        });
+        assert!(
+            app.theater_lyrics().is_none(),
+            "Auto override=false → cover centered"
+        );
+    }
+
+    #[test]
+    fn dissolve_with_non_empty_lines_keeps_some() {
+        let app = dissolve_app(
+            LyricsMode::On,
+            true,
+            vec![LrcLine {
+                time_ms: 0,
+                text: "outgoing".into(),
+                words: vec![],
+            }],
+        );
+        assert!(
+            app.theater_lyrics().is_some(),
+            "dissolving sheet with lines → split layout until dissolve completes"
+        );
+    }
+
+    #[test]
+    fn dissolve_with_empty_lines_returns_none() {
+        let app = dissolve_app(LyricsMode::On, true, vec![]);
+        assert!(
+            app.theater_lyrics().is_none(),
+            "empty dissolve does not reserve a column"
+        );
+    }
+
+    #[test]
+    fn lyrics_has_content_matches_theater_lyrics_gate() {
+        // Empty lines, no dissolve → false.
+        let empty = LyricsPanelData {
+            lines: &[],
+            synced: false,
+            active_index: None,
+            empty_message: None,
+            dissolve: None,
+            clock_ms: 0,
+            word_highlight: nokkvi_data::types::player_settings::LyricsWordHighlight::default(),
+            align: nokkvi_data::types::player_settings::LyricsAlignment::default(),
+            text_size: 1.0,
+            other_lines: nokkvi_data::types::player_settings::LyricsOtherLines::default(),
+        };
+        assert!(!crate::update::theater::lyrics_has_content(&empty));
+
+        // Non-empty lines → true.
+        let non_empty = LyricsPanelData {
+            lines: &[LrcLine {
+                time_ms: 0,
+                text: "hi".into(),
+                words: vec![],
+            }],
+            synced: false,
+            active_index: None,
+            empty_message: None,
+            dissolve: None,
+            clock_ms: 0,
+            word_highlight: nokkvi_data::types::player_settings::LyricsWordHighlight::default(),
+            align: nokkvi_data::types::player_settings::LyricsAlignment::default(),
+            text_size: 1.0,
+            other_lines: nokkvi_data::types::player_settings::LyricsOtherLines::default(),
+        };
+        assert!(crate::update::theater::lyrics_has_content(&non_empty));
+
+        // Empty lines but dissolve with lines → true.
+        let dissolve_lines = vec![LrcLine {
+            time_ms: 0,
+            text: "fade".into(),
+            words: vec![],
+        }];
+        let with_dissolve = LyricsPanelData {
+            lines: &[],
+            synced: false,
+            active_index: None,
+            empty_message: None,
+            dissolve: Some(DissolveView {
+                lines: &dissolve_lines,
+                synced: false,
+                center: 0.0,
+                progress: 0.5,
+            }),
+            clock_ms: 0,
+            word_highlight: nokkvi_data::types::player_settings::LyricsWordHighlight::default(),
+            align: nokkvi_data::types::player_settings::LyricsAlignment::default(),
+            text_size: 1.0,
+            other_lines: nokkvi_data::types::player_settings::LyricsOtherLines::default(),
+        };
+        assert!(crate::update::theater::lyrics_has_content(&with_dissolve));
+
+        // Empty lines, empty dissolve → false.
+        let empty_dissolve = LyricsPanelData {
+            lines: &[],
+            synced: false,
+            active_index: None,
+            empty_message: None,
+            dissolve: Some(DissolveView {
+                lines: &[],
+                synced: false,
+                center: 0.0,
+                progress: 0.5,
+            }),
+            clock_ms: 0,
+            word_highlight: nokkvi_data::types::player_settings::LyricsWordHighlight::default(),
+            align: nokkvi_data::types::player_settings::LyricsAlignment::default(),
+            text_size: 1.0,
+            other_lines: nokkvi_data::types::player_settings::LyricsOtherLines::default(),
+        };
+        assert!(!crate::update::theater::lyrics_has_content(&empty_dissolve));
+    }
+}
+
+mod reveal {
+    use std::time::{Duration, Instant};
+
+    use super::home_app;
+    use crate::{
+        state::{Reveal, RevealKind, TheaterState},
+        update::theater::{REVEAL_DURATION, reveal_progress},
+    };
+
+    fn state_with_reveal(reveal: Option<Reveal>) -> TheaterState {
+        TheaterState {
+            active: false,
+            reveal,
+            ..TheaterState::default()
+        }
+    }
+
+    #[test]
+    fn enter_progress_goes_from_zero_to_one() {
+        let now = Instant::now();
+        let state = state_with_reveal(Some(Reveal {
+            kind: RevealKind::Enter,
+            since: Some(now),
+            rect: None,
+            from: 0.0,
+            elapsed_s: 0.0,
+        }));
+        assert!(
+            (reveal_progress(&state, now) - 0.0).abs() < 1e-6,
+            "starts at the recorded `from`"
+        );
+        // With elapsed_s at the full duration the progress reaches 1.0.
+        let done_state = state_with_reveal(Some(Reveal {
+            kind: RevealKind::Enter,
+            since: Some(now),
+            rect: None,
+            from: 0.0,
+            elapsed_s: REVEAL_DURATION.as_secs_f32(),
+        }));
+        let done = now + REVEAL_DURATION;
+        assert!(
+            (reveal_progress(&done_state, done) - 1.0).abs() < 1e-6,
+            "reaches 1.0 at the end of the duration"
+        );
+    }
+
+    #[test]
+    fn leave_progress_goes_from_one_to_zero() {
+        let now = Instant::now();
+        let state = state_with_reveal(Some(Reveal {
+            kind: RevealKind::Leave,
+            since: Some(now),
+            rect: None,
+            from: 1.0,
+            elapsed_s: 0.0,
+        }));
+        assert!(
+            (reveal_progress(&state, now) - 1.0).abs() < 1e-6,
+            "starts at the recorded `from`"
+        );
+        let done_state = state_with_reveal(Some(Reveal {
+            kind: RevealKind::Leave,
+            since: Some(now),
+            rect: None,
+            from: 1.0,
+            elapsed_s: REVEAL_DURATION.as_secs_f32(),
+        }));
+        let done = now + REVEAL_DURATION;
+        assert!(
+            (reveal_progress(&done_state, done) - 0.0).abs() < 1e-6,
+            "reaches 0.0 at the end of the duration"
+        );
+    }
+
+    #[test]
+    fn mid_flight_reversal_eases_from_the_recorded_offset() {
+        let now = Instant::now();
+        // Enter that is 25% through its duration.
+        let enter = Reveal {
+            kind: RevealKind::Enter,
+            since: Some(now - REVEAL_DURATION.mul_f32(0.25)),
+            rect: None,
+            from: 0.0,
+            elapsed_s: REVEAL_DURATION.as_secs_f32() * 0.25,
+        };
+        let progress = reveal_progress(&state_with_reveal(Some(enter)), now);
+        assert!(
+            (progress - 0.0).abs() > 1e-6,
+            "the enter has started moving"
+        );
+
+        // A leave that records the current progress as its `from`.
+        let start_state = state_with_reveal(Some(Reveal {
+            kind: RevealKind::Leave,
+            since: Some(now),
+            rect: None,
+            from: progress,
+            elapsed_s: 0.0,
+        }));
+        assert!(
+            (reveal_progress(&start_state, now) - progress).abs() < 1e-6,
+            "the leave starts from where the enter was"
+        );
+        let done_state = state_with_reveal(Some(Reveal {
+            kind: RevealKind::Leave,
+            since: Some(now),
+            rect: None,
+            from: progress,
+            elapsed_s: REVEAL_DURATION.as_secs_f32(),
+        }));
+        let done = now + REVEAL_DURATION;
+        assert!(
+            (reveal_progress(&done_state, done) - 0.0).abs() < 1e-6,
+            "the leave still reaches 0.0"
+        );
+    }
+
+    #[test]
+    fn tick_clears_reveal_after_the_duration_even_when_inactive() {
+        use crate::update::theater::tick;
+
+        let mut app = home_app();
+        let _ = app.enter_theater();
+        assert!(app.theater.reveal.is_some(), "enter arms a reveal");
+        // enter_theater() now arms since: None so the first frame tick
+        // stamps the start instead of clearing.
+        assert!(
+            app.theater.reveal.as_ref().unwrap().since.is_none(),
+            "enter arms since: None"
+        );
+
+        // First tick: stamps since = Some(start) without clearing.
+        let start = Instant::now();
+        tick(&mut app, start);
+        assert!(
+            app.theater.reveal.is_some(),
+            "first tick stamps since, does not clear"
+        );
+        assert!(
+            app.theater.reveal.as_ref().unwrap().since.is_some(),
+            "first tick stamps since: Some(...)"
+        );
+
+        // Simulate the full duration having elapsed on the reveal.
+        app.theater.reveal.as_mut().unwrap().elapsed_s = REVEAL_DURATION.as_secs_f32();
+
+        // Next tick past the duration clears the reveal.
+        let past = start + REVEAL_DURATION + Duration::from_millis(1);
+        tick(&mut app, past);
+        assert!(
+            app.theater.reveal.is_none(),
+            "the reveal clears once the duration elapses"
+        );
+
+        // A leave reveal on an inactive theater also clears.
+        app.theater.active = false;
+        app.theater.reveal = Some(Reveal {
+            kind: RevealKind::Leave,
+            since: Some(Instant::now()),
+            rect: None,
+            from: 1.0,
+            elapsed_s: REVEAL_DURATION.as_secs_f32(),
+        });
+        let past = Instant::now() + REVEAL_DURATION + Duration::from_millis(1);
+        tick(&mut app, past);
+        assert!(
+            app.theater.reveal.is_none(),
+            "a leave reveal clears even though active is false"
+        );
+    }
+
+    #[test]
+    fn exit_theater_for_closing_window_clears_reveal_immediately() {
+        let mut app = home_app();
+        let _ = app.enter_theater();
+        assert!(app.theater.reveal.is_some());
+
+        app.exit_theater_for_closing_window();
+        assert!(
+            app.theater.reveal.is_none(),
+            "closing-window exit drops the reveal instantly"
+        );
+    }
+
+    #[test]
+    fn theater_in_motion_is_true_during_a_leave_reveal_when_inactive() {
+        let mut app = home_app();
+        app.theater.active = false;
+        app.theater.reveal = Some(Reveal {
+            kind: RevealKind::Leave,
+            since: Some(Instant::now()),
+            rect: None,
+            from: 1.0,
+            elapsed_s: 0.0,
+        });
+        assert!(
+            app.theater_in_motion(Instant::now()),
+            "a leave reveal demands frames even after active flips false"
+        );
+    }
+
+    #[test]
+    fn first_frame_pipeline_stall_does_not_skip_reveal_animation() {
+        use crate::update::theater::{MAX_REVEAL_FRAME_DT, tick};
+
+        let mut app = home_app();
+        let _ = app.enter_theater();
+        assert!(app.theater.reveal.is_some(), "enter arms a reveal");
+
+        // First frame tick: stamps `since`, `elapsed_s` stays 0.0.
+        let start = Instant::now();
+        tick(&mut app, start);
+        assert!(
+            app.theater.reveal.is_some(),
+            "first tick stamps since, does not clear"
+        );
+        assert!(
+            (app.theater.reveal.as_ref().unwrap().elapsed_s - 0.0).abs() < 1e-6,
+            "elapsed_s is still 0 after the first tick"
+        );
+
+        // Simulate a 600ms GPU pipeline-compile stall on the next frame.
+        let stalled = start + Duration::from_millis(600);
+        tick(&mut app, stalled);
+        assert!(
+            app.theater.reveal.is_some(),
+            "the reveal is still running after the stall"
+        );
+        let elapsed = app.theater.reveal.as_ref().unwrap().elapsed_s;
+        assert!(
+            elapsed <= MAX_REVEAL_FRAME_DT + 1e-6,
+            "a 600ms stall advances elapsed_s by at most one frame ({MAX_REVEAL_FRAME_DT:.3}s), got {elapsed:.3}s",
+        );
+
+        // Progress must still be well below completion.
+        let progress = reveal_progress(&app.theater, stalled);
+        assert!(
+            progress < 0.35,
+            "reveal progress after a stall is < 0.35, got {progress:.3}",
+        );
     }
 }

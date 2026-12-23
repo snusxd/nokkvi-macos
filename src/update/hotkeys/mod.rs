@@ -1002,6 +1002,31 @@ impl Nokkvi {
             if is_escape && status == iced::event::Status::Captured {
                 return Task::none();
             }
+            // Beat Debug tap key (`J`) in Theater Mode (debug builds only):
+            // intercept before `theater_key_policy` so Vim-style `j`
+            // (MoveDown -> ExitOnly) never kicks the user out of Theater Mode
+            // while tapping beats.
+            #[cfg(debug_assertions)]
+            {
+                let is_plain_j = !modifiers.control()
+                    && !modifiers.alt()
+                    && !modifiers.logo()
+                    && matches!(&key, iced::keyboard::Key::Character(s) if s.as_str().eq_ignore_ascii_case("j"));
+                if is_plain_j
+                    && (self.theater.beat_debug_open
+                        || self
+                            .visualizer
+                            .as_ref()
+                            .is_some_and(|v| v.beat_debug().is_recording()))
+                {
+                    if !repeat {
+                        return self.handle_theater(
+                            crate::app_message::TheaterMessage::BeatDebugTap { via_key: true },
+                        );
+                    }
+                    return Task::none();
+                }
+            }
             match resolved_action.map(|a| self.theater_key_policy_here(a)) {
                 Some(crate::update::theater::TheaterKeyPolicy::ExitOnly) => {
                     return self.exit_theater();

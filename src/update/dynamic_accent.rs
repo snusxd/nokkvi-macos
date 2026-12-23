@@ -41,7 +41,8 @@ impl Nokkvi {
     /// stopped state between two tracks.
     pub(crate) fn dynamic_accent_tick(&mut self) -> Task<Message> {
         let follow = self.cover_follow();
-        if !follow.any() {
+        let theater_needs_palette = self.theater.active || self.theater.reveal.is_some();
+        if !follow.any() && !theater_needs_palette {
             self.dynamic_accent_release();
             return Task::none();
         }
@@ -184,6 +185,19 @@ impl Nokkvi {
         Task::none()
     }
 
+    /// The playing cover's extracted palette for Theater Mode's background
+    /// shader, even when global Accent/Visualizer From Album Art are off.
+    pub(crate) fn theater_cover_palette(&self) -> Option<&CoverPalette> {
+        let cover = self.playing_cover()?;
+        let ids = [cover.mini.map(Handle::id), cover.large.map(Handle::id)];
+        if let Some((source, palette)) = self.dynamic_accent.seeds.peek(&cover.owner)
+            && ids.contains(&Some(*source))
+        {
+            return palette.as_ref();
+        }
+        self.dynamic_accent.shown_palette.as_ref()
+    }
+
     /// What the cover recolors, from the two settings.
     fn cover_follow(&self) -> CoverFollow {
         CoverFollow {
@@ -195,16 +209,19 @@ impl Nokkvi {
     /// Put `palette` on screen under the current switches, or the theme's own
     /// colors for `None`. The theme state is process-global, so it is only
     /// written back to `None` by the app that set it.
+    ///
+    /// Theater Mode reads the extracted palette for its background shader even
+    /// when both switches are off, so `shown_palette` is always updated; the
+    /// theme is only recolored while `follow` names something.
     fn dynamic_accent_show(&mut self, palette: Option<CoverPalette>) {
-        if palette.is_none() && !self.dynamic_accent.applied {
-            return;
-        }
         let follow = self.cover_follow();
         let state = &mut self.dynamic_accent;
-        state.applied = palette.is_some();
-        state.applied_follow = follow;
         state.shown_palette.clone_from(&palette);
-        theme::set_cover_colors(palette, follow);
+        if follow.any() {
+            state.applied = palette.is_some();
+            state.applied_follow = follow;
+            theme::set_cover_colors(palette, follow);
+        }
     }
 
     /// Back to the theme's own colors: both settings are off or nothing is
@@ -215,6 +232,10 @@ impl Nokkvi {
         state.pending = None;
         state.waiting = None;
         state.idle_ticks = 0;
+        if state.applied {
+            state.applied = false;
+            theme::set_cover_colors(None, self.cover_follow());
+        }
         self.dynamic_accent_show(None);
         self.dynamic_accent.shown_palette = None;
     }

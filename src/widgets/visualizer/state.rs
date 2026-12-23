@@ -652,6 +652,9 @@ pub(crate) struct VisualizerState {
     /// The latest kick: sequence in the high 32 bits (bumps per kick), the
     /// strength's `f32` bits in the low 32. Lock-free for the UI thread.
     cover_kick: Arc<AtomicU64>,
+    /// Theater Mode Beat Debug recorder (PCM + user taps + detector fires).
+    #[cfg(debug_assertions)]
+    beat_debug: Arc<super::beat_debug::BeatDebugRecorder>,
 
     // === MilkDrop mode ===
     /// The MilkDrop analyzer and its conversion scratch. Only the FFT worker
@@ -844,6 +847,8 @@ impl VisualizerState {
             trail_settle_frames: Arc::new(AtomicU32::new(0)),
             kick: Arc::new(Mutex::new(None)),
             cover_kick: Arc::new(AtomicU64::new(0)),
+            #[cfg(debug_assertions)]
+            beat_debug: Arc::new(super::beat_debug::BeatDebugRecorder::new()),
             milkdrop_feed: Arc::new(Mutex::new(MilkdropFeed::default())),
             milkdrop,
         }
@@ -1575,15 +1580,47 @@ impl VisualizerState {
     /// Run interleaved stereo (`-1.0..=1.0`) through the kick detector and
     /// publish a kick it finds. Worker thread only.
     fn detect_kicks(&self, samples: impl Iterator<Item = f32>) {
-        let Some(mut slot) = self.kick.try_lock() else {
-            return;
-        };
         let rate = self.sample_rate.load(Ordering::Acquire);
-        let detector = match slot.as_mut() {
-            Some(d) if d.rate() == rate => d,
-            _ => slot.insert(super::kick::KickDetector::new(rate)),
+        #[cfg(debug_assertions)]
+        let recording = self.beat_debug.is_recording();
+        #[cfg(debug_assertions)]
+        let fired = if recording {
+            let buf: Vec<f32> = samples.collect();
+            self.beat_debug.push_audio(&buf, rate);
+            let Some(mut slot) = self.kick.try_lock() else {
+                return;
+            };
+            let detector = match slot.as_mut() {
+                Some(d) if d.rate() == rate => d,
+                _ => slot.insert(super::kick::KickDetector::new(rate)),
+            };
+            detector.push_stereo(buf.iter().copied())
+        } else {
+            let Some(mut slot) = self.kick.try_lock() else {
+                return;
+            };
+            let detector = match slot.as_mut() {
+                Some(d) if d.rate() == rate => d,
+                _ => slot.insert(super::kick::KickDetector::new(rate)),
+            };
+            detector.push_stereo(samples)
         };
-        if let Some(strength) = detector.push_stereo(samples) {
+        #[cfg(not(debug_assertions))]
+        let fired = {
+            let Some(mut slot) = self.kick.try_lock() else {
+                return;
+            };
+            let detector = match slot.as_mut() {
+                Some(d) if d.rate() == rate => d,
+                _ => slot.insert(super::kick::KickDetector::new(rate)),
+            };
+            detector.push_stereo(samples)
+        };
+        if let Some(strength) = fired {
+            #[cfg(debug_assertions)]
+            if recording {
+                self.beat_debug.record_detector_fire(strength);
+            }
             let prev = self.cover_kick.load(Ordering::Relaxed);
             let seq = ((prev >> 32) as u32).wrapping_add(1);
             self.cover_kick.store(
@@ -1591,6 +1628,12 @@ impl VisualizerState {
                 Ordering::Release,
             );
         }
+    }
+
+    /// See [`super::Visualizer::beat_debug`].
+    #[cfg(debug_assertions)]
+    pub(crate) fn beat_debug(&self) -> &Arc<super::beat_debug::BeatDebugRecorder> {
+        &self.beat_debug
     }
 
     /// See [`super::Visualizer::cover_kick`].
