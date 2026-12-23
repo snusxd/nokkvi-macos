@@ -307,6 +307,9 @@ struct OpenedStream {
     /// headers alone ([`PAST_END_ANSWER_MAX_BYTES`]), judged by the bytes
     /// read, never by a `Content-Length` (a proxy may send it chunked).
     tiny: bool,
+    /// Shared handle capturing the first bytes read during probe for MPEG
+    /// CBR/VBR classification (sized streams only).
+    prefix_capture: Option<PrefixCapture>,
 }
 
 /// The largest answer to a request at an offset that is taken for a
@@ -776,6 +779,11 @@ pub struct AudioDecoder {
     /// format reader still believes the probed total, so coarse seeks must be
     /// scaled by probed/real or they land at the wrong byte offset.
     seek_scale: f64,
+    /// Whether an MPEG audio stream (MP1/MP2/MP3) is VBR (or uncertain).
+    /// CBR MPEG streams seek accurately with `SeekMode::Coarse` (one Range
+    /// request), whereas VBR streams need `SeekMode::Accurate` so seeks don't
+    /// land seconds off. Defaults to `true` (safe conservative fallback).
+    is_vbr_mpeg: bool,
     /// Arc passed in by the AudioEngine, populated by `IcyMetadataReader` if this stream supports ICY.
     live_icy_metadata: std::sync::Arc<std::sync::RwLock<Option<String>>>,
     /// The short-name of the actual hardware codec (e.g., "mp3", "aac", "vorbis").
@@ -885,22 +893,258 @@ fn leading_trim_prefix_bytes(
     (dropped_frames as usize) * bytes_per_frame
 }
 
-/// The seek mode for a container. MPEG audio (MP1/MP2/MP3) carries no
+/// The seek mode for a container. VBR MPEG audio (MP1/MP2/MP3) carries no
 /// timestamps: its coarse seek places the target by spreading the byte length
 /// evenly over the duration and reports that estimate as where it landed, so
 /// a VBR file plays seconds away from the position the clock shows. Its
 /// accurate seek counts frame headers up to the target instead (from the read
 /// position, or from the first frame for a seek back): it reads those bytes
-/// but decodes none. Every other container lands coarsely on a real
-/// timestamp (a FLAC frame number, an Ogg granule position, an MP4 sample
-/// table, a WAV byte offset) and stays coarse, because an accurate seek there
-/// can decode from the start (FLAC without a SEEKTABLE).
-fn seek_mode_for(format: FormatId) -> SeekMode {
-    if [FORMAT_ID_MP1, FORMAT_ID_MP2, FORMAT_ID_MP3].contains(&format) {
+/// but decodes none. CBR MPEG audio has linear byte-to-time mapping so coarse
+/// seek lands within one frame in a single HTTP Range request instead of
+/// scanning every chunk from the start. Every other container lands coarsely
+/// on a real timestamp (a FLAC frame number, an Ogg granule position, an MP4
+/// sample table, a WAV byte offset) and stays coarse, because an accurate
+/// seek there can decode from the start (FLAC without a SEEKTABLE).
+fn seek_mode_for(format: FormatId, is_vbr_mpeg: bool) -> SeekMode {
+    if is_vbr_mpeg && [FORMAT_ID_MP1, FORMAT_ID_MP2, FORMAT_ID_MP3].contains(&format) {
         SeekMode::Accurate
     } else {
         SeekMode::Coarse
     }
+}
+
+/// Shared buffer capturing the contiguous prefix of a stream (`0..CHUNK_SIZE`)
+/// read during Symphonia's probe, then turned off so playback pays zero cost.
+#[derive(Clone)]
+struct PrefixCapture {
+    inner: std::sync::Arc<parking_lot::Mutex<CapturedPrefix>>,
+}
+
+struct CapturedPrefix {
+    active: bool,
+    bytes: Vec<u8>,
+}
+
+impl PrefixCapture {
+    fn new() -> Self {
+        Self {
+            inner: std::sync::Arc::new(parking_lot::Mutex::new(CapturedPrefix {
+                active: true,
+                bytes: Vec::new(),
+            })),
+        }
+    }
+
+    fn take_and_stop(&self) -> Vec<u8> {
+        let mut guard = self.inner.lock();
+        guard.active = false;
+        std::mem::take(&mut guard.bytes)
+    }
+}
+
+/// Thin `MediaSource` wrapper that mirrors reads from offset 0 into a
+/// [`PrefixCapture`] while `active` is true, without issuing extra reads or seeks.
+struct PrefixCapturingSource {
+    inner: Box<dyn MediaSource>,
+    pos: u64,
+    capture: PrefixCapture,
+}
+
+impl PrefixCapturingSource {
+    fn wrap(inner: Box<dyn MediaSource>) -> (Box<dyn MediaSource>, PrefixCapture) {
+        let capture = PrefixCapture::new();
+        let source = Self {
+            inner,
+            pos: 0,
+            capture: capture.clone(),
+        };
+        (Box::new(source), capture)
+    }
+}
+
+impl std::io::Read for PrefixCapturingSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            let cap = CHUNK_SIZE as usize;
+            let mut guard = self.capture.inner.lock();
+            if guard.active && (self.pos as usize) <= guard.bytes.len() && guard.bytes.len() < cap {
+                let start = self.pos as usize;
+                let end = (start + n).min(cap);
+                let slice = &buf[..(end - start)];
+                if start == guard.bytes.len() {
+                    guard.bytes.extend_from_slice(slice);
+                } else {
+                    let already = guard.bytes.len() - start;
+                    if slice.len() > already {
+                        guard.bytes.extend_from_slice(&slice[already..]);
+                    }
+                }
+            }
+            self.pos = self.pos.saturating_add(n as u64);
+        }
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for PrefixCapturingSource {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        let new_pos = self.inner.seek(pos)?;
+        self.pos = new_pos;
+        Ok(new_pos)
+    }
+}
+
+impl MediaSource for PrefixCapturingSource {
+    fn is_seekable(&self) -> bool {
+        self.inner.is_seekable()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.inner.byte_len()
+    }
+}
+
+/// Parse an MPEG audio frame header at `offset` in `bytes`, returning
+/// `(bitrate_kbps, frame_size_bytes)` if valid. Handles MPEG 1/2/2.5 and
+/// Layer I/II/III.
+fn parse_mpeg_frame_header(bytes: &[u8], offset: usize) -> Option<(u32, usize)> {
+    let &[b0, b1, b2, b3] = bytes.get(offset..offset + 4)? else {
+        return None;
+    };
+    let header = u32::from_be_bytes([b0, b1, b2, b3]);
+    if (header & 0xFFE0_0000) != 0xFFE0_0000 {
+        return None;
+    }
+    let version = (header >> 19) & 0x3; // 00=2.5, 01=reserved, 10=2, 11=1
+    let layer = (header >> 16) & 0x3; // 00=reserved, 01=III, 10=II, 11=I
+    let bitrate_idx = ((header >> 12) & 0xF) as usize;
+    let sr_idx = ((header >> 10) & 0x3) as usize;
+    let padding = ((header >> 9) & 0x1) as usize;
+
+    if version == 0b01 || layer == 0b00 || bitrate_idx == 0 || bitrate_idx == 0xF || sr_idx == 3 {
+        return None;
+    }
+
+    let sample_rate: usize = match version {
+        0b11 => [44_100, 48_000, 32_000][sr_idx],
+        0b10 => [22_050, 24_000, 16_000][sr_idx],
+        0b00 => [11_025, 12_000, 8_000][sr_idx],
+        _ => return None,
+    };
+
+    const V1_L1: [u32; 15] = [
+        0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448,
+    ];
+    const V1_L2: [u32; 15] = [
+        0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
+    ];
+    const V1_L3: [u32; 15] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+    ];
+    const V2_L1: [u32; 15] = [
+        0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256,
+    ];
+    const V2_L23: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+
+    let is_mpeg1 = version == 0b11;
+    let bitrate_kbps = match (is_mpeg1, layer) {
+        (true, 0b11) => V1_L1[bitrate_idx],
+        (true, 0b10) => V1_L2[bitrate_idx],
+        (true, 0b01) => V1_L3[bitrate_idx],
+        (false, 0b11) => V2_L1[bitrate_idx],
+        (false, 0b10 | 0b01) => V2_L23[bitrate_idx],
+        _ => return None,
+    };
+
+    let bitrate_bps = bitrate_kbps as usize * 1000;
+    let frame_size = match (is_mpeg1, layer) {
+        (_, 0b11) => (12 * bitrate_bps / sample_rate + padding) * 4,
+        (false, 0b01) => 72 * bitrate_bps / sample_rate + padding,
+        _ => 144 * bitrate_bps / sample_rate + padding,
+    };
+    (frame_size >= 4).then_some((bitrate_kbps, frame_size))
+}
+
+/// Classify whether the opening bytes of an MPEG audio stream represent a VBR
+/// file (`true`) or a CBR file (`false`).
+///
+/// - Skips any leading ID3v2 tag.
+/// - Checks the first frame for `Xing` / `VBRI` (`true`: VBR) or LAME `Info`
+///   (`false`: CBR).
+/// - Otherwise walks up to 64 consecutive valid MPEG frames: any bitrate change
+///   returns `true`; >= 8 consecutive frames at one constant bitrate returns
+///   `false`; fewer frames / truncated data returns `true` (safe conservative
+///   fallback to `SeekMode::Accurate`).
+fn detect_mp3_vbr(bytes: &[u8]) -> bool {
+    let mut pos = 0usize;
+    if bytes.get(0..3) == Some(b"ID3") {
+        let Some(&[_, _, flags, s0, s1, s2, s3]) = bytes.get(3..10) else {
+            return true;
+        };
+        if [s0, s1, s2, s3].iter().any(|b| b & 0x80 != 0) {
+            return true;
+        }
+        let size = (usize::from(s0) << 21)
+            | (usize::from(s1) << 14)
+            | (usize::from(s2) << 7)
+            | usize::from(s3);
+        let footer = if flags & 0x10 != 0 { 10 } else { 0 };
+        pos = 10 + size + footer;
+    }
+
+    // Find the first valid MPEG frame (require either a Xing/Info/VBRI tag or
+    // a valid second frame immediately following so random 0xFFE bytes in
+    // padding don't false-sync).
+    let Some((first_pos, first_bitrate, first_size)) = (pos..bytes.len().saturating_sub(4))
+        .find_map(|p| {
+            let (br, sz) = parse_mpeg_frame_header(bytes, p)?;
+            let end = p.checked_add(sz)?;
+            if end > bytes.len() {
+                return None;
+            }
+            let payload = &bytes[p..end];
+            let has_vbr_or_info_tag = payload
+                .windows(4)
+                .any(|w| w == b"Xing" || w == b"VBRI" || w == b"Info");
+            if has_vbr_or_info_tag || parse_mpeg_frame_header(bytes, end).is_some() {
+                Some((p, br, sz))
+            } else {
+                None
+            }
+        })
+    else {
+        return true;
+    };
+
+    let first_frame = &bytes[first_pos..first_pos + first_size];
+    if first_frame.windows(4).any(|w| w == b"Xing" || w == b"VBRI") {
+        return true;
+    }
+    if first_frame.windows(4).any(|w| w == b"Info") {
+        return false;
+    }
+
+    const MAX_FRAMES: usize = 64;
+    const MIN_CBR_FRAMES: usize = 8;
+    let mut cur = first_pos + first_size;
+    let mut frames_seen = 1usize;
+
+    while frames_seen < MAX_FRAMES && cur + 4 <= bytes.len() {
+        let Some((bitrate, size)) = parse_mpeg_frame_header(bytes, cur) else {
+            break;
+        };
+        if cur + size > bytes.len() {
+            break;
+        }
+        if bitrate != first_bitrate {
+            return true;
+        }
+        frames_seen += 1;
+        cur += size;
+    }
+
+    frames_seen < MIN_CBR_FRAMES
 }
 
 /// Decoded frames that come before a seek's target: the reader lands on the
@@ -1222,6 +1466,7 @@ impl AudioDecoder {
             expected_file_size: None,
             answer_timeout: None,
             seek_scale: 1.0,
+            is_vbr_mpeg: true,
             live_icy_metadata,
             live_codec: None,
             leading_trim: LeadingTrim::Off,
@@ -1435,11 +1680,14 @@ impl AudioDecoder {
         // A requested transcode's answer small enough to be headers alone
         // (the Ogg Navidrome sends for an offset past the song's end).
         let mut tiny_answer = false;
+        let mut prefix_capture: Option<PrefixCapture> = None;
+        self.is_vbr_mpeg = true;
         let (mss, hint_from_data) = if self.opens_as_requested_transcode() {
             let opened = self.open_requested_transcode().await?;
             radio_recv_timeout = opened.recv_timeout;
             header_duration_ms = opened.header_duration_ms;
             tiny_answer = opened.tiny;
+            prefix_capture = opened.prefix_capture;
             (opened.mss, opened.hint)
         } else if crate::utils::server_url::has_http_scheme(&self.url) {
             // HTTP stream - use Range requests for instant playback
@@ -1635,7 +1883,8 @@ impl AudioDecoder {
                 self.delivery = StreamDelivery::Sized;
                 self.byte_len = Some(len);
 
-                let media_source: Box<dyn MediaSource> = Box::new(reader);
+                let (media_source, capture) = PrefixCapturingSource::wrap(Box::new(reader));
+                prefix_capture = Some(capture);
                 MediaSourceStream::new(media_source, Default::default())
             } else {
                 // No length. A station is a live stream. A queue song is still
@@ -1683,7 +1932,8 @@ impl AudioDecoder {
                 )
             })?;
             let byte_len = file.metadata().map(|metadata| metadata.len()).ok();
-            let media_source: Box<dyn MediaSource> = Box::new(file);
+            let (media_source, capture) = PrefixCapturingSource::wrap(Box::new(file));
+            prefix_capture = Some(capture);
             let mss = MediaSourceStream::new(media_source, Default::default());
             self.delivery = StreamDelivery::Sized;
             self.byte_len = byte_len;
@@ -1745,6 +1995,23 @@ impl AudioDecoder {
         };
         if let Some(recv_timeout) = &radio_recv_timeout {
             recv_timeout.set(READ_RECV_TIMEOUT);
+        }
+        if let Some(capture) = prefix_capture {
+            let prefix_bytes = capture.take_and_stop();
+            if [FORMAT_ID_MP1, FORMAT_ID_MP2, FORMAT_ID_MP3]
+                .contains(&format_reader.format_info().format)
+            {
+                self.is_vbr_mpeg = detect_mp3_vbr(&prefix_bytes);
+                debug!(
+                    "🔍 [DECODER] MPEG bitrate classification: {} ({} prefix bytes)",
+                    if self.is_vbr_mpeg {
+                        "VBR (Accurate seek)"
+                    } else {
+                        "CBR (Coarse seek)"
+                    },
+                    prefix_bytes.len()
+                );
+            }
         }
         trace!(
             " [DECODER] Format probe + decoder construction successful (took {:?})",
@@ -2057,13 +2324,14 @@ impl AudioDecoder {
                 };
                 let reader = RangeHttpReader::with_first_chunk(reader_url, total, first_chunk);
                 self.range_url = Some(reader.url_handle());
-                let media_source: Box<dyn MediaSource> = Box::new(reader);
+                let (media_source, capture) = PrefixCapturingSource::wrap(Box::new(reader));
                 Ok(OpenedStream {
                     mss: MediaSourceStream::new(media_source, Default::default()),
                     hint: content_type_hint.or_else(|| Self::extract_format_hint(&self.url)),
                     recv_timeout: None,
                     header_duration_ms,
                     tiny,
+                    prefix_capture: Some(capture),
                 })
             }
             TranscodeAnswer::Stream => {
@@ -2115,6 +2383,7 @@ impl AudioDecoder {
                     recv_timeout: Some(recv_timeout),
                     header_duration_ms,
                     tiny,
+                    prefix_capture: None,
                 })
             }
         }
@@ -2508,7 +2777,7 @@ impl AudioDecoder {
             return false;
         };
 
-        let mode = seek_mode_for(format_reader.format_info().format);
+        let mode = seek_mode_for(format_reader.format_info().format, self.is_vbr_mpeg);
         let to = |ms: u64| SeekTo::Time {
             time: Time::from_millis_u64(ms),
             track_id: Some(track_id),
@@ -4835,6 +5104,59 @@ pub(crate) mod tests {
             onset_ms.abs_diff(1_000) <= 10,
             "the 3.0 s onset played {onset_ms} ms after a seek to 2.0 s (expected 1000 ms)"
         );
+    }
+
+    fn make_mpeg1_l3_frame(bitrate_idx: u8, tag: Option<&[u8; 4]>) -> Vec<u8> {
+        // MPEG1 (11), Layer III (01), no CRC (1) -> 0xFF 0xFB
+        // bitrate_idx << 4 | sample_rate_idx=0 (44.1kHz) | padding=0 | private=0
+        let b2 = (bitrate_idx << 4) & 0xF0;
+        let header = [0xFF, 0xFB, b2, 0x00];
+        let (_, size) = parse_mpeg_frame_header(&header, 0).expect("valid synthetic header");
+        let mut frame = vec![0u8; size];
+        frame[..4].copy_from_slice(&header);
+        if let Some(tag) = tag {
+            frame[36..40].copy_from_slice(tag);
+        }
+        frame
+    }
+
+    #[test]
+    fn detect_mp3_vbr_distinguishes_cbr_vbr_and_tags() {
+        // 16 CBR 320 kbps frames (bitrate_idx = 14)
+        let mut cbr = Vec::new();
+        for _ in 0..16 {
+            cbr.extend_from_slice(&make_mpeg1_l3_frame(14, None));
+        }
+        assert!(!detect_mp3_vbr(&cbr));
+        assert_eq!(seek_mode_for(FORMAT_ID_MP3, false), SeekMode::Coarse);
+
+        // CBR with leading ID3v2 header (size = 16 bytes)
+        let mut cbr_with_id3 = vec![b'I', b'D', b'3', 3, 0, 0, 0, 0, 0, 16];
+        cbr_with_id3.extend_from_slice(&[0u8; 16]);
+        cbr_with_id3.extend_from_slice(&cbr);
+        assert!(!detect_mp3_vbr(&cbr_with_id3));
+
+        // LAME Info tag -> explicit CBR
+        let info_frame = make_mpeg1_l3_frame(14, Some(b"Info"));
+        assert!(!detect_mp3_vbr(&info_frame));
+
+        // Xing / VBRI tag -> explicit VBR
+        let xing_frame = make_mpeg1_l3_frame(14, Some(b"Xing"));
+        assert!(detect_mp3_vbr(&xing_frame));
+        let vbri_frame = make_mpeg1_l3_frame(14, Some(b"VBRI"));
+        assert!(detect_mp3_vbr(&vbri_frame));
+        assert_eq!(seek_mode_for(FORMAT_ID_MP3, true), SeekMode::Accurate);
+
+        // Raw VBR without Xing tag (varying bitrates across frames)
+        let mut raw_vbr = Vec::new();
+        for idx in [9, 10, 12, 14, 9, 11, 14, 10, 12, 14] {
+            raw_vbr.extend_from_slice(&make_mpeg1_l3_frame(idx, None));
+        }
+        assert!(detect_mp3_vbr(&raw_vbr));
+
+        // Empty / too-short buffer -> conservative VBR fallback
+        assert!(detect_mp3_vbr(&[]));
+        assert!(detect_mp3_vbr(&make_mpeg1_l3_frame(14, None)));
     }
 
     /// The preroll converts the track's time base into decoded frames: an MP4

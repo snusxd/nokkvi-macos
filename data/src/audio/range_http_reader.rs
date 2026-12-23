@@ -24,7 +24,7 @@
 //! park the worker.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::{Read, Seek, SeekFrom},
     sync::{
         Arc,
@@ -40,9 +40,10 @@ use tokio_util::sync::CancellationToken;
 
 /// The reader's chunk: 256 KB, fetched with one Range request each.
 pub(super) const CHUNK_SIZE: u64 = 256 * 1024;
-/// Maximum chunks to keep in cache (~4MB total).
-/// Larger cache reduces re-fetches during sequential playback and decoder backtracks.
-const MAX_CACHED_CHUNKS: usize = 16;
+/// Maximum chunks to keep in cache (~32MB total, lazily allocated per
+/// fetched chunk) so whole MP3s and large FLAC windows stay resident in RAM
+/// and backward/repeated seeks are cache hits.
+const MAX_CACHED_CHUNKS: usize = 128;
 /// Chunks the background task keeps resident ahead of the read cursor.
 const PREFETCH_WINDOW_CHUNKS: usize = 5;
 /// Low watermark for batch-refilling the window. The task lets the resident-ahead
@@ -75,22 +76,57 @@ const MAX_RETRIES: u32 = 5;
 /// lock and copy the bytes *without* holding it — a concurrent insert/evict can
 /// never free bytes mid-copy. Note: NOT single-writer — both the read-path
 /// miss-fallback and the prefetch task insert here; the `Mutex` serializes them.
+///
+/// `in_flight` tracks chunk indices currently being fetched by either path so
+/// the other path skips them instead of issuing a duplicate GET. It is owned by
+/// the same `Mutex` (never held across an `.await`) so a sync read-path wait on
+/// an in-flight chunk can never deadlock with the async prefetch task.
 struct ChunkStore {
     chunks: HashMap<u64, Arc<Vec<u8>>>,
     /// LRU order: oldest at front, newest at back.
     chunk_order: VecDeque<u64>,
+    /// Bound for LRU eviction (`MAX_CACHED_CHUNKS` by default; tests use less).
+    capacity: usize,
+    /// Chunk indices a fetch (read-path or prefetch) is currently working on.
+    in_flight: HashSet<u64>,
 }
 
 impl ChunkStore {
     fn new() -> Self {
+        Self::with_capacity(MAX_CACHED_CHUNKS)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
         Self {
             chunks: HashMap::new(),
             chunk_order: VecDeque::new(),
+            capacity,
+            in_flight: HashSet::new(),
         }
     }
 
     fn contains(&self, idx: u64) -> bool {
         self.chunks.contains_key(&idx)
+    }
+
+    fn is_in_flight(&self, idx: u64) -> bool {
+        self.in_flight.contains(&idx)
+    }
+
+    /// Claim `idx` as being fetched. Returns `true` when this caller is the
+    /// first to claim it (chunk not cached and not already claimed); `false`
+    /// means the chunk is already cached or another fetch owns it — the caller
+    /// should skip rather than issue a duplicate GET.
+    fn try_mark_in_flight(&mut self, idx: u64) -> bool {
+        if self.chunks.contains_key(&idx) || self.in_flight.contains(&idx) {
+            return false;
+        }
+        self.in_flight.insert(idx);
+        true
+    }
+
+    fn unmark_in_flight(&mut self, idx: u64) {
+        self.in_flight.remove(&idx);
     }
 
     /// Fetch a chunk handle, bumping it to most-recently-used.
@@ -105,10 +141,11 @@ impl ChunkStore {
     /// re-insert of an existing index (read-path + prefetch racing on the same
     /// chunk) can never push a duplicate and desync the eviction count.
     /// Callers re-check `contains` after re-acquiring the lock, so an insert of
-    /// an already-present index is not expected in practice.
+    /// an already-present index is not expected in practice. Inserting clears
+    /// any in-flight claim for the index: a resident chunk is never re-fetched.
     fn insert(&mut self, idx: u64, bytes: Arc<Vec<u8>>) {
         self.chunk_order.retain(|&i| i != idx);
-        while self.chunks.len() >= MAX_CACHED_CHUNKS {
+        while self.chunks.len() >= self.capacity {
             match self.chunk_order.pop_front() {
                 Some(oldest) => {
                     self.chunks.remove(&oldest);
@@ -118,6 +155,35 @@ impl ChunkStore {
         }
         self.chunks.insert(idx, bytes);
         self.chunk_order.push_back(idx);
+        self.in_flight.remove(&idx);
+    }
+}
+
+/// RAII claim on a chunk's in-flight slot: dropped when the fetch completes,
+/// errors, or is cancelled, so the other path never waits on a fetch that
+/// finished. Only removes the claim if this caller actually claimed it (a
+/// chunk already cached when claimed is released cleanly either way).
+struct InFlightGuard {
+    store: Arc<Mutex<ChunkStore>>,
+    idx: u64,
+    claimed: bool,
+}
+
+impl InFlightGuard {
+    fn new(store: Arc<Mutex<ChunkStore>>, idx: u64, claimed: bool) -> Self {
+        Self {
+            store,
+            idx,
+            claimed,
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.claimed {
+            self.store.lock().unmark_in_flight(self.idx);
+        }
     }
 }
 
@@ -273,6 +339,11 @@ pub(super) struct RangeHttpReader {
     read_cursor: Arc<AtomicU64>,
     /// Cancels the prefetch task on `Drop`.
     cancel: CancellationToken,
+    /// Wakes the prefetch task the instant the read cursor moves (a seek), so
+    /// it refills the window in 0ms instead of polling up to
+    /// `PREFETCH_IDLE_POLL_MS`. Shared with the prefetch task; `notify_one`
+    /// fires from `Seek::seek` (which never spawns the task).
+    cursor_notify: Arc<tokio::sync::Notify>,
     /// Background prefetch task, spawned lazily on the first forward-sequential read.
     prefetch: Option<JoinHandle<()>>,
     /// Chunk index of the previous read, to detect forward-sequential progress
@@ -293,6 +364,7 @@ impl RangeHttpReader {
             store: Arc::new(Mutex::new(ChunkStore::new())),
             read_cursor: Arc::new(AtomicU64::new(0)),
             cancel: CancellationToken::new(),
+            cursor_notify: Arc::new(tokio::sync::Notify::new()),
             prefetch: None,
             last_chunk_index: None,
         }
@@ -371,9 +443,29 @@ impl RangeHttpReader {
     /// pre-read-ahead path. Retries transient failures, recreating the client to
     /// force a fresh connection. The network fetch happens with the store lock
     /// released.
+    ///
+    /// If the prefetch task is already fetching `chunk_idx` (it is in-flight),
+    /// wait briefly for it to land instead of issuing a duplicate GET; the wait
+    /// is bounded so a stalled prefetch can never deadlock or block the read
+    /// path — past the wait this path fetches the chunk itself.
     fn ensure_chunk(&mut self, chunk_idx: u64) -> std::io::Result<()> {
         if self.store.lock().get(chunk_idx).is_some() {
             return Ok(()); // cache hit (LRU bumped)
+        }
+
+        // The prefetch task may already own this chunk: wait briefly for it to
+        // land (bounded) rather than firing a duplicate GET at the server.
+        for _ in 0..50 {
+            if self.store.lock().get(chunk_idx).is_some() {
+                return Ok(());
+            }
+            if !self.store.lock().is_in_flight(chunk_idx) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if self.store.lock().get(chunk_idx).is_some() {
+            return Ok(());
         }
 
         let fetch_start = chunk_idx * CHUNK_SIZE;
@@ -382,6 +474,11 @@ impl RangeHttpReader {
         if fetch_start >= self.content_length {
             return Ok(()); // Beyond EOF
         }
+
+        // Claim the in-flight slot so the prefetch task skips this chunk while
+        // this path fetches it. Released on completion/error/return via the guard.
+        let claimed = self.store.lock().try_mark_in_flight(chunk_idx);
+        let _in_flight = InFlightGuard::new(self.store.clone(), chunk_idx, claimed);
 
         let range_header = format!("bytes={}-{}", fetch_start, fetch_end - 1);
         let mut last_error = None;
@@ -531,6 +628,7 @@ impl RangeHttpReader {
         let store = Arc::clone(&self.store);
         let read_cursor = Arc::clone(&self.read_cursor);
         let cancel = self.cancel.clone();
+        let cursor_notify = self.cursor_notify.clone();
 
         tracing::debug!("📥 [HTTP] Spawning background read-ahead prefetch task");
         self.prefetch = Some(tokio::spawn(prefetch_loop(
@@ -539,6 +637,7 @@ impl RangeHttpReader {
             store,
             read_cursor,
             cancel,
+            cursor_notify,
         )));
     }
 
@@ -624,6 +723,7 @@ async fn prefetch_loop(
     store: Arc<Mutex<ChunkStore>>,
     read_cursor: Arc<AtomicU64>,
     cancel: CancellationToken,
+    cursor_notify: Arc<tokio::sync::Notify>,
 ) {
     let client = match reqwest::Client::builder()
         .user_agent(crate::USER_AGENT)
@@ -662,51 +762,69 @@ async fn prefetch_loop(
 
         if !refilling || missing.is_empty() {
             // Not below the low mark yet (or already full / at EOF): idle until
-            // the cursor advances. Without this the idle gapless-prep decoder
-            // would pin a CPU core.
+            // the cursor advances (a seek fires `cursor_notify`) or the task is
+            // cancelled. Without this the idle gapless-prep decoder would pin a
+            // CPU core; with `cursor_notify` a seek wakes the refill in 0ms
+            // instead of polling up to `PREFETCH_IDLE_POLL_MS`.
             tokio::select! {
+                _ = cursor_notify.notified() => {}
                 _ = cancel.cancelled() => return,
                 _ = tokio::time::sleep(Duration::from_millis(PREFETCH_IDLE_POLL_MS)) => {}
             }
             continue;
         }
 
-        for idx in missing {
-            if cancel.is_cancelled() {
-                return;
-            }
-            // Re-check under the lock: the cursor may have moved or the read-path
-            // may have filled this chunk while we were deciding.
-            if store.lock().contains(idx) {
-                continue;
-            }
-
-            let chunk_url = url.get();
-            let fetched = tokio::select! {
-                _ = cancel.cancelled() => return,
-                bytes = fetch_chunk_async(&client, &chunk_url, idx, content_length) => bytes,
-            };
-
-            match fetched {
-                Some(bytes) if !bytes.is_empty() => {
+        // Fetch the missing window chunks CONCURRENTLY (the window is at most
+        // `PREFETCH_WINDOW_CHUNKS` = 5). Each future re-checks the store under
+        // the lock and skips chunks already cached or already in-flight (the
+        // read path claims in-flight slots too), so the two paths never issue
+        // duplicate GETs for the same chunk.
+        let results: Vec<bool> = futures::future::join_all(missing.into_iter().map(|idx| {
+            let store = Arc::clone(&store);
+            let client = client.clone();
+            let url = url.clone();
+            let cancel = cancel.clone();
+            async move {
+                // Re-check under the lock: the cursor may have moved, the
+                // read-path may have filled this chunk, or it may already be
+                // in-flight. Skip rather than duplicate.
+                {
                     let mut store = store.lock();
-                    if !store.contains(idx) {
-                        store.insert(idx, Arc::new(bytes));
+                    if store.contains(idx) || store.is_in_flight(idx) {
+                        return store.contains(idx);
                     }
-                    tracing::trace!(
-                        "📥 [HTTP] Prefetched chunk {idx} ({} bytes)",
-                        store.chunks.len()
-                    );
-                }
-                _ => {
-                    // Failed / empty: back off briefly and re-evaluate from the
-                    // (possibly advanced) cursor rather than hammering.
-                    tokio::select! {
-                        _ = cancel.cancelled() => return,
-                        _ = tokio::time::sleep(Duration::from_millis(PREFETCH_IDLE_POLL_MS)) => {}
+                    if !store.try_mark_in_flight(idx) {
+                        return store.contains(idx);
                     }
-                    break;
                 }
+                // Released on completion/error/cancel via the guard.
+                let _in_flight = InFlightGuard::new(store.clone(), idx, true);
+
+                let chunk_url = url.get();
+                let fetched = tokio::select! {
+                    _ = cancel.cancelled() => None,
+                    bytes = fetch_chunk_async(&client, &chunk_url, idx, content_length) => bytes,
+                };
+                match fetched {
+                    Some(bytes) if !bytes.is_empty() => {
+                        let mut store = store.lock();
+                        if !store.contains(idx) {
+                            store.insert(idx, Arc::new(bytes));
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            }
+        }))
+        .await;
+
+        // If any fetch failed/empty, back off briefly and re-evaluate from the
+        // (possibly advanced) cursor rather than hammering.
+        if !results.iter().all(|&ok| ok) {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_millis(PREFETCH_IDLE_POLL_MS)) => {}
             }
         }
     }
@@ -782,22 +900,21 @@ impl Seek for RangeHttpReader {
         self.position = new_pos.min(self.content_length);
         // Re-anchor the prefetch task's window forward from the seek target.
         self.read_cursor.store(self.position, Ordering::Relaxed);
+        // Wake the prefetch task in 0ms so it refills the window ahead of the
+        // seek target concurrently. Does NOT spawn/respawn the task — only the
+        // cursor moves (see `seek_publishes_cursor_without_spawning`).
+        self.cursor_notify.notify_one();
 
         // PREFETCH: When seeking to a new position, synchronously prefetch the
-        // chunk at that position and the next. This is critical for the FLAC
-        // demuxer's binary-search resync, which reads forward from the seek
-        // position. (We do NOT spawn/respawn the background task here — only the
-        // cursor moves.)
-        // Best-effort: a chunk that fails here is fetched again by the read
-        // that needs it, which reports the error.
+        // chunk at that position so the FLAC demuxer's binary-search resync,
+        // which reads forward from the seek position, has the target chunk
+        // resident. The woken concurrent prefetcher fetches
+        // `target_chunk + 1 ..` in parallel, so this path does NOT block on a
+        // second sequential HTTP RTT. Best-effort: a chunk that fails here is
+        // fetched again by the read that needs it, which reports the error.
         let target_chunk = Self::chunk_index(self.position);
         if let Err(e) = self.ensure_chunk(target_chunk) {
             tracing::debug!("seek prefetch of chunk {target_chunk} failed: {e}");
-        }
-        if (target_chunk + 1) * CHUNK_SIZE < self.content_length
-            && let Err(e) = self.ensure_chunk(target_chunk + 1)
-        {
-            tracing::debug!("seek prefetch of chunk {} failed: {e}", target_chunk + 1);
         }
 
         Ok(self.position)
@@ -1053,18 +1170,87 @@ mod tests {
 
     #[test]
     fn chunk_store_get_bumps_lru_and_inserts_evict_oldest() {
-        let mut store = ChunkStore::new();
-        for idx in 0..(MAX_CACHED_CHUNKS as u64) {
+        // A small capacity keeps the test fast while still exercising eviction;
+        // the production default (`MAX_CACHED_CHUNKS`) is 128 (asserted below).
+        let mut store = ChunkStore::with_capacity(16);
+        for idx in 0..16 {
             store.insert(idx, arc(&[idx as u8]));
         }
-        assert_eq!(store.chunks.len(), MAX_CACHED_CHUNKS);
+        assert_eq!(store.chunks.len(), 16);
         // Touch chunk 0 so it is most-recently-used; chunk 1 becomes oldest.
         assert!(store.get(0).is_some());
         // Insert a new chunk: must evict the oldest (1), keep 0.
-        store.insert(MAX_CACHED_CHUNKS as u64, arc(&[42]));
-        assert_eq!(store.chunks.len(), MAX_CACHED_CHUNKS);
+        store.insert(16, arc(&[42]));
+        assert_eq!(store.chunks.len(), 16);
         assert!(store.contains(0), "recently-touched chunk must survive");
         assert!(!store.contains(1), "oldest chunk must be evicted");
+    }
+
+    #[test]
+    fn chunk_store_default_capacity_is_128() {
+        // The whole-file / large-FLAC-window resident cache bound.
+        assert_eq!(MAX_CACHED_CHUNKS, 128);
+        let mut store = ChunkStore::new();
+        // 128 chunks fit without eviction; the 129th evicts the oldest.
+        for idx in 0..128 {
+            store.insert(idx, arc(&[idx as u8]));
+        }
+        assert_eq!(store.chunks.len(), 128);
+        store.insert(128, arc(&[42]));
+        assert_eq!(store.chunks.len(), 128);
+        assert!(
+            !store.contains(0),
+            "oldest of the default-capacity store must be evicted"
+        );
+        assert!(store.contains(128));
+    }
+
+    #[test]
+    fn chunk_store_in_flight_dedup_skips_duplicate_fetches() {
+        let mut store = ChunkStore::with_capacity(16);
+        // Chunk 3 is neither cached nor in-flight: first caller claims it.
+        assert!(store.try_mark_in_flight(3));
+        assert!(store.is_in_flight(3));
+        // A second caller (the other path) sees the claim and must skip.
+        assert!(!store.try_mark_in_flight(3));
+        // Once cached, `contains` wins over `in_flight` (a cached chunk is never re-fetched).
+        store.insert(3, arc(&[3]));
+        assert!(!store.try_mark_in_flight(3));
+        assert!(!store.is_in_flight(3));
+        // `unmark_in_flight` (via the guard's drop) releases the claim cleanly.
+        store.unmark_in_flight(3);
+        assert!(!store.is_in_flight(3));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn seek_notifies_cursor_without_spawning() {
+        let mut reader =
+            RangeHttpReader::new("http://127.0.0.1:1/dead".to_string(), CHUNK_SIZE * 10);
+        // Pre-cache the seek-target chunk so the synchronous seek prefetch is a
+        // no-op (no network). Seek to the start of chunk 3.
+        reader.store.lock().insert(3, arc(&[0; 16]));
+
+        // A waiter on `cursor_notify` must be woken by the seek — the prefetch
+        // task idles on `notified()` and a seek must wake it in 0ms.
+        let notify = reader.cursor_notify.clone();
+        let waiter = tokio::spawn(async move {
+            notify.notified().await;
+            true
+        });
+
+        let pos = reader.seek(SeekFrom::Start(CHUNK_SIZE * 3)).expect("seek");
+        assert_eq!(pos, CHUNK_SIZE * 3);
+        assert_eq!(reader.read_cursor.load(Ordering::Relaxed), CHUNK_SIZE * 3);
+        assert!(
+            reader.prefetch.is_none(),
+            "seek must never spawn the prefetch task"
+        );
+
+        let result = tokio::time::timeout(Duration::from_millis(100), waiter)
+            .await
+            .expect("seek must wake cursor_notify listeners promptly")
+            .expect("waiter task must join cleanly");
+        assert!(result, "the waiter must have been woken by the seek");
     }
 
     #[test]

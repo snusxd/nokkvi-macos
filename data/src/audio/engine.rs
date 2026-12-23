@@ -3666,11 +3666,15 @@ impl CustomAudioEngine {
 
         self.decode_loop.supersede();
 
-        // Give the decoding loop time to notice the flag and release the lock
-        trace!("🔍 [SEEK] Waiting for decoding loop to release lock");
-        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+        // Wake any parked decode loop (e.g. waiting on WRITE_RETRY_WAIT) so it
+        // re-checks its generation and exits promptly; `decoder.lock()` below
+        // already waits if the loop is mid-decode, so no blind sleep is needed.
+        if let Some(renderer) = self.renderer.try_lock() {
+            renderer.consumed_notify().notify_one();
+        }
 
-        // NOW we can safely acquire the lock for the init check
+        // Acquire the decoder lock for the init check; this naturally waits if
+        // the old decode loop is still inside a decode section.
         let decoder_initialized = {
             trace!("🔍 [SEEK] Acquiring decoder lock for init check...");
             let lock_start = std::time::Instant::now();
@@ -3722,13 +3726,7 @@ impl CustomAudioEngine {
         // for the blocking HTTP I/O (RangeHttpReader uses reqwest::blocking).
         // This matches the proven pattern in play() and the decode loop.
         trace!("🔍 [SEEK] Acquiring decoder lock...");
-        let lock_start = std::time::Instant::now();
         let mut decoder = self.decoder.lock().await;
-        trace!(
-            "🔍 [SEEK] Decoder lock acquired in {:?}",
-            lock_start.elapsed()
-        );
-
         let blocking_start = std::time::Instant::now();
         let seek_result = tokio::task::block_in_place(|| {
             trace!("🔍 [SEEK] Calling decoder.seek({})", pos);
