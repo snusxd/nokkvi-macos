@@ -86,3 +86,4 @@ Filing a bug? See [debug logging](CONTRIBUTING.md#debug-logging). On macOS, the 
 - **[OjoDrop](https://github.com/sho-run/ojodrop)** and **[Butterchurn](https://github.com/jberg/butterchurn)**: MilkDrop mode runs OjoDrop's Rust engine on presets from Butterchurn's converted pack.
 - **[StepMania](https://github.com/stepmania/stepmania)**: Inspired the MusicWheel-style slot list and the roulette wheel.
 - **Vim**: Inspired the color schemes and keyboard-first approach.
+- **[Radiant Lyrics](https://github.com/meowarex/TidaLuna-Plugins/tree/main/plugins/radiant-lyrics-luna)**: Inspired the Theater Mode layout and transitions.
