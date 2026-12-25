@@ -15,9 +15,13 @@ use nokkvi_data::{
     utils::{formatters, noun::Noun},
 };
 
-use super::{super::expansion::SlotListEntry, AlbumsMessage, AlbumsPage, AlbumsViewData};
+use super::{
+    super::{ToolbarData, expansion::SlotListEntry},
+    AlbumsMessage, AlbumsPage, AlbumsViewData,
+};
 use crate::widgets::{
     self,
+    checkbox_dropdown::HeaderMenu,
     context_menu::LibraryContextEntry,
     view_header::{HeaderButton, SortMode, ViewHeaderConfig},
 };
@@ -35,34 +39,38 @@ impl AlbumsPage {
         crate::widgets::context_menu::song_entries_with_folder()
     }
 
-    /// Build the view
-    pub fn view<'a>(&'a self, data: AlbumsViewData<'a>) -> Element<'a, AlbumsMessage> {
-        let column_dropdown: Element<'a, AlbumsMessage> =
-            crate::widgets::checkbox_dropdown::view_columns_dropdown(
-                crate::View::Albums,
-                self.column_visibility.dropdown_entries(),
-                AlbumsMessage::ToggleColumnVisible,
-                AlbumsMessage::SetOpenMenu,
-                data.overlay.column_dropdown_open,
-                data.overlay.column_dropdown_trigger_bounds,
-            )
-            .boxed();
+    /// The view's toolbar, drawn by [`Self::view`] in its header's place.
+    pub(crate) fn toolbar<'a>(&'a self, data: &ToolbarData) -> Element<'a, AlbumsMessage> {
+        widgets::view_header::view_header(self.toolbar_config(data))
+    }
+
+    /// What the view's toolbar ([`Self::toolbar`]) is built from: its sort,
+    /// buttons, search and count, which the state side also reads (whether a
+    /// line folds them, `Nokkvi::line_tools_folded`).
+    pub(crate) fn toolbar_config<'a>(
+        &'a self,
+        data: &ToolbarData,
+    ) -> ViewHeaderConfig<'a, crate::widgets::view_header::SortMode, AlbumsMessage> {
+        let columns = HeaderMenu::view_columns(
+            crate::View::Albums,
+            self.column_visibility.dropdown_entries(),
+            AlbumsMessage::ToggleColumnVisible,
+            AlbumsMessage::SetOpenMenu,
+            data.columns_at,
+        );
 
         // Auto-hide toolbar: collapse to a hairline when enabled and not
         // currently revealed (hover / active search / hotkey window).
         let autohide = crate::theme::is_autohide_toolbar();
-        // The collapse state (an open columns menu holds the header expanded)
-        // rides in the shared chrome inputs, so the render and
-        // `resync_slot_counts` read one derivation.
-        let toolbar_collapsed = data.chrome.toolbar_collapsed;
 
-        let header = widgets::view_header::view_header(ViewHeaderConfig {
+        ViewHeaderConfig {
+            room: data.room,
             current_view: self.common.current_sort_mode,
             view_options: crate::views::sort_api::sort_modes_for_view(crate::View::Albums),
             sort_ascending: self.common.sort_ascending,
             search_query: &self.common.search_query,
-            filtered_count: data.albums.len(),
-            total_count: data.total_album_count,
+            filtered_count: data.shown,
+            total_count: data.total,
             item_type: Noun::ALBUM,
             search_input_id: crate::views::ALBUMS_SEARCH_ID,
             on_view_selected: Box::new(AlbumsMessage::SortModeSelected),
@@ -89,7 +97,7 @@ impl AlbumsPage {
                         crate::widgets::SlotListPageMessage::CenterOnPlaying,
                     )));
                 }
-                btns.push(HeaderButton::Trailing(column_dropdown));
+                btns.push(HeaderButton::Menu(columns));
                 btns
             },
             // Roulette lives on the main pane only — browsing-panel
@@ -100,7 +108,6 @@ impl AlbumsPage {
             } else {
                 Some(AlbumsMessage::Roulette)
             },
-            collapsed: toolbar_collapsed,
             on_hover_enter: autohide.then_some({
                 AlbumsMessage::SlotList(crate::widgets::SlotListPageMessage::ToolbarHoverEnter)
             }),
@@ -114,10 +121,29 @@ impl AlbumsPage {
                 crate::widgets::SlotListPageMessage::ToolbarDropdownToggled(false),
             )),
             sort_placeholder: None,
-            total_duration_secs: {
-                let secs: f64 = data.albums.iter().filter_map(|a| a.duration).sum();
-                (secs > 0.0).then_some(secs as u64)
-            },
+            more: Some(crate::widgets::view_header::MoreMenu::of(
+                crate::View::Albums,
+                AlbumsMessage::SetOpenMenu,
+                data.more_at,
+            )),
+            library_picker: data
+                .library_picker
+                .map(|picker| picker.opening(AlbumsMessage::SetOpenMenu)),
+            total_duration_secs: data.duration_secs,
+        }
+    }
+
+    /// Build the view
+    ///
+    /// `toolbar` is `None` while something outside the page draws it
+    /// (`header_on_line` in its chrome): the header's slot is then empty.
+    pub fn view<'a>(
+        &'a self,
+        data: AlbumsViewData<'a>,
+        toolbar: Option<ToolbarData>,
+    ) -> Element<'a, AlbumsMessage> {
+        let header = toolbar.map_or_else(widgets::view_header::header_left_out, |data| {
+            self.toolbar(&data)
         });
 
         // Compose with the tri-state "select all" header bar when the
@@ -202,7 +228,7 @@ impl AlbumsPage {
                         },
                         current_sort_mode,
                         data.stable_viewport,
-                        data.overlay.open_menu,
+                        data.open_menu,
                     );
                     crate::widgets::slot_list::wrap_with_select_column_for(
                         select_header_visible,
@@ -220,7 +246,7 @@ impl AlbumsPage {
                         &ctx,
                         &sub_index_label,
                         data.stable_viewport,
-                        data.overlay.open_menu,
+                        data.open_menu,
                     );
                     crate::widgets::slot_list::wrap_with_select_column_for(
                         select_header_visible,
@@ -242,7 +268,7 @@ impl AlbumsPage {
             let (menu_open, menu_position, on_menu_change) =
                 crate::widgets::context_menu::artwork_panel_open_state(
                     crate::View::Albums,
-                    data.overlay.open_menu,
+                    data.open_menu,
                     AlbumsMessage::SetOpenMenu,
                 );
             self.artwork_panel(

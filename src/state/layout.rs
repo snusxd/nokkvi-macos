@@ -348,6 +348,13 @@ pub(crate) struct LayoutState {
     /// what follows from it (`Nokkvi::sync_nav_host`): the edge that closes
     /// the player bar's own app menu and refolds its modes.
     pub nav_drawn: bool,
+    /// Whether the top bar was the line it shares with a list's toolbar when
+    /// this app last said so (One Strip: `theme::nav_on_line`,
+    /// `Nokkvi::sync_nav_line`). The same kind of record.
+    pub nav_on_line: bool,
+    /// Where the toolbar of the keyboard's view was drawn when the last
+    /// message ended (`Nokkvi::refocus_moved_search`).
+    pub toolbar_spot: Option<crate::update::nav_line::ToolbarSpot>,
     /// Whether the main view is up over the panes of a layout that has no
     /// main pane: a nav tab opened a view that has no pane of its own, and
     /// it fills the content area until the tab is pressed again, Escape, or
@@ -418,6 +425,8 @@ impl Default for LayoutState {
             seek_drawn: false,
             bar_lifted: false,
             nav_drawn: false,
+            nav_on_line: false,
+            toolbar_spot: None,
             main_zoomed: false,
             auto: AutoLayout::default(),
             now_playing_sidebar_width: crate::widgets::now_playing_sidebar::SIDEBAR_WIDTH,
@@ -676,6 +685,30 @@ impl LayoutState {
     /// The tabs of `pane`, when it holds several panels.
     pub(crate) fn tabs(&self, pane: Pane) -> Option<&[PanelKind]> {
         self.stacks.get(&pane).map(Vec::as_slice)
+    }
+
+    /// The panes that show a pinned view with no tabs behind them, with that
+    /// view: the panes that could take the main pane's role
+    /// (`main_pane_heir`) and that the nav tabs could reach without one
+    /// (`nav_tabs_pane`).
+    pub(crate) fn lone_view_panes(&self) -> impl Iterator<Item = (Pane, PaneView)> + '_ {
+        self.grid
+            .iter()
+            .filter(|(pane, _)| self.tabs(**pane).is_none())
+            .filter_map(|(pane, kind)| match kind {
+                PanelKind::View(pane_view) => Some((*pane, *pane_view)),
+                PanelKind::Main
+                | PanelKind::NowPlaying
+                | PanelKind::Visualizer
+                | PanelKind::Lyrics
+                | PanelKind::Artwork
+                | PanelKind::TrackInfo
+                | PanelKind::MetadataStrip
+                | PanelKind::SeekBar
+                | PanelKind::PlayerBar
+                | PanelKind::Navigation
+                | PanelKind::Empty => None,
+            })
     }
 
     /// Bring the tab `kind` of `pane` up. Returns whether that changed what

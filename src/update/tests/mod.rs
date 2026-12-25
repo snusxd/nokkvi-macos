@@ -60,6 +60,7 @@ mod playing;
 mod playing_cover;
 #[macro_use]
 mod navigation_macros;
+mod nav_line;
 mod navigation;
 mod notifications;
 mod page_loader;
@@ -89,6 +90,7 @@ mod star_rating;
 mod state;
 mod tab_numbers;
 mod theater;
+mod toolbar;
 mod track_artwork;
 mod trawl_menu;
 mod trawl_modal;

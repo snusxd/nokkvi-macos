@@ -17,6 +17,7 @@ use crate::{
     update::{
         layout::{ChromePlace, PlayingSurface, SideNavPlace},
         modals::ActiveModal,
+        nav_line::NavLine,
     },
     views, widgets,
     widgets::base_slot_list_layout::ArtworkBleed,
@@ -70,6 +71,24 @@ impl From<View> for Option<widgets::NavView> {
     }
 }
 
+/// The navigation's item for `view`: its tab, or Harbour's button.
+fn nav_item_of(view: View) -> Option<widgets::nav_bar::NavItem> {
+    use widgets::nav_bar::NavItem;
+    match view {
+        View::Harbour => Some(NavItem::Harbour),
+        // A tab's view is its tab; Settings and the editor have none.
+        View::Albums
+        | View::Queue
+        | View::Songs
+        | View::Artists
+        | View::Genres
+        | View::Playlists
+        | View::Radios
+        | View::Settings
+        | View::PlaylistEditor => Option::<widgets::NavView>::from(view).map(NavItem::Tab),
+    }
+}
+
 impl From<widgets::NavView> for View {
     fn from(nav: widgets::NavView) -> Self {
         match nav {
@@ -84,37 +103,19 @@ impl From<widgets::NavView> for View {
     }
 }
 
-/// Extract `(is_open, trigger_bounds)` for a view's column-visibility
-/// `checkbox_dropdown` from the root-level open-menu state. Returns the open
-/// flag plus the captured trigger bounds, or `(false, None)` if a different
-/// menu (or none) is open.
-fn column_dropdown_state(
+/// The bounds of the Similar panel's columns button while its menu is open:
+/// it has its own `OpenMenu` variant because it has no matching `View` value.
+fn similar_columns_menu_at(
     open_menu: &Option<crate::app_message::OpenMenu>,
-    view: View,
-) -> (bool, Option<iced::Rectangle>) {
+) -> Option<iced::Rectangle> {
     use crate::app_message::OpenMenu;
     match open_menu {
-        Some(OpenMenu::CheckboxDropdown {
-            view: v,
-            trigger_bounds,
-        }) if *v == view => (true, Some(*trigger_bounds)),
-        _ => (false, None),
+        Some(OpenMenu::CheckboxDropdownSimilar { trigger_bounds }) => Some(*trigger_bounds),
+        _ => None,
     }
 }
 
-/// Sibling of [`column_dropdown_state`] for the Similar view, which uses its
-/// own `OpenMenu` variant because it has no matching `View` enum value.
-fn similar_column_dropdown_state(
-    open_menu: &Option<crate::app_message::OpenMenu>,
-) -> (bool, Option<iced::Rectangle>) {
-    use crate::app_message::OpenMenu;
-    match open_menu {
-        Some(OpenMenu::CheckboxDropdownSimilar { trigger_bounds }) => (true, Some(*trigger_bounds)),
-        _ => (false, None),
-    }
-}
-
-/// Sibling of [`similar_column_dropdown_state`] for the smart-playlist rules
+/// Sibling of [`similar_columns_menu_at`] for the smart-playlist rules
 /// editor's preview/results pane, which uses its own `OpenMenu` variant
 /// because that surface has no matching `View` enum value.
 fn preview_column_dropdown_state(
@@ -127,29 +128,15 @@ fn preview_column_dropdown_state(
     }
 }
 
-/// Sibling of [`column_dropdown_state`] for the Queue view's server-sync action
-/// menu, which uses its own `OpenMenu::QueueSync` variant (queue-only, so no
-/// matching `View` enum value).
-fn queue_sync_menu_state(
+/// The library picker's trigger bounds while its popover is open, whichever
+/// place draws it.
+fn library_selector_bounds(
     open_menu: &Option<crate::app_message::OpenMenu>,
-) -> (bool, Option<iced::Rectangle>) {
+) -> Option<iced::Rectangle> {
     use crate::app_message::OpenMenu;
     match open_menu {
-        Some(OpenMenu::QueueSync { trigger_bounds }) => (true, Some(*trigger_bounds)),
-        _ => (false, None),
-    }
-}
-
-/// Sibling of [`column_dropdown_state`] for the library selector popover.
-/// Called from `navigation_bar` to feed `(is_open, trigger_bounds)` into
-/// the nav-bar trigger; the paired popover overlay reads the same state.
-fn library_selector_state(
-    open_menu: &Option<crate::app_message::OpenMenu>,
-) -> (bool, Option<iced::Rectangle>) {
-    use crate::app_message::OpenMenu;
-    match open_menu {
-        Some(OpenMenu::LibrarySelector { trigger_bounds }) => (true, Some(*trigger_bounds)),
-        _ => (false, None),
+        Some(OpenMenu::LibrarySelector { trigger_bounds, .. }) => Some(*trigger_bounds),
+        _ => None,
     }
 }
 
@@ -198,18 +185,19 @@ fn nav_button_menu_state(
     }
 }
 
-/// Library-filter chrome state aggregated for the nav-bar trigger + popover.
-///
-/// Built by `Nokkvi::library_filter_view_data()`; consumed by both the
-/// top-nav `NavBarViewData` builder and the side-nav `SideNavBarData`
-/// builder so the two share the same library list / counter / popover
-/// state without re-deriving it from `AppService`.
+/// The library picker's state, from `Nokkvi::library_filter_view_data()`: the
+/// trigger reads it on the top bar, the sidebar and the one toolbar that
+/// carries it, and the popover at the root.
 pub(crate) struct LibraryFilterViewData {
     pub count: usize,
     pub active_count: usize,
+    /// `(id, name, song_count, checked)`, by name. `song_count` is `None`
+    /// where the admin-only `/api/library` did not answer (the Subsonic
+    /// `getMusicFolders` fallback): the popover leaves that column blank
+    /// rather than ask for every library's count.
     pub rows: Vec<(i32, String, Option<u32>, bool)>,
-    pub popover_open: bool,
-    pub trigger_bounds: Option<iced::Rectangle>,
+    /// The trigger's bounds while the popover is open.
+    pub open_at: Option<iced::Rectangle>,
 }
 
 /// Convert a `NavBarMessage` into the root `Message` type.
@@ -257,9 +245,6 @@ pub(crate) fn map_nav_bar_message(msg: widgets::NavBarMessage) -> Message {
             open,
             trigger_bounds,
         }),
-        widgets::NavBarMessage::LibraryToggle(id) => {
-            Message::Library(crate::app_message::LibraryMessage::Toggle(id))
-        }
         widgets::NavBarMessage::TogglePrivateMode => {
             Message::Playback(crate::app_message::PlaybackMessage::TogglePrivateMode)
         }
@@ -400,11 +385,9 @@ impl Nokkvi {
     /// renders as checked and the counter reads `{total} / {total}`. Rows
     /// are sorted by name so the popover order stays stable across reloads.
     ///
-    /// Shared between the top-nav `navigation_bar()` and the side-nav's
-    /// `SideNavBarData` builder so a future tweak (different sort order,
-    /// added per-library metadata column, etc.) lands at one site.
     pub(crate) fn library_filter_view_data(&self) -> LibraryFilterViewData {
-        let (count, active_count, rows) = match &self.app_service {
+        let (count, active_count) = self.library_filter_counts();
+        let rows = match &self.app_service {
             Some(svc) => {
                 let active = svc.active_library_ids();
                 let all_checked = active.is_empty();
@@ -417,23 +400,78 @@ impl Nokkvi {
                     })
                     .collect();
                 rows.sort_by(|a, b| a.1.cmp(&b.1));
-                let active_for_display = if all_checked {
-                    rows.len()
-                } else {
-                    active.len()
-                };
-                (svc.library_count(), active_for_display, rows)
+                rows
             }
-            None => (0, 0, Vec::new()),
+            None => Vec::new(),
         };
-        let (open, bounds) = library_selector_state(&self.open_menu);
         LibraryFilterViewData {
             count,
             active_count,
             rows,
-            popover_open: open,
-            trigger_bounds: bounds,
+            open_at: library_selector_bounds(&self.open_menu),
         }
+    }
+
+    /// How many libraries the server has, and how many of them are in force
+    /// (all of them while none is picked): what the picker's trigger shows,
+    /// read without its popover's rows.
+    pub(crate) fn library_filter_counts(&self) -> (usize, usize) {
+        match &self.app_service {
+            Some(svc) => {
+                let count = svc.library_count();
+                let active = svc.active_library_ids().len();
+                (count, if active == 0 { count } else { active })
+            }
+            None => (0, 0),
+        }
+    }
+
+    /// The library picker as `view`'s toolbar draws it; `None` on every
+    /// toolbar but the one that carries it, and on a server with one library.
+    pub(crate) fn library_picker(
+        &self,
+        view: View,
+    ) -> Option<crate::widgets::library_filter_trigger::LibraryPicker> {
+        if self.library_toolbar_view() != Some(view) {
+            return None;
+        }
+        let (count, active_count) = self.library_filter_counts();
+        crate::widgets::library_filter_trigger::LibraryPicker::new(
+            view,
+            count,
+            active_count,
+            library_selector_bounds(&self.open_menu).is_some(),
+        )
+    }
+
+    /// The library picker's popover, for whichever place draws its trigger:
+    /// one layer of the home stack, there or not, that draws only the overlay
+    /// under the trigger's captured bounds.
+    fn library_popover<'a>(&self) -> Element<'a, Message> {
+        use crate::app_message::LibraryMessage;
+
+        let lib = self.library_filter_view_data();
+        let items = lib
+            .rows
+            .into_iter()
+            .map(|(id, name, song_count, checked)| {
+                let count = song_count
+                    .map(widgets::format_count_with_commas)
+                    .unwrap_or_default();
+                (id, name, count, checked)
+            })
+            .collect();
+        widgets::checkbox_dropdown::library_selector_popover(
+            items,
+            lib.active_count,
+            lib.count,
+            |id| Message::Library(LibraryMessage::Toggle(id)),
+            // It only ever asks to close.
+            |_| Message::SetOpenMenu(None),
+            lib.open_at.is_some(),
+            lib.open_at,
+        )
+        .boxed()
     }
 
     /// The currently-playing queue track's cover key
@@ -933,7 +971,7 @@ impl Nokkvi {
     }
 
     /// Custom macOS titlebar carrying a compact centered search field for the
-    /// active searchable view (or a pure draggable strip on Views without
+    /// active searchable view (or a pure draggable strip on views without
     /// header search).
     fn macos_titlebar_element(&self) -> Element<'_, Message> {
         use widgets::{macos_titlebar::TitlebarSearch, slot_list_page::SlotListPageMessage};
@@ -1301,12 +1339,14 @@ impl Nokkvi {
         // breakpoints), so the artwork column beside them runs the window's
         // full height.
         let top_chrome: Option<Element<'_, Message>> = if crate::theme::is_top_nav() {
-            let nav_width = lowered_bar_width
-                .or_else(|| self.chrome_pane_width(Chrome::NavBar))
-                .unwrap_or_else(|| self.window.width - self.now_playing_sidebar_inset());
+            let nav_width = self.nav_bar_width();
+            let line = self.nav_line();
             Some(
                 iced::widget::Column::new()
-                    .push(self.navigation_bar(nav_width))
+                    .push(match line {
+                        NavLine::TwoStrips => self.navigation_bar(nav_width, line),
+                        NavLine::Held | NavLine::Shared(_) => self.one_strip(line, nav_width),
+                    })
                     .extend(build_top_strip(true))
                     .boxed(),
             )
@@ -1477,6 +1517,7 @@ impl Nokkvi {
             Some(place) => self.cover_card_layer(lifted_bar, place),
             None => self.lifted_bar_layer(lifted_bar, lifted_box),
         });
+        let stack = stack.push(self.library_popover());
         // Where a bar carried in the layout editor would land.
         let stack = match self.chrome_drop_highlight() {
             Some(highlight) => stack.push(highlight),
@@ -2589,7 +2630,7 @@ impl Nokkvi {
     /// or its artwork hasn't been cached yet — the strip omits the cover then.
     /// Reuses the Playlists view's `CollageArtworkCache`, so a playlist the
     /// user has browsed already has its cover warm.
-    fn active_playlist_strip_cover(&self) -> Option<&iced::widget::image::Handle> {
+    pub(crate) fn active_playlist_strip_cover(&self) -> Option<&iced::widget::image::Handle> {
         let ctx = self.active_playlist_info.as_ref()?;
         self.artwork
             .playlist
@@ -2669,10 +2710,9 @@ impl Nokkvi {
     //
     // Each library view (Albums, Artists, Songs, Genres) renders twice — once
     // as the main pane and once inside the browsing panel — and the only
-    // differences between the two construction sites are the
-    // `(window_width, window_height, in_browsing_panel, stable_viewport)`
-    // tuple. Folding `column_dropdown_state(...)` into the helper keeps both
-    // branches limited to a one-line call.
+    // differences between the two construction sites are the chrome, which
+    // `library_page_chrome` works out, and `stable_viewport`. What the toolbar
+    // shows is `toolbar_view.rs`'s.
     //
     // Queue is built the same way (`build_queue_view_data`); it derives its
     // pane width itself (`queue_chrome_inputs`), so only `elevated` differs
@@ -2684,12 +2724,9 @@ impl Nokkvi {
     /// and the browsing-panel split-view branch.
     pub(crate) fn build_albums_view_data(
         &self,
-        in_browsing_panel: bool,
         stable_viewport: bool,
         bleed: ArtworkBleed,
     ) -> views::AlbumsViewData<'_> {
-        let (column_dropdown_open, column_dropdown_trigger_bounds) =
-            column_dropdown_state(&self.open_menu, View::Albums);
         let chrome = self.library_page_chrome(LibraryPage::Albums);
         views::AlbumsViewData {
             albums: &self.library.albums,
@@ -2701,16 +2738,10 @@ impl Nokkvi {
             window_height: chrome.pane_height,
             chrome,
             modifiers: self.window.keyboard_modifiers,
-            total_album_count: self.library.counts.albums,
             loading: self.library.albums.shows_loading(),
             stable_viewport,
-            in_browsing_panel,
             bleed,
-            overlay: views::OverlayMenuViewData {
-                column_dropdown_open,
-                column_dropdown_trigger_bounds,
-                open_menu: self.open_menu.as_ref(),
-            },
+            open_menu: self.open_menu.as_ref(),
         }
     }
 
@@ -2718,12 +2749,9 @@ impl Nokkvi {
     /// and the browsing-panel split-view branch.
     pub(crate) fn build_artists_view_data(
         &self,
-        in_browsing_panel: bool,
         stable_viewport: bool,
         bleed: ArtworkBleed,
     ) -> views::ArtistsViewData<'_> {
-        let (column_dropdown_open, column_dropdown_trigger_bounds) =
-            column_dropdown_state(&self.open_menu, View::Artists);
         let chrome = self.library_page_chrome(LibraryPage::Artists);
         views::ArtistsViewData {
             artists: &self.library.artists,
@@ -2738,16 +2766,10 @@ impl Nokkvi {
             window_height: chrome.pane_height,
             chrome,
             modifiers: self.window.keyboard_modifiers,
-            total_artist_count: self.library.counts.artists,
             loading: self.library.artists.shows_loading(),
             stable_viewport,
-            in_browsing_panel,
             bleed,
-            overlay: views::OverlayMenuViewData {
-                column_dropdown_open,
-                column_dropdown_trigger_bounds,
-                open_menu: self.open_menu.as_ref(),
-            },
+            open_menu: self.open_menu.as_ref(),
         }
     }
 
@@ -2755,12 +2777,9 @@ impl Nokkvi {
     /// and the browsing-panel split-view branch.
     pub(crate) fn build_songs_view_data(
         &self,
-        in_browsing_panel: bool,
         stable_viewport: bool,
         bleed: ArtworkBleed,
     ) -> views::SongsViewData<'_> {
-        let (column_dropdown_open, column_dropdown_trigger_bounds) =
-            column_dropdown_state(&self.open_menu, View::Songs);
         let chrome = self.library_page_chrome(LibraryPage::Songs);
         views::SongsViewData {
             songs: &self.library.songs,
@@ -2771,16 +2790,10 @@ impl Nokkvi {
             window_height: chrome.pane_height,
             chrome,
             modifiers: self.window.keyboard_modifiers,
-            total_song_count: self.library.counts.songs,
             loading: self.library.songs.shows_loading(),
             stable_viewport,
-            in_browsing_panel,
             bleed,
-            overlay: views::OverlayMenuViewData {
-                column_dropdown_open,
-                column_dropdown_trigger_bounds,
-                open_menu: self.open_menu.as_ref(),
-            },
+            open_menu: self.open_menu.as_ref(),
         }
     }
 
@@ -2788,12 +2801,9 @@ impl Nokkvi {
     /// and the browsing-panel split-view branch.
     pub(crate) fn build_genres_view_data(
         &self,
-        in_browsing_panel: bool,
         stable_viewport: bool,
         bleed: ArtworkBleed,
     ) -> views::GenresViewData<'_> {
-        let (column_dropdown_open, column_dropdown_trigger_bounds) =
-            column_dropdown_state(&self.open_menu, View::Genres);
         let chrome = self.library_page_chrome(LibraryPage::Genres);
         views::GenresViewData {
             genres: &self.library.genres,
@@ -2805,16 +2815,10 @@ impl Nokkvi {
             window_height: chrome.pane_height,
             chrome,
             modifiers: self.window.keyboard_modifiers,
-            total_genre_count: self.library.counts.genres,
             loading: self.library.genres.shows_loading(),
             stable_viewport,
-            in_browsing_panel,
             bleed,
-            overlay: views::OverlayMenuViewData {
-                column_dropdown_open,
-                column_dropdown_trigger_bounds,
-                open_menu: self.open_menu.as_ref(),
-            },
+            open_menu: self.open_menu.as_ref(),
         }
     }
 
@@ -2824,8 +2828,6 @@ impl Nokkvi {
         &self,
         bleed: ArtworkBleed,
     ) -> views::PlaylistsViewData<'_> {
-        let (column_dropdown_open, column_dropdown_trigger_bounds) =
-            column_dropdown_state(&self.open_menu, View::Playlists);
         let chrome = self.library_page_chrome(LibraryPage::Playlists);
         views::PlaylistsViewData {
             playlists: &self.library.playlists,
@@ -2838,19 +2840,11 @@ impl Nokkvi {
             window_height: chrome.pane_height,
             chrome,
             modifiers: self.window.keyboard_modifiers,
-            total_playlist_count: self.library.counts.playlists,
             loading: self.library.playlists.shows_loading(),
             stable_viewport: self.settings.stable_viewport,
             bleed,
-            default_playlist_name: &self.settings.default_playlist_name,
             session_user_id: &self.session_user_id,
-            smart_available: self.rules_editor.caps_state.smart_available(),
-            caps_fetch_failed: self.rules_editor.caps_state.fetch_failed(),
-            overlay: views::OverlayMenuViewData {
-                column_dropdown_open,
-                column_dropdown_trigger_bounds,
-                open_menu: self.open_menu.as_ref(),
-            },
+            open_menu: self.open_menu.as_ref(),
         }
     }
 
@@ -2904,7 +2898,6 @@ impl Nokkvi {
             window_height: chrome.pane_height,
             chrome,
             loading: false, // TODO: add loading state for radio stations
-            total_station_count: self.library.radio_stations.len(),
             stable_viewport: self.settings.stable_viewport,
             bleed,
             modifiers: self.window.keyboard_modifiers,
@@ -3118,7 +3111,7 @@ impl Nokkvi {
     /// Whether the open menu hangs from `header`'s toolbar (see
     /// [`crate::app_message::OpenMenu::anchor`]), which holds an auto-hide
     /// header expanded under its overlay.
-    fn header_menu_open(&self, header: crate::app_message::MenuHeader) -> bool {
+    pub(crate) fn header_menu_open(&self, header: crate::app_message::MenuHeader) -> bool {
         self.open_menu
             .as_ref()
             .is_some_and(|menu| menu.is_on_header(header))
@@ -3130,6 +3123,14 @@ impl Nokkvi {
     /// equals the count the queue renders. See
     /// [`queue_effective_chrome`](crate::views::queue::view::queue_effective_chrome).
     pub(crate) fn queue_chrome_inputs(&self) -> crate::views::queue::view::QueueChromeInputs<'_> {
+        self.queue_chrome_inputs_on(self.nav_line())
+    }
+
+    /// [`Self::queue_chrome_inputs`] with the top navigation drawn as `line`.
+    pub(crate) fn queue_chrome_inputs_on(
+        &self,
+        line: NavLine,
+    ) -> crate::views::queue::view::QueueChromeInputs<'_> {
         // The Compact toolbar is always the slim strip, so the queue builds
         // its playlist identity at the strip's size and never opens the
         // detail block (which would change the header's height).
@@ -3149,6 +3150,8 @@ impl Nokkvi {
                 .map(|ctx| ctx.comment.as_str()),
             // The detail block renders only under the revealed toolbar.
             strip_expanded: self.queue_page.playlist_strip_expanded && !toolbar_collapsed,
+            // As `library_page_chrome`'s.
+            header_on_line: self.toolbar_on_line_on(View::Queue, line),
             select_visible: self.queue_page.column_visibility.select,
             // Only where the queue fills the content area: in a pane
             // beside other panes it is the list alone.
@@ -3242,45 +3245,25 @@ impl Nokkvi {
         &self,
         page: LibraryPage,
     ) -> crate::widgets::slot_list::SlotListChrome {
-        use crate::app_message::MenuHeader;
+        self.library_page_chrome_on(page, self.nav_line())
+    }
 
-        let view_menu_open = |view: View| self.header_menu_open(MenuHeader::View(view));
-        // (header can collapse, an open header menu holds it expanded,
-        // select-all bar showing). Similar's and Harbour's views always render
-        // the expanded header; Radios has no select column.
-        let (collapsible, menu_open, select_visible) = match page {
-            LibraryPage::Albums => (
-                true,
-                view_menu_open(View::Albums),
-                self.albums_page.column_visibility.select,
-            ),
-            LibraryPage::Artists => (
-                true,
-                view_menu_open(View::Artists),
-                self.artists_page.column_visibility.select,
-            ),
-            LibraryPage::Genres => (
-                true,
-                view_menu_open(View::Genres),
-                self.genres_page.column_visibility.select,
-            ),
-            LibraryPage::Playlists => (
-                true,
-                view_menu_open(View::Playlists),
-                self.playlists_page.column_visibility.select,
-            ),
-            LibraryPage::Songs => (
-                true,
-                view_menu_open(View::Songs),
-                self.songs_page.column_visibility.select,
-            ),
-            LibraryPage::Radios => (true, view_menu_open(View::Radios), false),
-            LibraryPage::Similar => (
-                false,
-                self.header_menu_open(MenuHeader::Similar),
-                self.similar_page.column_visibility.select,
-            ),
-            LibraryPage::Harbour => (false, view_menu_open(View::Harbour), false),
+    /// [`Self::library_page_chrome`] with the top navigation drawn as `line`,
+    /// which a caller asking for every page reads once.
+    pub(crate) fn library_page_chrome_on(
+        &self,
+        page: LibraryPage,
+        line: NavLine,
+    ) -> crate::widgets::slot_list::SlotListChrome {
+        let select_visible = match page {
+            LibraryPage::Albums => self.albums_page.column_visibility.select,
+            LibraryPage::Artists => self.artists_page.column_visibility.select,
+            LibraryPage::Genres => self.genres_page.column_visibility.select,
+            LibraryPage::Playlists => self.playlists_page.column_visibility.select,
+            LibraryPage::Songs => self.songs_page.column_visibility.select,
+            LibraryPage::Similar => self.similar_page.column_visibility.select,
+            // Neither has a select column.
+            LibraryPage::Radios | LibraryPage::Harbour => false,
         };
         let in_browsing_pane = self.library_page_in_browsing_pane(page);
         let (pane_width, pane_height, in_pane) = if in_browsing_pane {
@@ -3308,13 +3291,24 @@ impl Nokkvi {
             // pane. A page in the browsing panel is no pane's view (the
             // pane follows the keyboard, which the queue beside it has).
             show_artwork: in_browsing_pane || !self.artwork_pane_on_screen(),
-            toolbar_collapsed: collapsible
-                && self
-                    .library_page_common(page)
-                    .toolbar_collapsed(crate::theme::is_autohide_toolbar(), menu_open),
-            toolbar_overlay: collapsible && crate::theme::is_autohide_toolbar(),
+            toolbar_collapsed: self.library_toolbar_collapsed(page),
+            toolbar_overlay: !matches!(page, LibraryPage::Similar | LibraryPage::Harbour)
+                && crate::theme::is_autohide_toolbar(),
+            // One Strip: its toolbar is on the navigation's line.
+            header_on_line: !in_browsing_pane
+                && page
+                    .view()
+                    .is_some_and(|view| self.toolbar_on_line_on(view, line)),
             select_visible,
         }
+    }
+
+    /// Rows the queue holds, before a search: the count on its way while a
+    /// progressive load fills it.
+    pub(crate) fn queue_total(&self) -> usize {
+        self.library
+            .queue_loading_total()
+            .unwrap_or(self.library.queue_songs.len())
     }
 
     /// Build `QueueViewData` from current app state. Shared by the
@@ -3322,9 +3316,6 @@ impl Nokkvi {
     /// The pane width comes from [`Self::queue_chrome_inputs`]; `bleed`
     /// differs between the two call sites, so it is the parameter.
     pub(crate) fn build_queue_view_data(&self, bleed: ArtworkBleed) -> views::QueueViewData<'_> {
-        let (column_dropdown_open, column_dropdown_trigger_bounds) =
-            column_dropdown_state(&self.open_menu, View::Queue);
-        let (sync_menu_open, sync_menu_trigger_bounds) = queue_sync_menu_state(&self.open_menu);
         // With a Lyrics or Now Playing panel on screen the sheet draws
         // there, and the queue's cover stays a cover.
         let hosts_lyrics = !self.lyrics_yields(crate::update::layout::LyricsHost::Queue);
@@ -3375,28 +3366,10 @@ impl Nokkvi {
                 .on_screen
                 .as_deref()
                 .is_some_and(|name| self.milkdrop.library.is_favorite(name)),
-            total_queue_count: self
-                .library
-                .queue_loading_total()
-                .unwrap_or(self.library.queue_songs.len()),
+            total_queue_count: self.queue_total(),
             stable_viewport: self.settings.stable_viewport,
             bleed,
-            playlist_context_info: self.active_playlist_info.clone(),
-            playlist_context_is_smart: self.active_playlist_is_smart(),
-            playlist_custom_cover: self.active_playlist_custom_cover(),
-            playlist_cover: self.active_playlist_strip_cover(),
-            playlist_quad: self.active_playlist_strip_quad(),
-            overlay: views::OverlayMenuViewData {
-                column_dropdown_open,
-                column_dropdown_trigger_bounds,
-                open_menu: self.open_menu.as_ref(),
-            },
-            show_default_playlist_chip: self.settings.queue_show_default_playlist,
-            default_playlist_name: &self.settings.default_playlist_name,
-            queue_sync_available: self.supports_index_based_queue(),
-            is_radio: self.active_playback.is_radio(),
-            sync_menu_open,
-            sync_menu_trigger_bounds,
+            open_menu: self.open_menu.as_ref(),
             drop_indicator_slot: self.drop_indicator_slot(),
             // Over-cover visualizer + surfing boat (Scope always; Bars/Lines when
             // placed OverCover), shared with the Radios station-art panel via
@@ -3495,10 +3468,7 @@ impl Nokkvi {
         // as Queue (`settings_open` flag below highlights it instead).
         let side_nav_view: widgets::NavView =
             Option::<widgets::NavView>::from(self.current_view).unwrap_or(widgets::NavView::Queue);
-        // Mirror the top-nav library state into the side-nav so
-        // the footer trigger + popover see the same source of
-        // truth (shared via `library_filter_view_data`).
-        let lib = self.library_filter_view_data();
+        let (library_count, active_library_count) = self.library_filter_counts();
         let nav_hidden = self.nav_hidden();
         widgets::SideNavBarData {
             content_on_left,
@@ -3516,11 +3486,9 @@ impl Nokkvi {
             editor_active: matches!(self.current_view, View::PlaylistEditor),
             harbour_active: matches!(self.current_view, View::Harbour) && self.keyboard_has_list(),
             no_view_shown: !self.keyboard_has_list(),
-            library_count: lib.count,
-            active_library_count: lib.active_count,
-            library_selector_open: lib.popover_open,
-            library_selector_bounds: lib.trigger_bounds,
-            library_rows: lib.rows,
+            library_count,
+            active_library_count,
+            library_selector_open: library_selector_bounds(&self.open_menu).is_some(),
             hamburger_open: matches!(
                 self.open_menu,
                 Some(crate::app_message::OpenMenu::Hamburger)
@@ -3537,80 +3505,177 @@ impl Nokkvi {
     /// occupies: the window width, or beside the lowered artwork column the
     /// slot list's (`lowered_player_bar_width`). The nav bar uses this width
     /// to drive its responsive collapse breakpoints.
-    fn navigation_bar(&self, effective_width: f32) -> Element<'_, Message> {
+    fn navigation_bar(&self, effective_width: f32, line: NavLine) -> Element<'_, Message> {
         // Use the nav_bar component, mapping NavBarMessage to app Message
-        widgets::nav_bar(self.nav_bar_view_data(effective_width))
+        widgets::nav_bar(self.nav_bar_view_data_on(effective_width, line))
             .map(map_nav_bar_message)
             .boxed()
     }
 
-    /// The top nav bar's view data, for a bar `effective_width` wide.
+    /// One Strip: the navigation and the toolbar of the list under it on one
+    /// line `width` wide, in the bar's place (`Nokkvi::nav_line`).
+    pub(crate) fn one_strip(&self, line: NavLine, width: f32) -> Element<'_, Message> {
+        use widgets::nav_bar::{LinePlan, NavLineParts, nav_line};
+
+        let data = self.nav_bar_view_data_on(width, line);
+        let plan = LinePlan::new(&data, self.line_form_at(&data.line_shape(), width), width);
+        let room = plan.room();
+        let parts = NavLineParts::new(&data, plan);
+        let tools = match line {
+            NavLine::Shared(view) => self.page_toolbar(view, room).map(|tools| {
+                // Keyed by the view: another tab's toolbar is another toolbar,
+                // whose search field and sort menu start at rest.
+                let tools = iced::widget::keyed_column([(view, tools)])
+                    .width(Length::Fill)
+                    .height(Length::Fill);
+                // A press on the tools is a press in the list's pane, which
+                // the row or button under it finds the keyboard in. The
+                // wrapper stays while the panes give way to the one view, or
+                // the search in the tools would be built anew.
+                let pane = self
+                    .grid_line_pane(self.layout.editing)
+                    .filter(|_| self.layout_active());
+                widgets::press_first::PressFirst::maybe(
+                    tools,
+                    pane.map(|pane| {
+                        Message::Layout(crate::app_message::LayoutMessage::PaneClicked(pane))
+                    }),
+                )
+                .boxed()
+            }),
+            NavLine::Held | NavLine::TwoStrips => None,
+        };
+        nav_line(
+            parts,
+            tools.unwrap_or_else(|| {
+                iced::widget::Space::new()
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .boxed()
+            }),
+            map_nav_bar_message,
+        )
+    }
+
+    /// What of the top navigation a line's form is planned by
+    /// (`nav_bar::line_needs`): its shown cells, read off the state for little.
+    pub(crate) fn line_shape(&self) -> widgets::nav_bar::LineShape {
+        let hidden = self.nav_hidden();
+        widgets::nav_bar::LineShape {
+            tabs: self.shown_tabs(),
+            at_bottom: self.chrome_place(Chrome::NavBar).edge() == ChromeEdge::Bottom,
+            show_harbour: !hidden.hides(widgets::nav_bar::NavItem::Harbour),
+            harbour_at_start: self.nav_tab_order().harbour_leads(&hidden),
+            menu_at_end: self.settings.nav_menu_at_end,
+            show_library_picker: !hidden.hides(widgets::nav_bar::NavItem::Libraries),
+            library_count: self.library_filter_counts().0,
+        }
+    }
+
+    /// The top nav bar's view data, for a bar `effective_width` wide drawn
+    /// as it is now. The app asks with the line it has in hand
+    /// ([`Self::nav_bar_view_data_on`]).
+    #[cfg(test)]
     pub(crate) fn nav_bar_view_data(&self, effective_width: f32) -> widgets::NavBarViewData {
+        self.nav_bar_view_data_on(effective_width, self.nav_line())
+    }
+
+    /// [`Self::nav_bar_view_data`] for the bar drawn as `line`. The line
+    /// draws no song (song info in the top bar keeps two strips), so its data
+    /// leaves the song's strings out.
+    pub(crate) fn nav_bar_view_data_on(
+        &self,
+        effective_width: f32,
+        line: NavLine,
+    ) -> widgets::NavBarViewData {
         // Convert app::View to widgets::NavView for the component. Settings
         // is not a nav-bar column — fall back to Queue (ignored when
         // `settings_open` is set, which highlights the settings icon instead).
         let settings_open = matches!(self.current_view, View::Settings);
+        //
+        // On a line shared with a list's toolbar the lit tab is that list's,
+        // so it names the tools beside it; the view the keys act on in
+        // another pane is marked apart.
+        let shared = match line {
+            NavLine::Shared(view) => Some(view),
+            NavLine::Held | NavLine::TwoStrips => None,
+        };
+        let shown = shared.unwrap_or(self.current_view);
         let current_nav_view: widgets::NavView =
-            Option::<widgets::NavView>::from(self.current_view).unwrap_or(widgets::NavView::Queue);
+            Option::<widgets::NavView>::from(shown).unwrap_or(widgets::NavView::Queue);
+        let keys_elsewhere =
+            (shared.is_some() && shown != self.current_view && self.keyboard_has_list())
+                .then(|| nav_item_of(self.current_view))
+                .flatten();
 
         // Create NavBarViewData with current playback state or radio overrides
-        let (track_title, track_artist, track_album) =
-            self.active_playback.nav_metadata(&self.playback);
+        let song = !line.is_line();
+        let (track_title, track_artist, track_album) = if song {
+            self.active_playback.nav_metadata(&self.playback)
+        } else {
+            Default::default()
+        };
 
         let (radio_name, radio_url, icy_artist, icy_title) = match &self.active_playback {
-            crate::state::ActivePlayback::Radio(state) => (
+            crate::state::ActivePlayback::Radio(state) if song => (
                 Some(state.station.name.clone()),
                 Some(state.station.stream_url.clone()),
                 state.icy_artist.clone(),
                 state.icy_title.clone(),
             ),
-            crate::state::ActivePlayback::Queue => (None, None, None, None),
+            crate::state::ActivePlayback::Radio(_) | crate::state::ActivePlayback::Queue => {
+                (None, None, None, None)
+            }
         };
 
-        // Library-filter chrome state — shared with the side-nav builder
-        // via `library_filter_view_data`. See that method for the
-        // "all-checked" convention and sort order.
-        let lib = self.library_filter_view_data();
-        let library_count = lib.count;
-        let active_library_count = lib.active_count;
-        let library_rows = lib.rows;
-        let library_selector_open = lib.popover_open;
-        let library_selector_bounds = lib.trigger_bounds;
+        let shape = self.line_shape();
+        let (_, active_library_count) = self.library_filter_counts();
 
         // One lookup feeds both the open flag and the menu position.
         let (strip_context_open, strip_context_position) = strip_context_state(&self.open_menu);
-        let nav_hidden = self.nav_hidden();
 
         widgets::NavBarViewData {
             current_view: current_nav_view,
-            tabs: self.shown_tabs(),
-            show_harbour: !nav_hidden.hides(widgets::nav_bar::NavItem::Harbour),
-            show_library_picker: !nav_hidden.hides(widgets::nav_bar::NavItem::Libraries),
-            menu_at_end: self.settings.nav_menu_at_end,
-            harbour_at_start: self.nav_tab_order().harbour_leads(&nav_hidden),
+            tabs: shape.tabs,
+            show_harbour: shape.show_harbour,
+            show_library_picker: shape.show_library_picker,
+            menu_at_end: shape.menu_at_end,
+            harbour_at_start: shape.harbour_at_start,
             tab_menu: nav_tab_menu_state(&self.open_menu),
             button_menu: nav_button_menu_state(&self.open_menu),
             nav_focus: self.nav_focus,
+            at_bottom: shape.at_bottom,
             editor_session_active: self.playlist_editor.is_some(),
             editor_active: matches!(self.current_view, View::PlaylistEditor),
-            harbour_active: matches!(self.current_view, View::Harbour) && self.keyboard_has_list(),
-            no_view_shown: !self.keyboard_has_list(),
+            harbour_active: matches!(shown, View::Harbour)
+                && (shared.is_some() || self.keyboard_has_list()),
+            keys_elsewhere,
+            no_view_shown: shared.is_none() && !self.keyboard_has_list(),
+            search_in_use: shared.is_some_and(|view| self.search_in_use(view)),
             track_title,
             track_artist,
             track_album,
             is_playing: self.playback.has_track() || self.active_playback.is_radio(),
-            format_suffix: self.playback.format_suffix.clone(),
+            format_suffix: if song {
+                self.playback.format_suffix.clone()
+            } else {
+                String::new()
+            },
             sample_rate_khz: self.playback.sample_rate as f32 / 1000.0,
             bit_perfect_status: self.playback.bit_perfect_status,
-            bit_perfect_holder: self.playback.bit_perfect_holder.clone(),
+            bit_perfect_holder: self.playback.bit_perfect_holder.clone().filter(|_| song),
             bitrate_kbps: self.playback.bitrate,
             window_width: effective_width,
             is_light_mode: crate::theme::is_light_mode(),
             show_close_to_tray: self.settings.show_tray_icon,
             private_mode: self.private_mode.is_on(),
             settings_open,
-            local_music_path: self.settings.local_music_path.clone(),
-            is_current_starred: self.is_current_track_starred(),
+            local_music_path: if song {
+                self.settings.local_music_path.clone()
+            } else {
+                String::new()
+            },
+            is_current_starred: song && self.is_current_track_starred(),
             radio_name,
             radio_url,
             icy_artist,
@@ -3621,11 +3686,9 @@ impl Nokkvi {
             ),
             strip_context_open,
             strip_context_position,
-            library_count,
+            library_count: shape.library_count,
             active_library_count,
-            library_selector_open,
-            library_selector_bounds,
-            library_rows,
+            library_selector_open: library_selector_bounds(&self.open_menu).is_some(),
         }
     }
 
@@ -3769,8 +3832,15 @@ impl Nokkvi {
                 }
                 _ => {
                     let queue_view_data = self.build_queue_view_data(ArtworkBleed::NONE);
+                    let toolbar = queue_view_data.chrome.header_room().map(|room| {
+                        self.queue_toolbar_data(
+                            room,
+                            &queue_view_data.queue_songs,
+                            &queue_view_data.chrome,
+                        )
+                    });
                     self.queue_page
-                        .view(queue_view_data)
+                        .view(queue_view_data, toolbar)
                         .map(Message::Queue)
                         .boxed()
                 }
@@ -3837,28 +3907,62 @@ impl Nokkvi {
                         // Browser pane: stable_viewport hardcoded `true`
                         // (click to highlight, not play); `in_browsing_panel =
                         // true` suppresses the "Center on Playing" header button.
-                        let view_data = self.build_albums_view_data(true, true, ArtworkBleed::NONE);
+                        let view_data = self.build_albums_view_data(true, ArtworkBleed::NONE);
+                        let toolbar =
+                            view_data
+                                .chrome
+                                .header_room()
+                                .map(|room| views::ToolbarData {
+                                    in_browsing_panel: true,
+                                    ..self.albums_toolbar_data(room)
+                                });
                         self.albums_page
-                            .view(view_data)
+                            .view(view_data, toolbar)
                             .map(Message::Albums)
                             .boxed()
                     }
                     views::BrowsingView::Songs => {
-                        let view_data = self.build_songs_view_data(true, true, ArtworkBleed::NONE);
-                        self.songs_page.view(view_data).map(Message::Songs).boxed()
+                        let view_data = self.build_songs_view_data(true, ArtworkBleed::NONE);
+                        let toolbar =
+                            view_data
+                                .chrome
+                                .header_room()
+                                .map(|room| views::ToolbarData {
+                                    in_browsing_panel: true,
+                                    ..self.songs_toolbar_data(room)
+                                });
+                        self.songs_page
+                            .view(view_data, toolbar)
+                            .map(Message::Songs)
+                            .boxed()
                     }
                     views::BrowsingView::Artists => {
-                        let view_data =
-                            self.build_artists_view_data(true, true, ArtworkBleed::NONE);
+                        let view_data = self.build_artists_view_data(true, ArtworkBleed::NONE);
+                        let toolbar =
+                            view_data
+                                .chrome
+                                .header_room()
+                                .map(|room| views::ToolbarData {
+                                    in_browsing_panel: true,
+                                    ..self.artists_toolbar_data(room)
+                                });
                         self.artists_page
-                            .view(view_data)
+                            .view(view_data, toolbar)
                             .map(Message::Artists)
                             .boxed()
                     }
                     views::BrowsingView::Genres => {
-                        let view_data = self.build_genres_view_data(true, true, ArtworkBleed::NONE);
+                        let view_data = self.build_genres_view_data(true, ArtworkBleed::NONE);
+                        let toolbar =
+                            view_data
+                                .chrome
+                                .header_room()
+                                .map(|room| views::ToolbarData {
+                                    in_browsing_panel: true,
+                                    ..self.genres_toolbar_data(room)
+                                });
                         self.genres_page
-                            .view(view_data)
+                            .view(view_data, toolbar)
                             .map(Message::Genres)
                             .boxed()
                     }
@@ -3867,8 +3971,6 @@ impl Nokkvi {
                             Some(s) => (s.songs.as_slice(), Some(&s.source), s.loading),
                             None => (&[][..], None, false),
                         };
-                        let (column_dropdown_open, column_dropdown_trigger_bounds) =
-                            similar_column_dropdown_state(&self.open_menu);
                         let chrome = self.library_page_chrome(LibraryPage::Similar);
                         let view_data = views::SimilarViewData {
                             songs,
@@ -3882,11 +3984,8 @@ impl Nokkvi {
                             source,
                             loading,
                             bleed: ArtworkBleed::NONE,
-                            overlay: views::OverlayMenuViewData {
-                                column_dropdown_open,
-                                column_dropdown_trigger_bounds,
-                                open_menu: self.open_menu.as_ref(),
-                            },
+                            columns_at: similar_columns_menu_at(&self.open_menu),
+                            open_menu: self.open_menu.as_ref(),
                         };
                         self.similar_page
                             .view(view_data)
@@ -3928,58 +4027,97 @@ impl Nokkvi {
             )
             .boxed(),
             View::Albums => {
-                let view_data =
-                    self.build_albums_view_data(false, self.settings.stable_viewport, bleed);
+                let view_data = self.build_albums_view_data(self.settings.stable_viewport, bleed);
+                let toolbar = view_data
+                    .chrome
+                    .header_room()
+                    .map(|room| self.albums_toolbar_data(room));
                 self.albums_page
-                    .view(view_data)
+                    .view(view_data, toolbar)
                     .map(Message::Albums)
                     .boxed()
             }
             View::Queue => {
                 let view_data = self.build_queue_view_data(bleed);
-                self.queue_page.view(view_data).map(Message::Queue).boxed()
+                let toolbar = view_data.chrome.header_room().map(|room| {
+                    self.queue_toolbar_data(room, &view_data.queue_songs, &view_data.chrome)
+                });
+                self.queue_page
+                    .view(view_data, toolbar)
+                    .map(Message::Queue)
+                    .boxed()
             }
             View::Artists => {
-                let view_data =
-                    self.build_artists_view_data(false, self.settings.stable_viewport, bleed);
+                let view_data = self.build_artists_view_data(self.settings.stable_viewport, bleed);
+                let toolbar = view_data
+                    .chrome
+                    .header_room()
+                    .map(|room| self.artists_toolbar_data(room));
                 self.artists_page
-                    .view(view_data)
+                    .view(view_data, toolbar)
                     .map(Message::Artists)
                     .boxed()
             }
             View::Songs => {
-                let view_data =
-                    self.build_songs_view_data(false, self.settings.stable_viewport, bleed);
-                self.songs_page.view(view_data).map(Message::Songs).boxed()
+                let view_data = self.build_songs_view_data(self.settings.stable_viewport, bleed);
+                let toolbar = view_data
+                    .chrome
+                    .header_room()
+                    .map(|room| self.songs_toolbar_data(room));
+                self.songs_page
+                    .view(view_data, toolbar)
+                    .map(Message::Songs)
+                    .boxed()
             }
             View::Genres => {
-                let view_data =
-                    self.build_genres_view_data(false, self.settings.stable_viewport, bleed);
+                let view_data = self.build_genres_view_data(self.settings.stable_viewport, bleed);
+                let toolbar = view_data
+                    .chrome
+                    .header_room()
+                    .map(|room| self.genres_toolbar_data(room));
                 self.genres_page
-                    .view(view_data)
+                    .view(view_data, toolbar)
                     .map(Message::Genres)
                     .boxed()
             }
-            View::Playlists => self
-                .playlists_page
-                .view(self.build_playlists_view_data(bleed))
-                .map(Message::Playlists)
-                .boxed(),
+            View::Playlists => {
+                let view_data = self.build_playlists_view_data(bleed);
+                let toolbar = view_data
+                    .chrome
+                    .header_room()
+                    .map(|room| self.playlists_toolbar_data(room));
+                self.playlists_page
+                    .view(view_data, toolbar)
+                    .map(Message::Playlists)
+                    .boxed()
+            }
             View::Settings => self
                 .settings_page
                 .view(self.window.width, self.window.height)
                 .map(Message::Settings)
                 .boxed(),
-            View::Harbour => self
-                .harbour_page
-                .view(self.build_harbour_view_data(bleed))
-                .map(Message::Harbour)
-                .boxed(),
-            View::Radios => self
-                .radios_page
-                .view(self.build_radios_view_data(bleed))
-                .map(Message::Radios)
-                .boxed(),
+            View::Harbour => {
+                let view_data = self.build_harbour_view_data(bleed);
+                let toolbar = view_data
+                    .chrome
+                    .header_room()
+                    .map(|room| self.harbour_toolbar_data(room));
+                self.harbour_page
+                    .view(view_data, toolbar)
+                    .map(Message::Harbour)
+                    .boxed()
+            }
+            View::Radios => {
+                let view_data = self.build_radios_view_data(bleed);
+                let toolbar = view_data
+                    .chrome
+                    .header_room()
+                    .map(|room| self.radios_toolbar_data(room, view_data.stations.len()));
+                self.radios_page
+                    .view(view_data, toolbar)
+                    .map(Message::Radios)
+                    .boxed()
+            }
         }
     }
 }
@@ -4011,13 +4149,13 @@ mod tests {
         assert!(app.library.albums.is_loading(), "the reload is out");
 
         let bleed = ArtworkBleed::NONE;
-        assert!(!app.build_albums_view_data(false, true, bleed).loading);
-        assert!(!app.build_artists_view_data(false, true, bleed).loading);
-        assert!(!app.build_songs_view_data(false, true, bleed).loading);
+        assert!(!app.build_albums_view_data(true, bleed).loading);
+        assert!(!app.build_artists_view_data(true, bleed).loading);
+        assert!(!app.build_songs_view_data(true, bleed).loading);
 
         // A load the user asked for still says so.
         let _ = app.handle_load_albums(None);
-        assert!(app.build_albums_view_data(false, true, bleed).loading);
+        assert!(app.build_albums_view_data(true, bleed).loading);
     }
 
     /// Every `View` variant must convert to either `Some(NavView)` or `None`.

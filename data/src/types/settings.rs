@@ -218,6 +218,11 @@ crate::player_settings_schema! {
     /// the layout editor is open (default: false, a gap drags at any time).
     #[serde(default)]
     same lock_pane_sizes: bool = false,
+    /// Whether the top bar and the Compact toolbar of the list under it share
+    /// one line (One Strip; default: true). It acts with the top navigation
+    /// and the Compact toolbar only.
+    #[serde(default = "default_true")]
+    same nav_one_strip: bool = true,
     /// Whether the app menu button sits at the END of the navigation (the
     /// top bar's right, the sidebar's bottom) instead of its start.
     #[serde(default)]
@@ -377,9 +382,9 @@ crate::player_settings_schema! {
     /// What the collapsed auto-hide toolbar shows (default: Count strip)
     #[serde(default)]
     same autohide_collapsed_appearance: CollapsedAppearance = CollapsedAppearance::CountStrip,
-    /// The view-header toolbar's size (default: Full)
+    /// The view-header toolbar's size (default: Compact)
     #[serde(default)]
-    same toolbar_style: ToolbarStyle = ToolbarStyle::Full,
+    same toolbar_style: ToolbarStyle = ToolbarStyle::Compact,
     /// Whether the mini-player bar shows the volume slider (default: true).
     /// Only affects `TrackInfoDisplay::MiniPlayer`.
     #[serde(default = "default_true")]

@@ -4,9 +4,10 @@
 //! app. Each button uses a canvas widget with rotated text (-90°, reading
 //! bottom-to-top). Styling mirrors the horizontal nav bar's flat redesign:
 //!
-//!   - Flat mode: 32 px wide chrome, edge-to-edge tab cells with full-cell
-//!     `accent_fill()` fill when active and 1 px `theme::border()`
-//!     horizontal rules between cells.
+//!   - Flat mode: 32 px wide chrome, edge-to-edge tab cells drawn by
+//!     `nav_tab::tab_face` (the current cell raised, with a 3 px accent line
+//!     on the edge facing the content) and 1 px `theme::border()` horizontal
+//!     rules between cells.
 //!   - Rounded mode: 40 px wide chrome with 4 px outer gutters around 32 px
 //!     `ui_radius_md()` tab cards; rules inset 14 px on each side so they
 //!     float between the rounded cards.
@@ -16,13 +17,17 @@
 use std::f32::consts::FRAC_PI_2;
 
 use iced::{
-    Background, Border, Color, Element, Length, Point, Rectangle, Vector, Widget as _,
+    Color, Element, Length, Point, Rectangle, Vector, Widget as _,
     font::Weight,
     widget::{Space, canvas, column, container, mouse_area, row},
 };
 use nokkvi_data::types::player_settings::NavDisplayMode;
 
-use super::nav_bar::{NavBarMessage, NavFocus, NavView, ShownTabs, colored_icon, nav_tab_colors};
+use super::{
+    nav_bar::{NavBarMessage, NavFocus, NavView, ShownTabs, colored_icon},
+    nav_tab::{TabPlace, TabState, tab_face, tab_look},
+    text_measure::{TextFace, text_width},
+};
 use crate::theme;
 
 /// Side-nav width (px) by chrome mode.
@@ -68,6 +73,8 @@ const ICON_SLOT_HEIGHT: f32 = 22.0;
 
 /// Icon size in the side nav bar
 const ICON_SIZE: f32 = 14.0;
+/// Text size of a tab's sideways label.
+const LABEL_SIZE: f32 = 12.0;
 
 /// Inner gutter (px) around rounded-mode tab cards. Matches the design
 /// CSS `margin: 0 4px` on `.nk-side-tab` (rounded).
@@ -118,7 +125,7 @@ pub(crate) struct SideNavBarData {
     /// The tab whose right-click menu (Hide Tab) is open, and where.
     pub tab_menu: Option<(NavView, iced::Point)>,
     /// The keyboard-highlighted item (Focus Navigation), drawn as an inverted
-    /// chip (`nav_tab_colors`).
+    /// chip (`nav_tab::tab_look`).
     pub nav_focus: Option<NavFocus>,
     pub settings_open: bool,
     /// A playlist-edit session is active — render the contextual editor cell.
@@ -140,12 +147,6 @@ pub(crate) struct SideNavBarData {
     pub active_library_count: usize,
     /// Whether the library-filter popover is currently open.
     pub library_selector_open: bool,
-    /// Trigger bounds captured at click time so the popover overlay
-    /// anchors next to the footer trigger.
-    pub library_selector_bounds: Option<iced::Rectangle>,
-    /// Library-filter popover rows: `(id, name, song_count, checked)`.
-    /// Mirrors `NavBarViewData::library_rows`.
-    pub library_rows: Vec<(i32, String, Option<u32>, bool)>,
     pub hamburger_open: bool,
     pub is_light_mode: bool,
     /// Whether the hamburger lists Close to Tray (the tray icon is on).
@@ -156,11 +157,8 @@ pub(crate) struct SideNavBarData {
 
 /// Canvas program that draws the side-nav tab's rotated label.
 ///
-/// The redesign moved active-tab signaling onto the card's full-cell
-/// `accent_fill()` fill, so this program no longer draws the
-/// right-edge accent indicator bar (or its hover variant) — both were
-/// dormant before the cleanup. Recover from `git show` if a future
-/// design wants an inline indicator strip.
+/// The label alone: the cell around it draws its ground and the current tab's
+/// line (`nav_tab`).
 struct RotatedLabel {
     label: &'static str,
     color: Color,
@@ -188,7 +186,7 @@ impl<Message> canvas::Program<Message> for RotatedLabel {
             content: self.label.to_uppercase(),
             position: Point::new(0.0, 0.0),
             color: self.color,
-            size: iced::Pixels(12.0),
+            size: iced::Pixels(LABEL_SIZE),
             font: theme::weighted_ui_font(Weight::Bold),
             align_x: iced::alignment::Horizontal::Center.into(),
             align_y: iced::alignment::Vertical::Center,
@@ -222,17 +220,12 @@ fn side_nav_tab_content(
         .width(Length::Fixed(card_width))
         .height(Length::Fill)
         .boxed(),
-        NavDisplayMode::IconsOnly => {
-            // Flat redesign uses a full-cell `accent_fill()` fill for
-            // the active state, so the icon centers in the card without
-            // an inline indicator strip.
-            container(colored_icon(icon_path, ICON_SIZE, text_color))
-                .width(Length::Fixed(card_width))
-                .height(Length::Fill)
-                .align_x(iced::Alignment::Center)
-                .align_y(iced::Alignment::Center)
-                .boxed()
-        }
+        NavDisplayMode::IconsOnly => container(colored_icon(icon_path, ICON_SIZE, text_color))
+            .width(Length::Fixed(card_width))
+            .height(Length::Fill)
+            .align_x(iced::Alignment::Center)
+            .align_y(iced::Alignment::Center)
+            .boxed(),
         NavDisplayMode::TextAndIcons => {
             // Icon header stays at its `ICON_SLOT_HEIGHT` slot anchored to
             // the bottom of the slot (the design's `align_y(End)` rule
@@ -274,60 +267,43 @@ pub(crate) fn side_nav_bar(data: SideNavBarData) -> Element<'static, NavBarMessa
     let is_rounded = theme::is_rounded_mode();
 
     let nav_focus = data.nav_focus;
+    let place = TabPlace::Sidebar { content_on_left };
+    // A cell's face: its label and icon on the ground its state gives, with
+    // the current one's line. Rounded mode rounds it to a pill
+    // (`ui_radius_pill()` is zero in flat mode, whose cells are
+    // 1-px-`border()`-separated).
+    //
+    // Each cell claims `FillPortion(1)` of the column's remaining vertical
+    // space so the stack distributes evenly down the full sidebar instead of
+    // leaving a trailing dead zone below the last cell. `align_y` keeps the
+    // centered glyph (icon / rotated label / stacked pair) anchored in the
+    // middle of the now-taller cell.
+    let nav_face = |label: &'static str, icon_path: &'static str, state: TabState| {
+        let ink = tab_look(state).ink;
+        let content = side_nav_tab_content(label, icon_path, theme::nav_display_mode(), ink);
+        let cell = container(content)
+            .padding(0)
+            .width(Length::Fixed(side_nav_tab_width()))
+            .height(Length::FillPortion(1))
+            .align_y(iced::Alignment::Center);
+        let mark = match theme::nav_display_mode() {
+            NavDisplayMode::IconsOnly => ICON_SIZE,
+            NavDisplayMode::TextOnly | NavDisplayMode::TextAndIcons => {
+                let face = TextFace::new(LABEL_SIZE, theme::weighted_ui_font(Weight::Bold));
+                text_width(&label.to_uppercase(), face)
+            }
+        };
+        tab_face(cell, state, place, mark)
+    };
     let nav_tab = |label: &'static str,
                    icon_path: &'static str,
                    is_active: bool,
                    is_focused: bool,
                    on_press: Option<NavBarMessage>|
      -> Element<'_, NavBarMessage> {
-        let display_mode = theme::nav_display_mode();
-
-        // Active = filled `accent_fill()` + `on_accent_fill()` text, idle =
-        // `bg0_hard()` (matches the chrome) + `fg0()`. Rounded mode rounds to
-        // a pill so the active fill reads as a capsule (matches the top-nav
-        // tab treatment); flat mode keeps square corners since cells are
-        // 1-px-`border()`-separated.
-        let (_, text_color) =
-            nav_tab_colors(is_active, is_focused, Some(theme::bg0_hard()), theme::fg0());
-
-        let content = side_nav_tab_content(label, icon_path, display_mode, text_color);
-
-        let card_width = side_nav_tab_width();
-        // `ui_radius_pill()` returns `0.0.into()` in flat mode.
-        let card_radius = theme::ui_radius_pill();
-
-        // Each tab claims `FillPortion(1)` of the column's remaining vertical
-        // space so the stack distributes evenly down the full sidebar instead
-        // of leaving a trailing dead zone below the last cell. `align_y` keeps
-        // the centered glyph (icon / rotated label / stacked pair) anchored in
-        // the middle of the now-taller cell.
+        let face = nav_face(label, icon_path, TabState::new(is_active, is_focused));
         let tab = mouse_area(
-            super::hover_overlay::HoverOverlay::new(
-                container(content)
-                    .padding(0)
-                    .width(Length::Fixed(card_width))
-                    .height(Length::FillPortion(1))
-                    .align_y(iced::Alignment::Center)
-                    .style(move |_: &iced::Theme| {
-                        let (fill, ink) = nav_tab_colors(
-                            is_active,
-                            is_focused,
-                            Some(theme::bg0_hard()),
-                            theme::fg0(),
-                        );
-                        container::Style {
-                            background: fill.map(Background::Color),
-                            text_color: Some(ink),
-                            border: Border {
-                                radius: card_radius,
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        }
-                    }),
-            )
-            .border_radius(card_radius)
-            .on_accent_surface(is_active),
+            super::hover_overlay::HoverOverlay::new(face).border_radius(theme::ui_radius_pill()),
         )
         .interaction(iced::mouse::Interaction::Pointer);
         // The regular tabs pass `None`: their `DragStrip` owns the click.
@@ -365,45 +341,13 @@ pub(crate) fn side_nav_bar(data: SideNavBarData) -> Element<'static, NavBarMessa
         }
     };
 
-    // Settings indicator when settings are open (non-interactive).
-    // Renders with the same active-state visuals the other tabs use
-    // (filled `accent_fill()` card, `on_accent_fill()` text, pill outline in
-    // rounded mode) so the user sees "Settings" highlighted in the same
-    // vocabulary regardless of chrome mode.
-    let settings_indicator: Option<Element<'_, NavBarMessage>> = if settings_open {
-        let display_mode = theme::nav_display_mode();
-        let text_color = theme::on_accent_fill();
-        // `ui_radius_pill()` returns `0.0.into()` in flat mode.
-        let card_radius = theme::ui_radius_pill();
-
-        let settings_content = side_nav_tab_content(
-            "Settings",
-            "assets/icons/settings.svg",
-            display_mode,
-            text_color,
-        );
-
-        Some(
-            container(settings_content)
-                .width(Length::Fixed(side_nav_tab_width()))
-                .height(Length::FillPortion(1))
-                .align_y(iced::Alignment::Center)
-                .style(move |_: &iced::Theme| container::Style {
-                    background: Some(Background::Color(theme::accent_fill())),
-                    border: Border {
-                        radius: card_radius,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                })
-                .boxed(),
-        )
-    } else {
-        None
-    };
+    // Settings' cell while Settings is open: the current one, and not a button.
+    let settings_indicator: Option<Element<'_, NavBarMessage>> = settings_open
+        .then(|| nav_face("Settings", "assets/icons/settings.svg", TabState::Current).boxed());
 
     // -------------------------------------------------------------------------
-    // Library-filter trigger + popover (rendered ABOVE the Queue tab)
+    // Library-filter trigger (rendered ABOVE the Queue tab; its popover is the
+    // root's: `library_popover`)
     // -------------------------------------------------------------------------
     //
     // The trigger renders compact: icon-only 28 × 28 in the neutral
@@ -412,13 +356,6 @@ pub(crate) fn side_nav_bar(data: SideNavBarData) -> Element<'static, NavBarMessa
     // the footer) keeps the button visible on short windows and
     // matches the top-nav layout that puts the trigger before the
     // Queue tab.
-    //
-    // The popover is a zero-size `library_selector_popover` sibling
-    // whose only render output is the iced overlay anchored to
-    // `library_selector_bounds`. From the top of the sidebar the
-    // overlay opens downward; the overlay positioning logic falls
-    // back to anchoring above when there's no room below (cheap
-    // safety for very short windows).
     //
     // Trigger self-suppresses to `Space::new()` when
     // `library_count <= 1`, so the slot collapses naturally on
@@ -432,8 +369,6 @@ pub(crate) fn side_nav_bar(data: SideNavBarData) -> Element<'static, NavBarMessa
     };
     let active_library_count = data.active_library_count;
     let library_selector_open = data.library_selector_open && data.show_library_picker;
-    let library_selector_bounds = data.library_selector_bounds;
-    let library_rows = data.library_rows.clone();
 
     // Chassis matches the icon-only side-nav tab cell (56 wide × 36
     // tall) so the hamburger, library trigger, and nav tabs share the
@@ -475,6 +410,7 @@ pub(crate) fn side_nav_bar(data: SideNavBarData) -> Element<'static, NavBarMessa
         )
         .close_to_tray(data.show_close_to_tray)
         .private_mode(data.private_mode)
+        .on_nav()
         .chassis(cluster_cell_width, cluster_cell_height),
     )
     .border_radius(cluster_radius)
@@ -504,28 +440,6 @@ pub(crate) fn side_nav_bar(data: SideNavBarData) -> Element<'static, NavBarMessa
         .width(Length::Fixed(nav_width))
         .center_x(Length::Fixed(nav_width))
         .boxed();
-
-    let popover_items: Vec<(i32, String, String, bool)> = library_rows
-        .into_iter()
-        .map(|(id, name, song_count, checked)| {
-            let right_label = song_count
-                .map(super::format_count_with_commas)
-                .unwrap_or_default();
-            (id, name, right_label, checked)
-        })
-        .collect();
-    let library_popover = super::checkbox_dropdown::library_selector_popover(
-        popover_items,
-        active_library_count,
-        library_count,
-        NavBarMessage::LibraryToggle,
-        |bounds| NavBarMessage::LibraryOpenChange {
-            open: bounds.is_some(),
-            trigger_bounds: bounds,
-        },
-        library_selector_open,
-        library_selector_bounds,
-    );
 
     // Wrap each tab card in a 4-px-gutter row in rounded mode so the
     // cards float inside the 64-px sidebar with even left/right
@@ -576,8 +490,8 @@ pub(crate) fn side_nav_bar(data: SideNavBarData) -> Element<'static, NavBarMessa
     // The Harbour longship in its cell; `None` while the user hides it.
     let harbour: Option<Element<'static, NavBarMessage>> = data.show_harbour.then(|| {
         container(super::nav_bar::harbour_nav_button(
-            data.harbour_active,
-            nav_focus == Some(NavFocus::Harbour),
+            TabState::new(data.harbour_active, nav_focus == Some(NavFocus::Harbour)),
+            place,
             ICON_TAB_HEIGHT,
         ))
         .width(Length::Fixed(nav_width))
@@ -612,13 +526,13 @@ pub(crate) fn side_nav_bar(data: SideNavBarData) -> Element<'static, NavBarMessa
     };
     // The cluster's rule closes it off from the tabs; with nothing in the
     // cluster there is nothing to close off.
-    let library_shows = data.show_library_picker && data.library_count > 1;
+    let library_shows =
+        data.show_library_picker && super::library_filter_trigger::has_picker(data.library_count);
     let cluster_has_items = start_menu.is_some() || start_harbour.is_some() || library_shows;
     let cluster = iced::widget::Column::<Element<'static, NavBarMessage>>::new()
         .extend(start_menu)
         .extend(start_harbour)
         .push(library_trigger)
-        .push(library_popover.boxed())
         .extend(cluster_has_items.then(separator))
         .spacing(stack_spacing)
         .width(Length::Fixed(nav_width));

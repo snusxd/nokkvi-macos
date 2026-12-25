@@ -158,6 +158,8 @@ pub struct InterfaceSettingsData {
     pub player_bar_over_cover_auto_hide: bool,
     /// Lock Pane Sizes toggle.
     pub lock_pane_sizes: bool,
+    /// One Strip toggle.
+    pub nav_one_strip: bool,
     /// App Menu Button at End toggle.
     pub nav_menu_at_end: bool,
     /// Scrollbar visibility label (On hover / Always / Hidden).
@@ -244,6 +246,7 @@ impl InterfaceSettingsData {
             player_bar_card_position: live.player_bar_card_position.as_label().into(),
             player_bar_over_cover_auto_hide: live.player_bar_over_cover_auto_hide,
             lock_pane_sizes: live.lock_pane_sizes,
+            nav_one_strip: live.nav_one_strip,
             nav_menu_at_end: live.nav_menu_at_end,
             scrollbar_visibility: live.scrollbar_visibility.as_label().into(),
             icon_set: live.icon_set.as_label().into(),
@@ -312,6 +315,7 @@ impl Default for InterfaceSettingsData {
             player_bar_card_position: Cow::Borrowed("test-default"),
             player_bar_over_cover_auto_hide: true,
             lock_pane_sizes: false,
+            nav_one_strip: true,
             nav_menu_at_end: false,
             scrollbar_visibility: Cow::Borrowed("test-default"),
             icon_set: Cow::Borrowed("test-default"),

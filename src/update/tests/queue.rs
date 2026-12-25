@@ -1463,6 +1463,13 @@ async fn queue_perf_probe() {
         eprintln!(
             "[queue_perf_probe] {label:<14} {per_build:>12.2?} per build ({shown} rows shown)"
         );
+        // The whole page: its rows, its toolbar and the total it shows.
+        let start = std::time::Instant::now();
+        for _ in 0..EVENTS {
+            std::hint::black_box(app.page_content(crate::View::Queue, ArtworkBleed::NONE));
+        }
+        let per_page = start.elapsed() / EVENTS;
+        eprintln!("[queue_perf_probe] {label:<14} {per_page:>12.2?} per page");
     }
 
     let _ = std::fs::remove_file(db_path);
@@ -1521,10 +1528,16 @@ fn build_queue_view_data_matches_settings_and_counts() {
         vd.stable_viewport,
         "stable_viewport must wire from settings.stable_viewport"
     );
-    assert!(
-        !vd.show_default_playlist_chip,
-        "show_default_playlist_chip must wire from settings.queue_show_default_playlist"
+    let toolbar = app.queue_toolbar_data(
+        vd.chrome.header_room().expect("the queue draws its header"),
+        &vd.queue_songs,
+        &vd.chrome,
     );
+    assert_eq!(
+        toolbar.default_playlist_name, None,
+        "the default playlist's pin must wire from settings.queue_show_default_playlist"
+    );
+    assert_eq!(toolbar.base.total, 7, "the toolbar counts the same total");
     assert_eq!(
         vd.total_queue_count, 7,
         "total_queue_count must use the progressive loading total"
@@ -3133,12 +3146,13 @@ fn batch_drop_through_root_past_the_end_appends() {
 
 /// A 40-row queue with the playing playlist's detail block open, at a window
 /// height where the block changes the slot count (and at least 9 rows
-/// render). Holds the theme lock for the test's lifetime so the artwork /
-/// auto-hide atomics stay put.
-fn detail_drag_app() -> (crate::Nokkvi, parking_lot::MutexGuard<'static, ()>) {
+/// render). Holds the theme lock and the Full toolbar (the detail block opens
+/// only under it) for the test's lifetime, so the artwork / auto-hide atomics
+/// stay put.
+fn detail_drag_app() -> (crate::Nokkvi, crate::test_helpers::FullToolbar) {
     use nokkvi_data::types::player_settings::ArtworkColumnMode;
 
-    let guard = crate::theme::THEME_MODE_LOCK.lock();
+    let guard = crate::test_helpers::FullToolbar::locked();
     crate::theme::set_artwork_column_mode(ArtworkColumnMode::Auto);
     crate::theme::set_autohide_toolbar(false);
 

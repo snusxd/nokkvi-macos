@@ -68,6 +68,25 @@ define_settings! {
                 read_field: |d| d.nav_layout.as_ref(),
             },
         },
+        NavOneStrip {
+            key: "general.nav_one_strip",
+            value_type: Bool,
+            setter: |mgr, v: bool| mgr.set_nav_one_strip(v),
+            toml_apply: |ts, p| p.nav_one_strip = ts.nav_one_strip,
+            read: |src, out| out.nav_one_strip = src.nav_one_strip,
+            write: |ps, ts| ts.nav_one_strip = ps.nav_one_strip,
+            ui_meta: {
+                label: "One Strip",
+                category: "Navigation",
+                subtitle: Some(
+                    "On: the tabs and the toolbar of the list under them share one line, and \
+                     the list gets the room. Two strips stay where no list is right under the \
+                     tabs: lists side by side, song info in the top bar, artwork above the \
+                     list. Off: always two strips.",
+                ),
+                read_field: |d| d.nav_one_strip,
+            },
+        },
         NavDisplayModeSetting {
             key: "general.nav_display_mode",
             value_type: Enum,
@@ -1038,7 +1057,7 @@ mod tests {
             autohide_toolbar_height: 6,
             autohide_toolbar_grip: true,
             autohide_collapsed_appearance: "Hairline".into(),
-            toolbar_style: "Full".into(),
+            toolbar_style: "Compact".into(),
             mini_player_show_volume: true,
             mini_player_show_modes: true,
             mini_player_show_artwork: true,
@@ -1057,6 +1076,7 @@ mod tests {
             player_bar_card_position: "Bottom".into(),
             player_bar_over_cover_auto_hide: true,
             lock_pane_sizes: false,
+            nav_one_strip: true,
             nav_menu_at_end: false,
             scrollbar_visibility: "Always".into(),
             icon_set: "Phosphor".into(),
@@ -1106,10 +1126,10 @@ mod tests {
     /// `*_artwork_overlay`) plus the conditional `artwork_column_stretch_fit`
     /// stay hand-written.
     #[test]
-    fn build_interface_tab_settings_items_emits_forty_three_rows() {
+    fn build_interface_tab_settings_items_emits_forty_four_rows() {
         let data = default_interface_data();
         let entries = build_interface_tab_settings_items(&data);
-        assert_eq!(entries.len(), 43);
+        assert_eq!(entries.len(), 44);
         for e in &entries {
             assert!(matches!(e, SettingsEntry::Item(_)));
         }
@@ -1391,6 +1411,7 @@ mod tests {
     fn tab_interface_settings_lists_migrated_keys() {
         let keys: Vec<&str> = TAB_INTERFACE_SETTINGS.iter().map(|d| d.key).collect();
         assert!(keys.contains(&"general.nav_layout"));
+        assert!(keys.contains(&"general.nav_one_strip"));
         assert!(keys.contains(&"general.strip_separator"));
         assert!(keys.contains(&"general.playlists_artwork_overlay"));
         assert!(keys.contains(&"general.artwork_auto_max_pct"));
@@ -1426,7 +1447,7 @@ mod tests {
         assert!(keys.contains(&"general.player_bar_card_position"));
         assert!(keys.contains(&"general.player_bar_over_cover_auto_hide"));
         assert!(keys.contains(&"general.ui_scale"));
-        assert_eq!(keys.len(), 55);
+        assert_eq!(keys.len(), 56);
     }
 
     /// Read-side: `dump_interface_tab_player_settings` copies the migrated
@@ -1673,6 +1694,107 @@ mod tests {
         assert_eq!(
             TomlSettings::default().track_info_display,
             TrackInfoDisplay::PlayerBarAbove
+        );
+    }
+
+    /// One Strip ships on: with the Top navigation and the Compact toolbar the
+    /// tabs and the list's toolbar share one line unless the user turns it off.
+    /// A config.toml without the key reads it on; one that says `false` keeps
+    /// it off, and the off survives the round trip.
+    #[test]
+    fn one_strip_ships_on() {
+        let (mut mgr, _tmp) = make_test_manager();
+        assert!(
+            mgr.get_player_settings().nav_one_strip,
+            "a fresh install has it on"
+        );
+        assert!(
+            PersistedPlayerSettings::default().nav_one_strip,
+            "absent, it is on"
+        );
+        let absent: TomlSettings = toml::from_str("").expect("parse an empty [settings]");
+        assert!(absent.nav_one_strip, "absent from config.toml, on");
+        assert!(
+            InterfaceSettingsData::default().nav_one_strip,
+            "the Settings row's default"
+        );
+
+        let result = dispatch_interface_tab_setting(
+            "general.nav_one_strip",
+            SettingValue::Bool(false),
+            &mut mgr,
+        );
+        assert!(matches!(result, Some(Ok(_))), "dispatch claimed it");
+        let live = mgr.get_player_settings();
+        assert!(!live.nav_one_strip);
+
+        let ts: TomlSettings = toml::from_str("nav_one_strip = false\n").expect("parse [settings]");
+        let mut p = PersistedPlayerSettings::default();
+        apply_toml_interface_tab(&ts, &mut p);
+        assert!(!p.nav_one_strip, "a config that says false keeps it off");
+        let mut back = TomlSettings::default();
+        write_interface_tab_toml(&live, &mut back);
+        assert!(!back.nav_one_strip, "off writes back off");
+    }
+
+    /// The Compact toolbar ships as the default: the one-line strip that never
+    /// changes height. A config.toml without the key reads Compact; one that
+    /// says `full` keeps the Full bar, and Full survives the round trip.
+    #[test]
+    fn compact_toolbar_ships_on() {
+        let (mut mgr, _tmp) = make_test_manager();
+        assert_eq!(
+            mgr.get_player_settings().toolbar_style,
+            ToolbarStyle::Compact,
+            "a fresh install has it"
+        );
+        assert_eq!(
+            PersistedPlayerSettings::default().toolbar_style,
+            ToolbarStyle::Compact,
+            "absent from redb, Compact"
+        );
+        let absent: TomlSettings = toml::from_str("").expect("parse an empty [settings]");
+        assert_eq!(
+            absent.toolbar_style,
+            ToolbarStyle::Compact,
+            "absent from config.toml, Compact"
+        );
+        assert_eq!(
+            InterfaceSettingsData::from_live(
+                &crate::services::settings_tables::shipped_live_settings()
+            )
+            .toolbar_style,
+            "Compact",
+            "the Settings row's Reset to Default"
+        );
+
+        let result = dispatch_interface_tab_setting(
+            "general.toolbar_style",
+            SettingValue::Enum {
+                val: "Full".to_string(),
+                options: vec![],
+            },
+            &mut mgr,
+        );
+        assert!(matches!(result, Some(Ok(_))), "dispatch claimed it");
+        let live = mgr.get_player_settings();
+        assert_eq!(live.toolbar_style, ToolbarStyle::Full);
+
+        let ts: TomlSettings =
+            toml::from_str("toolbar_style = \"full\"\n").expect("parse [settings]");
+        let mut p = PersistedPlayerSettings::default();
+        apply_toml_interface_tab(&ts, &mut p);
+        assert_eq!(
+            p.toolbar_style,
+            ToolbarStyle::Full,
+            "a config that says full keeps Full"
+        );
+        let mut back = TomlSettings::default();
+        write_interface_tab_toml(&live, &mut back);
+        assert_eq!(
+            back.toolbar_style,
+            ToolbarStyle::Full,
+            "Full writes back Full"
         );
     }
 }

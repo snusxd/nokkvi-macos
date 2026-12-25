@@ -1993,7 +1993,7 @@ pub enum OpenMenu {
     /// gets its own discriminator.
     CheckboxDropdownPreview { trigger_bounds: iced::Rectangle },
     /// The Playlists header's create dropdown (New Playlist / New Smart
-    /// Playlist / Import .nsp…) — the QueueSync `action_dropdown` chassis.
+    /// Playlist / Import .nsp…), an action menu like `QueueSync`'s.
     PlaylistsCreate { trigger_bounds: iced::Rectangle },
     /// Queue view's server-sync action menu (push / pull the server-saved
     /// queue). A close-on-click action dropdown anchored below its header
@@ -2002,6 +2002,17 @@ pub enum OpenMenu {
     /// than a synthetic `View`. Only appears when the server advertises the
     /// `indexBasedQueue` extension and radio is inactive.
     QueueSync { trigger_bounds: iced::Rectangle },
+    /// The menu under the playing playlist's name on the queue's Compact
+    /// toolbar: save, edit, and the server's push / pull
+    /// (`views::queue::playlist_menu`).
+    QueuePlaylist { trigger_bounds: iced::Rectangle },
+    /// The "more" menu of `view`'s toolbar on a line it shares with the tabs
+    /// (One Strip), holding the buttons the line has no room for. A row of a
+    /// button that opens a menu of its own opens that menu at these bounds.
+    ToolbarMore {
+        view: View,
+        trigger_bounds: iced::Rectangle,
+    },
     /// Right-click context menu, anchored to the screen-space cursor position
     /// captured at click time. `id` disambiguates between widget instances
     /// (slot rows, browsing-panel rows, the now-playing strip), which matters
@@ -2010,10 +2021,14 @@ pub enum OpenMenu {
         id: ContextMenuId,
         position: iced::Point,
     },
-    /// Library filter popover anchored below the nav-bar trigger. The bounds
-    /// are captured at click time so the overlay positioning matches the
-    /// other dropdown overlays (column dropdown, similar columns).
-    LibrarySelector { trigger_bounds: iced::Rectangle },
+    /// Library filter popover, anchored below the trigger of the `host` that
+    /// draws it. The bounds are captured at click time so the overlay
+    /// positioning matches the other dropdown overlays (column dropdown,
+    /// similar columns).
+    LibrarySelector {
+        host: LibraryHost,
+        trigger_bounds: iced::Rectangle,
+    },
 }
 
 impl OpenMenu {
@@ -2023,14 +2038,21 @@ impl OpenMenu {
     /// once, here, by the compiler-checked match.
     pub fn anchor(&self) -> MenuAnchor {
         match self {
-            Self::CheckboxDropdown { view, .. } => MenuAnchor::Header(MenuHeader::View(*view)),
+            // A view's own dropdown, and its "more" menu
+            Self::CheckboxDropdown { view, .. } | Self::ToolbarMore { view, .. } => {
+                MenuAnchor::Header(MenuHeader::View(*view))
+            }
             Self::CheckboxDropdownSimilar { .. } => MenuAnchor::Header(MenuHeader::Similar),
             Self::CheckboxDropdownPreview { .. } => MenuAnchor::Header(MenuHeader::RulesPreview),
             Self::PlaylistsCreate { .. } => MenuAnchor::Header(MenuHeader::View(View::Playlists)),
-            Self::QueueSync { .. } => MenuAnchor::Header(MenuHeader::View(View::Queue)),
-            Self::Hamburger | Self::PlayerModes | Self::LibrarySelector { .. } => {
-                MenuAnchor::Chrome
+            Self::QueueSync { .. } | Self::QueuePlaylist { .. } => {
+                MenuAnchor::Header(MenuHeader::View(View::Queue))
             }
+            Self::LibrarySelector { host, .. } => match host {
+                LibraryHost::Bar => MenuAnchor::Chrome,
+                LibraryHost::Toolbar(view) => MenuAnchor::Header(MenuHeader::View(*view)),
+            },
+            Self::Hamburger | Self::PlayerModes => MenuAnchor::Chrome,
             // In a pane of the content area, like a panel's own menu.
             Self::NavPaneMenu => MenuAnchor::Content,
             Self::Context { id, .. } => match id {
@@ -2055,21 +2077,52 @@ impl OpenMenu {
         }
     }
 
+    /// Whether this menu hangs from a button at `bounds` (a toolbar's "more"
+    /// button opens the menus folded into it there).
+    pub fn hangs_from(&self, bounds: iced::Rectangle) -> bool {
+        match self {
+            Self::CheckboxDropdown { trigger_bounds, .. }
+            | Self::PlaylistsCreate { trigger_bounds }
+            | Self::QueueSync { trigger_bounds }
+            | Self::QueuePlaylist { trigger_bounds } => *trigger_bounds == bounds,
+            Self::Hamburger
+            | Self::NavPaneMenu
+            | Self::PlayerModes
+            | Self::CheckboxDropdownSimilar { .. }
+            | Self::CheckboxDropdownPreview { .. }
+            | Self::ToolbarMore { .. }
+            | Self::Context { .. }
+            | Self::LibrarySelector { .. } => false,
+        }
+    }
+
     /// Whether this menu hangs from `header`'s toolbar.
     pub fn is_on_header(&self, header: MenuHeader) -> bool {
         self.anchor() == MenuAnchor::Header(header)
     }
 }
 
+/// What draws the library picker's trigger. One place at a time: they share
+/// one popover and its open flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryHost {
+    /// The top bar or the sidebar.
+    Bar,
+    /// A view's toolbar, while a Navigation pane draws the navigation
+    /// (`Nokkvi::library_toolbar_view`).
+    Toolbar(View),
+}
+
 /// What an [`OpenMenu`] hangs from; see [`OpenMenu::anchor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAnchor {
     /// A slot-list header's toolbar: the columns cog, the Playlists create
-    /// menu, the queue's server-sync menu. The overlay renders from trigger
+    /// menu, the queue's server-sync and playlist menus, the library picker
+    /// while a toolbar carries it. The overlay renders from trigger
     /// bounds stored at click time, so it outlives a collapsed header.
     Header(MenuHeader),
     /// The app chrome bars: the hamburger (top nav, side nav or player bar),
-    /// the player-bar modes menu, the library selector and the now-playing
+    /// the player-bar modes menu, a bar's library picker and the now-playing
     /// strip's context menu. Theater Mode shows only the player bar, so any
     /// Chrome menu open there rides its sliding bar.
     Chrome,
@@ -2391,6 +2444,12 @@ pub enum Message {
     /// The pointer left the window: the player bar lifted over a cover
     /// (Over the Cover) is no longer under it.
     CursorLeftWindow,
+    /// The widget that holds the keyboard after a left press (`None`: none
+    /// with an id). iced's text input takes the focus on a click and gives it
+    /// up to a press anywhere else without a message of ours, so each page's
+    /// `search_input_focused` is set from this
+    /// (`Nokkvi::settle_search_focus`).
+    SearchFocusSettled(Option<iced::widget::Id>),
     /// The pointer moved while a widget held the moves (a slider or a seek
     /// handle dragging), which the cursor stream skips for the cross-pane
     /// drag: the player bar lifted over a cover notes where the pointer
@@ -2612,14 +2671,28 @@ mod tests {
                 },
                 MenuAnchor::Header(MenuHeader::View(View::Queue)),
             ),
+            (
+                OpenMenu::QueuePlaylist {
+                    trigger_bounds: bounds,
+                },
+                MenuAnchor::Header(MenuHeader::View(View::Queue)),
+            ),
             (OpenMenu::Hamburger, MenuAnchor::Chrome),
             (OpenMenu::NavPaneMenu, MenuAnchor::Content),
             (OpenMenu::PlayerModes, MenuAnchor::Chrome),
             (
                 OpenMenu::LibrarySelector {
+                    host: LibraryHost::Bar,
                     trigger_bounds: bounds,
                 },
                 MenuAnchor::Chrome,
+            ),
+            (
+                OpenMenu::LibrarySelector {
+                    host: LibraryHost::Toolbar(View::Radios),
+                    trigger_bounds: bounds,
+                },
+                MenuAnchor::Header(MenuHeader::View(View::Radios)),
             ),
             (at(ContextMenuId::Strip), MenuAnchor::Chrome),
             (

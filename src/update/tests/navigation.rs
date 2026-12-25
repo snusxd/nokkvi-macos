@@ -490,6 +490,7 @@ mod nav_hidden_items {
 
         let bounds = iced::Rectangle::new(Point::ORIGIN, iced::Size::new(32.0, 32.0));
         app.open_menu = Some(OpenMenu::LibrarySelector {
+            host: crate::app_message::LibraryHost::Bar,
             trigger_bounds: bounds,
         });
         app.set_nav_item_hidden(NavItem::Harbour, true);
@@ -2848,6 +2849,8 @@ mod nav_button_ends {
     /// locks the settings with `blocking_lock`: not inside a `#[tokio::test]`.
     #[test]
     fn move_to_other_end_flips_the_app_menus_setting_and_closes_the_menu() {
+        // The settings load it ends in mirrors every theme atomic.
+        let _guard = crate::theme::THEME_MODE_LOCK.lock();
         let runtime = tokio::runtime::Runtime::new().expect("a runtime");
         let (mut app, _path) = runtime.block_on(super::super::library::test_app_with_shell());
         app.start_view_applied = true;

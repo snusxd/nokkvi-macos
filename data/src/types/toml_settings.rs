@@ -194,6 +194,8 @@ pub struct TomlSettings {
     pub layout_rules: Vec<String>,
     /// Whether the gaps between panes resize them only in the layout editor.
     pub lock_pane_sizes: bool,
+    /// Whether the top bar and a list's Compact toolbar share one line.
+    pub nav_one_strip: bool,
     /// Whether the app menu button sits at the navigation's end.
     pub nav_menu_at_end: bool,
     pub horizontal_volume: bool,
@@ -208,7 +210,7 @@ pub struct TomlSettings {
     pub autohide_toolbar_grip: bool,
     /// What the collapsed auto-hide toolbar shows (default Count strip).
     pub autohide_collapsed_appearance: CollapsedAppearance,
-    /// The view-header toolbar's size (default Full).
+    /// The view-header toolbar's size (default Compact).
     pub toolbar_style: ToolbarStyle,
     pub mini_player_show_volume: bool,
     pub mini_player_show_modes: bool,
@@ -536,13 +538,14 @@ impl Default for TomlSettings {
             saved_layouts: Vec::new(),
             layout_rules: Vec::new(),
             lock_pane_sizes: false,
+            nav_one_strip: true,
             nav_menu_at_end: false,
             horizontal_volume: false,
             autohide_toolbar: false,
             autohide_toolbar_height: 4,
             autohide_toolbar_grip: true,
             autohide_collapsed_appearance: CollapsedAppearance::CountStrip,
-            toolbar_style: ToolbarStyle::Full,
+            toolbar_style: ToolbarStyle::Compact,
             mini_player_show_volume: true,
             mini_player_show_modes: true,
             mini_player_show_artwork: true,

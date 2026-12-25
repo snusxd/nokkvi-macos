@@ -498,6 +498,108 @@ pub(crate) fn make_settings_view_data() -> crate::views::SettingsViewData {
     }
 }
 
+/// The software renderer: it lays out and measures text as the window does,
+/// and needs no GPU.
+pub(crate) async fn software_renderer() -> iced::Renderer {
+    use iced::advanced::renderer::{Headless, Settings};
+    <iced::Renderer as Headless>::new(Settings::default(), Some("tiny-skia"))
+        .await
+        .expect("the software renderer needs no GPU")
+}
+
+/// The size `element` takes in at most `max`.
+pub(crate) fn laid_out<M>(
+    renderer: &iced::Renderer,
+    mut element: iced::Element<'_, M>,
+    max: iced::Size,
+) -> iced::Size {
+    mount(renderer, &mut element, max).size
+}
+
+/// What a left press does to an element.
+pub(crate) struct Pressed<M> {
+    pub sent: Vec<M>,
+    /// The press was taken, whether or not it sent something.
+    pub captured: bool,
+}
+
+/// Press the left button at `(x, y)` on `element`, laid out in at most `max`.
+pub(crate) fn press<M>(
+    renderer: &iced::Renderer,
+    mut element: iced::Element<'_, M>,
+    max: iced::Size,
+    (x, y): (f32, f32),
+) -> Pressed<M> {
+    use iced::{
+        advanced::{
+            Layout, Shell, Widget as _,
+            shell::{Bus, Waker},
+        },
+        mouse, window,
+    };
+    static HEADLESS: window::Headless = window::Headless;
+    let mut tree = mount(renderer, &mut element, max);
+    let mut bus = Bus::new();
+    let mut shell = Shell::new(&HEADLESS, Waker::noop(), &mut bus);
+    let laid_out = Layout::new(tree.size);
+    element.update(
+        &mut tree,
+        &iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        laid_out,
+        mouse::Cursor::Available(iced::Point::new(x, y)),
+        renderer,
+        &mut shell,
+        &iced::Rectangle::with_size(max),
+    );
+    let captured = shell.is_event_captured();
+    Pressed {
+        sent: bus.drain().map(|(message, _)| message).collect(),
+        captured,
+    }
+}
+
+/// `element`'s widget tree, laid out in at most `max`.
+pub(crate) fn mount<M>(
+    renderer: &iced::Renderer,
+    element: &mut iced::Element<'_, M>,
+    max: iced::Size,
+) -> iced::advanced::widget::Tree {
+    use iced::advanced::{Widget as _, layout::Limits, widget::Tree};
+    let mut tree = Tree::new(&*element);
+    tree.diff(&mut *element);
+    element.layout(&mut tree, renderer, &Limits::new(iced::Size::ZERO, max));
+    tree
+}
+
+/// The Full toolbar for a test that measures it; the shipped Compact (what
+/// the test binary starts on, and what every settings load of the shipped
+/// settings writes) comes back when it drops. The style is process-global:
+/// [`FullToolbar::locked`] takes `THEME_MODE_LOCK` for the guard's life,
+/// [`FullToolbar::under_held_lock`] is for a test that already holds it.
+pub(crate) struct FullToolbar {
+    _lock: Option<parking_lot::MutexGuard<'static, ()>>,
+}
+
+impl FullToolbar {
+    pub(crate) fn locked() -> Self {
+        let lock = crate::theme::THEME_MODE_LOCK.lock();
+        crate::theme::set_toolbar_style(nokkvi_data::types::player_settings::ToolbarStyle::Full);
+        Self { _lock: Some(lock) }
+    }
+
+    pub(crate) fn under_held_lock() -> Self {
+        crate::theme::set_toolbar_style(nokkvi_data::types::player_settings::ToolbarStyle::Full);
+        Self { _lock: None }
+    }
+}
+
+impl Drop for FullToolbar {
+    fn drop(&mut self) {
+        // Runs before the lock field is released.
+        crate::theme::set_toolbar_style(nokkvi_data::types::player_settings::ToolbarStyle::Compact);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

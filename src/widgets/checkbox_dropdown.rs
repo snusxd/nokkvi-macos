@@ -9,40 +9,24 @@
 //! - **Checkbox rows** (multi-toggle UIs, e.g. per-column visibility): a styled
 //!   checkbox glyph (the shared [`super::checkbox_glyph::element`]) + label. The
 //!   menu **stays open** on click so the user can flip several toggles in one
-//!   open (`close_on_click = false`). See [`checkbox_dropdown`] /
+//!   open (`close_on_click = false`). See [`MenuRows::Checks`] /
 //!   [`library_selector_popover`].
 //! - **Action rows** (one-shot fire-and-close, e.g. the Queue server-sync
 //!   push/pull menu): a leading action icon + label + optional dim consequence
 //!   subtitle, **no** checkbox glyph. The menu **closes** on click
 //!   (`close_on_click = true`, publishing `on_open_change(None)` alongside the
-//!   row's action). See [`action_dropdown`].
+//!   row's action). See [`action_menu`].
 //!
 //! Mirrors [`crate::widgets::context_menu`] but with a **left-click trigger**
 //! (vs right-click) **anchored below the trigger** (vs at the cursor).
 //!
-//! Two entry points share the same widget chassis (overlay positioning,
-//! escape / click-outside, persisted hover state):
-//!
-//! 1. [`checkbox_dropdown`] — **single-column rows** with `&'static str` labels,
-//!    used by view-header column-visibility menus. Renders its own trigger
-//!    button (icon + tooltip chrome).
-//! 2. [`library_selector_popover`] — **two-column rows** with owned `String`
-//!    name + right-aligned dim metadata label. The trigger is supplied
-//!    externally (the nav-bar `library_filter_trigger` widget has its own
-//!    icon + count + pip chrome that the standard trigger button can't
-//!    represent); this constructor only renders the overlay panel.
-//!
-//! ```ignore
-//! checkbox_dropdown(
-//!     "assets/icons/columns-3-cog.svg",
-//!     "Show/hide columns",
-//!     vec![
-//!         (Col::Stars, "Stars", state.stars),
-//!         (Col::Album, "Album", state.album),
-//!     ],
-//!     Message::ToggleColumn,  // bare tuple-variant constructor
-//! )
-//! ```
+//! A view header's menu button is data, a [`HeaderMenu`], until the toolbar
+//! draws it ([`HeaderMenu::button`]): an icon cell that opens either family.
+//! Two more doors onto the chassis take a trigger drawn elsewhere:
+//! [`action_menu`] (the queue's playlist name) and [`library_selector_popover`],
+//! whose **two-column rows** have an owned `String` name + right-aligned dim
+//! metadata label and whose trigger is the navigation's or a toolbar's
+//! `library_filter_trigger`.
 
 use iced::{
     Element, Event, Length, Point, Rectangle, Size, Theme, Vector, Widget as _,
@@ -51,51 +35,22 @@ use iced::{
         widget::{self, tree},
     },
     mouse,
-    widget::{column, container, mouse_area, row, svg, text, tooltip},
+    widget::{column, container, mouse_area, row, svg, text},
 };
 
 use crate::{
+    app_message::OpenMenu,
     theme,
     widgets::{
         menu_constants::{MENU_ICON_SIZE, MENU_MIN_WIDTH, MENU_TEXT_SIZE, menu_layer_bounds},
         menu_dismiss,
+        view_header::IconCell,
     },
 };
 
-/// Trigger-button glyph size (px). Matches the 18 px icon used by
-/// `view_header::header_icon_cell` so the column-dropdown trigger reads at
-/// the same visual weight as the sibling sort/refresh/center icons.
-const TRIGGER_ICON_SIZE: f32 = 18.0;
-
-/// A dropdown's trigger button: its icon, its tooltip and where it sits.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct DropdownTrigger {
-    pub icon: &'static str,
-    pub tooltip: &'static str,
-    pub size: TriggerSize,
-}
-
-impl DropdownTrigger {
-    /// The columns cog every column-visibility menu opens from.
-    pub(crate) const fn columns(size: TriggerSize) -> Self {
-        Self {
-            icon: "assets/icons/columns-3-cog.svg",
-            tooltip: "Show/hide columns",
-            size,
-        }
-    }
-}
-
-/// Where a dropdown's trigger button sits, which decides its size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TriggerSize {
-    /// A 44×50 icon cell, whatever the toolbar style (the rules editor's
-    /// preview pane, which is no view header).
-    Full,
-    /// A view-header button: the Full toolbar's 44×50 cell, or the Compact
-    /// toolbar's small one.
-    Toolbar,
-}
+/// The columns cog every column-visibility menu opens from.
+const COLUMNS_ICON: &str = "assets/icons/columns-3-cog.svg";
+const COLUMNS_LABEL: &str = "Show/hide columns";
 
 /// Max width of the name column in two-column rows (px). Sized for the
 /// wider `LIBRARY_SELECTOR_WIDTH` so longer library names ("Longmont
@@ -107,11 +62,19 @@ const MAX_NAME_WIDTH: f32 = 220.0;
 /// `MENU_MIN_WIDTH` — only the library selector overrides this.
 const LIBRARY_SELECTOR_WIDTH: f32 = 340.0;
 
-/// Width of the [`action_dropdown`] popover (px). Wider than the column
-/// dropdowns' `MENU_MIN_WIDTH` so a two-line action row's consequence subtitle
-/// ("Replaces the queue saved on the server") fits without ellipsizing; a wider
-/// active font wraps rather than truncates inside this fixed width.
+/// Narrowest an action menu gets (px): wider than the column dropdowns'
+/// `MENU_MIN_WIDTH`, for its two-line rows. A row that needs more in the font
+/// in use widens the menu ([`action_row_width`]).
 const ACTION_MENU_WIDTH: f32 = 300.0;
+/// Text size of an action row's subtitle.
+const ACTION_SUBTITLE_SIZE: f32 = MENU_TEXT_SIZE - 2.0;
+/// Gap between an action row's icon and its text.
+const ACTION_ICON_GAP: f32 = 10.0;
+/// An action row's side padding.
+const ACTION_PAD_LEFT: f32 = 10.0;
+const ACTION_PAD_RIGHT: f32 = 16.0;
+/// Padding between a menu's rows and its frame.
+const MENU_PADDING: f32 = 4.0;
 
 /// One row in the dropdown menu. Single-column rows carry a static label
 /// (used by view-header column dropdowns); two-column rows carry an owned
@@ -131,7 +94,7 @@ enum DropdownItemData<Key> {
     },
     /// A one-shot ACTION row (not a toggle): a leading action icon + a label +
     /// an optional dim consequence subtitle. Rendered by [`dropdown_item_action`]
-    /// and used only by [`action_dropdown`], whose widget is built with
+    /// and used only by [`action_menu`], whose widget is built with
     /// `close_on_click = true` so selecting a row fires its action and closes
     /// the menu (the checkbox rows stay open across toggles).
     Action {
@@ -152,8 +115,8 @@ enum DropdownItemData<Key> {
 /// callback receives the trigger's screen-space bounds so the parent can
 /// stash them in `OpenMenu::CheckboxDropdown`. The bounds come back via
 /// `trigger_bounds` so the overlay can anchor below the trigger.
-pub(crate) fn checkbox_dropdown<'a, Key, Message>(
-    trigger: DropdownTrigger,
+fn checkbox_dropdown<'a, Key, Message>(
+    trigger: Element<'a, Message>,
     items: Vec<(Key, &'static str, bool)>,
     on_item_toggle: impl Fn(Key) -> Message + 'a,
     on_open_change: impl Fn(Option<Rectangle>) -> Message + 'a,
@@ -174,7 +137,8 @@ where
         .collect();
 
     CheckboxDropdown {
-        trigger: trigger_button(trigger.icon, trigger.tooltip, trigger.size),
+        trigger,
+        edge: MenuEdge::Right,
         items,
         on_item_toggle: Box::new(on_item_toggle),
         on_open_change: Box::new(on_open_change),
@@ -187,26 +151,174 @@ where
     }
 }
 
-/// Build an ACTION dropdown anchored to a header trigger icon: a close-on-click
-/// menu of one-shot actions (leading icon + label + optional consequence
-/// subtitle), as opposed to the stay-open checkbox rows of [`checkbox_dropdown`].
-///
-/// Reuses the shared header-anchored-menu chassis (trigger-bounds capture,
-/// single-active `OpenMenu` mutual exclusion, Escape / outside-press dismissal,
-/// shadow-halo anchoring) for a *fire-and-close* menu: each row publishes
-/// `on_select(key)` and the widget additionally publishes `on_open_change(None)`
-/// in the same frame so the menu closes. Used by the Queue view's server-sync
-/// (push / pull) menu.
-///
-/// Precedent: group **two or more related, occasional, consequential** actions
-/// behind one neutral trigger; keep frequent or standalone actions (Refresh,
-/// center-on-playing) as direct header buttons.
+/// A view header's menu button as data: the toolbar draws it as an icon cell
+/// that opens the menu ([`Self::button`]), and whoever lists the toolbar's
+/// buttons has its icon, its name and its rows.
+pub(crate) struct HeaderMenu<'a, Message> {
+    pub icon: &'static str,
+    pub label: &'static str,
+    pub rows: MenuRows<Message>,
+    /// Sent with the button's bounds when a press opens the menu (the overlay
+    /// hangs from them) and with `None` when it closes.
+    pub on_open_change: Box<dyn Fn(Option<Rectangle>) -> Message + 'a>,
+    /// Those bounds while the menu is open.
+    pub open_at: Option<Rectangle>,
+}
+
+/// A [`HeaderMenu`]'s rows, each with the message it sends.
+pub(crate) enum MenuRows<Message> {
+    /// Toggles, `(message, label, checked)`: the menu stays open across them.
+    Checks(Vec<(Message, &'static str, bool)>),
+    /// One-shot commands, `(message, icon, label, subtitle)`: picking one
+    /// closes the menu. An empty subtitle keeps the row to one line.
+    ///
+    /// Precedent: group **two or more related, occasional, consequential**
+    /// commands behind one neutral button; keep frequent or standalone ones
+    /// (Refresh, center-on-playing) as buttons of their own.
+    Actions(Vec<(Message, &'static str, &'static str, &'static str)>),
+}
+
+impl<'a, Message: Clone + 'a> HeaderMenu<'a, Message> {
+    /// A menu of one-shot commands. `opens` names the `OpenMenu` it is while
+    /// open.
+    pub(crate) fn actions(
+        icon: &'static str,
+        label: &'static str,
+        rows: Vec<(Message, &'static str, &'static str, &'static str)>,
+        opens: impl Fn(Rectangle) -> OpenMenu + 'a,
+        on_set_open_menu: fn(Option<OpenMenu>) -> Message,
+        open_at: Option<Rectangle>,
+    ) -> Self {
+        Self {
+            icon,
+            label,
+            rows: MenuRows::Actions(rows),
+            on_open_change: Box::new(move |bounds| on_set_open_menu(bounds.map(&opens))),
+            open_at,
+        }
+    }
+
+    /// The columns cog: one toggle per column.
+    pub(crate) fn columns<Key>(
+        columns: Vec<(Key, &'static str, bool)>,
+        on_toggle: impl Fn(Key) -> Message,
+        opens: impl Fn(Rectangle) -> OpenMenu + 'a,
+        on_set_open_menu: fn(Option<OpenMenu>) -> Message,
+        open_at: Option<Rectangle>,
+    ) -> Self {
+        Self {
+            icon: COLUMNS_ICON,
+            label: COLUMNS_LABEL,
+            rows: MenuRows::Checks(
+                columns
+                    .into_iter()
+                    .map(|(key, label, checked)| (on_toggle(key), label, checked))
+                    .collect(),
+            ),
+            on_open_change: Box::new(move |bounds| on_set_open_menu(bounds.map(&opens))),
+            open_at,
+        }
+    }
+
+    /// [`Self::columns`] on the toolbar of one of the app's views.
+    pub(crate) fn view_columns<Key>(
+        view: crate::View,
+        columns: Vec<(Key, &'static str, bool)>,
+        on_toggle: impl Fn(Key) -> Message,
+        on_set_open_menu: fn(Option<OpenMenu>) -> Message,
+        open_at: Option<Rectangle>,
+    ) -> Self {
+        Self::columns(
+            columns,
+            on_toggle,
+            move |trigger_bounds| OpenMenu::CheckboxDropdown {
+                view,
+                trigger_bounds,
+            },
+            on_set_open_menu,
+            open_at,
+        )
+    }
+
+    /// The icon button that opens it, `cell` in size: the menu hangs from the
+    /// cell's lower edge. A tooltip that hangs below the cell (on the line the
+    /// toolbar shares with the tabs) is left out while the menu is open: the
+    /// menu covered all of it but its end.
+    pub(crate) fn button(self, cell: IconCell) -> CheckboxDropdown<'a, usize, Message> {
+        let trigger = trigger_button(self.icon, self.label, cell, self.open_at.is_some());
+        self.under(trigger)
+    }
+
+    /// The menu alone, with no button of its own: it hangs from the bounds it
+    /// was opened at. A toolbar that folds this button into its "more" menu
+    /// mounts it there, and the "more" row opens it at that menu's button.
+    pub(crate) fn unbuttoned(self) -> CheckboxDropdown<'a, usize, Message> {
+        self.under(
+            iced::widget::Space::new()
+                .width(Length::Fixed(0.0))
+                .height(Length::Fixed(0.0))
+                .boxed(),
+        )
+    }
+
+    fn under(self, trigger: Element<'a, Message>) -> CheckboxDropdown<'a, usize, Message> {
+        let Self {
+            icon: _,
+            label: _,
+            rows,
+            on_open_change,
+            open_at,
+        } = self;
+        match rows {
+            MenuRows::Checks(rows) => {
+                let (messages, items): (Vec<_>, Vec<_>) = rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(row, (message, label, checked))| (message, (row, label, checked)))
+                    .unzip();
+                checkbox_dropdown(
+                    trigger,
+                    items,
+                    move |row: usize| messages[row].clone(),
+                    on_open_change,
+                    open_at.is_some(),
+                    open_at,
+                )
+            }
+            MenuRows::Actions(rows) => {
+                let (messages, items): (Vec<_>, Vec<_>) = rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(row, (message, icon, label, subtitle))| {
+                        (message, (row, icon, label, subtitle))
+                    })
+                    .unzip();
+                action_menu(
+                    trigger,
+                    MenuEdge::Right,
+                    items,
+                    move |row: usize| messages[row].clone(),
+                    on_open_change,
+                    open_at.is_some(),
+                    open_at,
+                )
+            }
+        }
+    }
+}
+
+/// A menu of one-shot commands under a trigger the caller draws (the queue's
+/// playlist name), hung from the `edge` of it the caller picks: a
+/// *fire-and-close* menu, where each row publishes `on_select(key)` and the
+/// widget publishes `on_open_change(None)` in the same frame. The whole trigger
+/// is the button: a left press on it opens and closes the menu and reaches
+/// nothing inside it.
 ///
 /// Items are `(key, icon_path, label, subtitle)`; pass `""` for `subtitle` to
 /// keep a row single-line.
-pub(crate) fn action_dropdown<'a, Key, Message>(
-    trigger_icon: &'static str,
-    tooltip: &'static str,
+pub(crate) fn action_menu<'a, Key, Message>(
+    trigger: Element<'a, Message>,
+    edge: MenuEdge,
     items: Vec<(Key, &'static str, &'static str, &'static str)>,
     on_select: impl Fn(Key) -> Message + 'a,
     on_open_change: impl Fn(Option<Rectangle>) -> Message + 'a,
@@ -217,6 +329,10 @@ where
     Key: Copy + 'a,
     Message: Clone + 'a,
 {
+    let menu_width = items
+        .iter()
+        .map(|(_, _, label, subtitle)| action_row_width(label, subtitle))
+        .fold(ACTION_MENU_WIDTH, f32::max);
     let items = items
         .into_iter()
         .map(|(key, icon, label, subtitle)| DropdownItemData::Action {
@@ -228,14 +344,15 @@ where
         .collect();
 
     CheckboxDropdown {
-        trigger: trigger_button(trigger_icon, tooltip, TriggerSize::Toolbar),
+        trigger,
+        edge,
         items,
         on_item_toggle: Box::new(on_select),
         on_open_change: Box::new(on_open_change),
         is_open,
         trigger_bounds,
         header: None,
-        menu_width: ACTION_MENU_WIDTH,
+        menu_width,
         menu: None,
         close_on_click: true,
     }
@@ -290,6 +407,7 @@ where
 
     CheckboxDropdown {
         trigger: iced::widget::Space::new().boxed(),
+        edge: MenuEdge::Right,
         items,
         on_item_toggle: Box::new(on_item_toggle),
         on_open_change: Box::new(on_open_change),
@@ -305,15 +423,13 @@ where
     }
 }
 
-/// Drop-in wrapper around [`checkbox_dropdown`] that pre-builds the
-/// `OpenMenu::CheckboxDropdown { view, trigger_bounds }` open-change message
-/// so each view only supplies its column items, toggle-message constructor,
-/// and `SetOpenMenu` handler.
-pub(crate) fn view_columns_dropdown<'a, Key, Message>(
-    view: crate::View,
+/// The columns cog of the smart-playlist rules editor's preview/results pane,
+/// which is no view header and uses `OpenMenu::CheckboxDropdownPreview`
+/// because that surface has no matching `View` variant.
+pub(crate) fn preview_columns_dropdown<'a, Key, Message>(
     items: Vec<(Key, &'static str, bool)>,
     on_toggle: impl Fn(Key) -> Message + 'a,
-    on_set_open_menu: impl Fn(Option<crate::app_message::OpenMenu>) -> Message + 'a,
+    on_set_open_menu: impl Fn(Option<OpenMenu>) -> Message + 'a,
     is_open: bool,
     trigger_bounds: Option<iced::Rectangle>,
 ) -> CheckboxDropdown<'a, Key, Message>
@@ -322,12 +438,11 @@ where
     Message: Clone + 'a,
 {
     checkbox_dropdown(
-        DropdownTrigger::columns(TriggerSize::Toolbar),
+        trigger_button(COLUMNS_ICON, COLUMNS_LABEL, IconCell::full(), is_open),
         items,
         on_toggle,
         move |rect| match rect {
-            Some(b) => on_set_open_menu(Some(crate::app_message::OpenMenu::CheckboxDropdown {
-                view,
+            Some(b) => on_set_open_menu(Some(OpenMenu::CheckboxDropdownPreview {
                 trigger_bounds: b,
             })),
             None => on_set_open_menu(None),
@@ -337,64 +452,7 @@ where
     )
 }
 
-/// Like [`view_columns_dropdown`] for the Similar panel, which uses
-/// `OpenMenu::CheckboxDropdownSimilar` because `View` has no `Similar` variant.
-pub(crate) fn similar_columns_dropdown<'a, Key, Message>(
-    items: Vec<(Key, &'static str, bool)>,
-    on_toggle: impl Fn(Key) -> Message + 'a,
-    on_set_open_menu: impl Fn(Option<crate::app_message::OpenMenu>) -> Message + 'a,
-    is_open: bool,
-    trigger_bounds: Option<iced::Rectangle>,
-) -> CheckboxDropdown<'a, Key, Message>
-where
-    Key: Copy + 'a,
-    Message: Clone + 'a,
-{
-    checkbox_dropdown(
-        DropdownTrigger::columns(TriggerSize::Toolbar),
-        items,
-        on_toggle,
-        move |rect| match rect {
-            Some(b) => on_set_open_menu(Some(
-                crate::app_message::OpenMenu::CheckboxDropdownSimilar { trigger_bounds: b },
-            )),
-            None => on_set_open_menu(None),
-        },
-        is_open,
-        trigger_bounds,
-    )
-}
-
-/// Like [`view_columns_dropdown`] for the smart-playlist rules editor's
-/// preview/results pane, which uses `OpenMenu::CheckboxDropdownPreview`
-/// because that surface has no matching `View` variant.
-pub(crate) fn preview_columns_dropdown<'a, Key, Message>(
-    items: Vec<(Key, &'static str, bool)>,
-    on_toggle: impl Fn(Key) -> Message + 'a,
-    on_set_open_menu: impl Fn(Option<crate::app_message::OpenMenu>) -> Message + 'a,
-    is_open: bool,
-    trigger_bounds: Option<iced::Rectangle>,
-) -> CheckboxDropdown<'a, Key, Message>
-where
-    Key: Copy + 'a,
-    Message: Clone + 'a,
-{
-    checkbox_dropdown(
-        DropdownTrigger::columns(TriggerSize::Full),
-        items,
-        on_toggle,
-        move |rect| match rect {
-            Some(b) => on_set_open_menu(Some(
-                crate::app_message::OpenMenu::CheckboxDropdownPreview { trigger_bounds: b },
-            )),
-            None => on_set_open_menu(None),
-        },
-        is_open,
-        trigger_bounds,
-    )
-}
-
-/// Build the trigger element — a transparent 44×50 icon cell matching the
+/// Build the trigger element — a transparent icon cell matching the
 /// surrounding `view_header` icon buttons, with a `HoverOverlay` for the
 /// hover/press feedback. Square hover corners regardless of the global
 /// rounded-mode toggle: the view header itself stays flat in both modes,
@@ -403,41 +461,24 @@ where
 fn trigger_button<'a, Message: 'a>(
     icon_path: &'static str,
     tooltip_text: &'static str,
-    size: TriggerSize,
+    cell: IconCell,
+    open: bool,
 ) -> Element<'a, Message> {
-    use crate::widgets::view_header::{COMPACT_CELL_WIDTH, COUNT_STRIP_HEIGHT};
-    let compact = size == TriggerSize::Toolbar && theme::is_toolbar_compact();
-    let (icon_size, width, height, color) = if compact {
-        (13.0, COMPACT_CELL_WIDTH, COUNT_STRIP_HEIGHT, theme::fg3())
-    } else {
-        (TRIGGER_ICON_SIZE, 44.0, 50.0, theme::fg0())
-    };
     let icon = crate::embedded_svg::svg_widget(icon_path)
-        .width(Length::Fixed(icon_size))
-        .height(Length::Fixed(icon_size))
-        .style(move |_theme, _status| svg::Style { color: Some(color) });
+        .width(Length::Fixed(cell.icon))
+        .height(Length::Fixed(cell.icon))
+        .style(move |_theme, _status| svg::Style {
+            color: Some(cell.ink),
+        });
 
     let chassis = container(icon)
-        .width(Length::Fixed(width))
-        .height(Length::Fixed(height))
+        .width(Length::Fixed(cell.width))
+        .height(Length::Fixed(cell.height))
         .align_x(iced::Alignment::Center)
         .align_y(iced::Alignment::Center);
 
     let with_hover = super::hover_overlay::HoverOverlay::new(chassis).border_radius(0.0.into());
-
-    tooltip(
-        with_hover,
-        container(
-            text(tooltip_text)
-                .size(crate::theme::fs(11.0))
-                .font(theme::ui_font()),
-        )
-        .padding(4),
-        tooltip::Position::Top,
-    )
-    .gap(4)
-    .style(theme::container_tooltip)
-    .boxed()
+    super::menu_chrome::menu_tooltip(with_hover.boxed(), tooltip_text, cell.tip(), open)
 }
 
 /// Render a single dropdown item: styled checkbox glyph + label. The glyph is
@@ -559,6 +600,29 @@ fn dropdown_item_two_column<'a, Message: Clone + 'a>(
     .boxed()
 }
 
+/// Width of the action menu that shows this row on one line per text.
+fn action_row_width(label: &str, subtitle: &str) -> f32 {
+    use crate::widgets::text_measure::{TextFace, text_width};
+    let label = text_width(
+        label,
+        TextFace::new(
+            MENU_TEXT_SIZE,
+            theme::weighted_ui_font(iced::font::Weight::Medium),
+        ),
+    );
+    let subtitle = text_width(
+        subtitle,
+        TextFace::new(ACTION_SUBTITLE_SIZE, theme::ui_font()),
+    );
+    // Laid out on whole pixels.
+    label.max(subtitle).ceil()
+        + 2.0 * MENU_PADDING
+        + ACTION_PAD_LEFT
+        + MENU_ICON_SIZE
+        + ACTION_ICON_GAP
+        + ACTION_PAD_RIGHT
+}
+
 /// Render a one-shot ACTION row: leading action icon + label, with an optional
 /// dim consequence subtitle stacked under the label. No checkbox glyph (nothing
 /// is toggled). Same `HoverOverlay(container)` hover chassis as [`dropdown_item`]
@@ -587,7 +651,7 @@ fn dropdown_item_action<'a, Message: Clone + 'a>(
     if !subtitle.is_empty() {
         text_col = text_col.push(
             text(subtitle.to_string())
-                .size(crate::theme::fs(MENU_TEXT_SIZE - 2.0))
+                .size(crate::theme::fs(ACTION_SUBTITLE_SIZE))
                 .font(theme::ui_font())
                 .color(theme::fg2())
                 .boxed(),
@@ -598,7 +662,7 @@ fn dropdown_item_action<'a, Message: Clone + 'a>(
         container(icon_svg).align_y(iced::Alignment::Center),
         text_col,
     ]
-    .spacing(10)
+    .spacing(ACTION_ICON_GAP)
     .align_y(iced::Alignment::Center);
 
     mouse_area(
@@ -606,8 +670,8 @@ fn dropdown_item_action<'a, Message: Clone + 'a>(
             container(row_content)
                 .width(Length::Fill)
                 .padding(iced::Padding {
-                    left: 10.0,
-                    right: 16.0,
+                    left: ACTION_PAD_LEFT,
+                    right: ACTION_PAD_RIGHT,
                     top: 6.0,
                     bottom: 6.0,
                 })
@@ -683,7 +747,7 @@ where
     // Shared menu-panel chrome — see `widgets::menu_chrome`.
     container(column(rows).spacing(0))
         .width(Length::Fixed(menu_width))
-        .padding(4)
+        .padding(MENU_PADDING)
         .style(super::menu_chrome::container_style)
         .boxed()
 }
@@ -736,8 +800,20 @@ struct DropdownHeader {
     counter: String,
 }
 
+/// The edge of its trigger a menu lines up with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MenuEdge {
+    /// Under a trigger at the far end of a bar's controls: the menu reaches
+    /// back over the content.
+    Right,
+    /// Under a trigger that leads its bar.
+    Left,
+}
+
 pub(crate) struct CheckboxDropdown<'a, Key, Message> {
     trigger: Element<'a, Message>,
+    /// Which edge of the trigger the menu hangs from.
+    edge: MenuEdge,
     items: Vec<DropdownItemData<Key>>,
     on_item_toggle: Box<dyn Fn(Key) -> Message + 'a>,
     /// Emitted with `Some(trigger_bounds)` to request open at those bounds, or
@@ -923,6 +999,7 @@ where
                 &self.items,
                 self.header.as_ref(),
                 self.menu_width,
+                self.edge,
                 &*self.on_item_toggle,
                 &*self.on_open_change,
                 self.trigger_bounds,
@@ -959,6 +1036,7 @@ fn build_overlay<'a, 'b, Key, Message>(
     items: &[DropdownItemData<Key>],
     header: Option<&DropdownHeader>,
     menu_width: f32,
+    edge: MenuEdge,
     on_item_toggle: &dyn Fn(Key) -> Message,
     on_open_change: &'b dyn Fn(Option<Rectangle>) -> Message,
     trigger_bounds: Option<Rectangle>,
@@ -992,6 +1070,7 @@ where
             state,
             on_open_change,
             trigger_bounds + translation,
+            edge,
             close_on_click,
             renderer,
             window,
@@ -1003,26 +1082,58 @@ where
 // Menu Overlay
 // ============================================================================
 
+/// Space kept between a menu and the window's edges.
+const MENU_WINDOW_INSET: f32 = 5.0;
+/// Gap between a trigger and its menu.
+const MENU_GAP: f32 = 4.0;
+
+/// Where a menu of size `menu` goes for `trigger`: below it and level with its
+/// `edge`, so it never looks pulled away from what opened it, then moved
+/// inside the `window`. With no room below it goes above the trigger.
+fn menu_origin(trigger: Rectangle, edge: MenuEdge, menu: Size, window: Size) -> Point {
+    let x = match edge {
+        MenuEdge::Right => trigger.x + trigger.width - menu.width,
+        MenuEdge::Left => trigger.x,
+    };
+    let below = trigger.y + trigger.height + MENU_GAP;
+    let max_x = window.width - MENU_WINDOW_INSET - menu.width;
+    let max_y = window.height - MENU_WINDOW_INSET - menu.height;
+    let y = if below > max_y {
+        trigger.y - menu.height - MENU_GAP
+    } else {
+        below
+    };
+    Point::new(
+        x.min(max_x).max(MENU_WINDOW_INSET),
+        y.max(MENU_WINDOW_INSET),
+    )
+}
+
 struct MenuOverlay<'a, 'b, Message> {
     menu: &'b mut Element<'a, Message>,
     state: &'b mut State,
     on_open_change: &'b dyn Fn(Option<Rectangle>) -> Message,
     trigger_bounds: Rectangle,
     /// Action dropdowns (`close_on_click = true`) dismiss on row selection;
-    /// checkbox dropdowns stay open. See [`action_dropdown`].
+    /// checkbox dropdowns stay open. See [`MenuRows`].
     close_on_click: bool,
     /// The menu content's layout: the visible menu, in window coordinates.
     layout: Layout,
 }
 
 impl<'a, 'b, Message> MenuOverlay<'a, 'b, Message> {
-    /// Lays the menu out under `trigger_bounds` (window coordinates),
-    /// right-aligned to it and clamped inside the `window`.
+    /// Lays the menu out by `trigger_bounds` (window coordinates); see
+    /// [`menu_origin`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "called once, from build_overlay(), which holds each part on its own"
+    )]
     fn new(
         menu: &'b mut Element<'a, Message>,
         state: &'b mut State,
         on_open_change: &'b dyn Fn(Option<Rectangle>) -> Message,
         trigger_bounds: Rectangle,
+        edge: MenuEdge,
         close_on_click: bool,
         renderer: &iced::Renderer,
         window: Size,
@@ -1033,28 +1144,8 @@ impl<'a, 'b, Message> MenuOverlay<'a, 'b, Message> {
 
         menu.layout(&mut state.menu_tree, renderer, &limits);
 
-        // Anchor below the trigger, right-aligned to its right edge so the
-        // menu doesn't visually pull away from the icon.
         let menu_size = state.menu_tree.size;
-        let mut x = trigger_bounds.x + trigger_bounds.width - menu_size.width;
-        let mut y = trigger_bounds.y + trigger_bounds.height + 4.0;
-
-        // Clamp inside the viewport (with a small inset).
-        let padding = 5.0;
-        let max_x = window.width - padding - menu_size.width;
-        let max_y = window.height - padding - menu_size.height;
-        if x < padding {
-            x = padding;
-        } else if x > max_x {
-            x = max_x.max(padding);
-        }
-        if y < padding {
-            y = padding;
-        } else if y > max_y {
-            // Fall back to anchoring above the trigger if there's no room
-            // below.
-            y = (trigger_bounds.y - menu_size.height - 4.0).max(padding);
-        }
+        let origin = menu_origin(trigger_bounds, edge, menu_size, window);
 
         Self {
             menu,
@@ -1062,7 +1153,7 @@ impl<'a, 'b, Message> MenuOverlay<'a, 'b, Message> {
             on_open_change,
             trigger_bounds,
             close_on_click,
-            layout: Layout::new(menu_size).move_to(Point::new(x, y)),
+            layout: Layout::new(menu_size).move_to(origin),
         }
     }
 }
@@ -1179,6 +1270,21 @@ impl<Message> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOverlay<'
 mod tests {
     use super::*;
 
+    /// On the line the toolbar shares with the tabs a menu button's tooltip
+    /// hangs below it, where its open menu covered all of it but its end. A
+    /// page's own toolbar keeps it (above the button, clear of the menu).
+    #[test]
+    fn an_open_menu_drops_the_tooltip_it_would_cover() {
+        use crate::widgets::view_header::ToolbarRoom;
+        let line = ToolbarRoom::line(600.0, 38.0).icon_cell();
+        let page = ToolbarRoom::header(600.0, false).icon_cell();
+        use crate::widgets::menu_chrome::tip_shows;
+        assert!(tip_shows(line.tip(), false));
+        assert!(!tip_shows(line.tip(), true));
+        assert!(tip_shows(page.tip(), false));
+        assert!(tip_shows(page.tip(), true));
+    }
+
     /// Placeholder message used by the smoke tests below. Mirrors the shape a
     /// real call site (e.g. the library-filter popover) would use: one Toggle
     /// arm for item presses and one OpenChange arm for trigger / outside-click
@@ -1194,6 +1300,62 @@ mod tests {
         OpenChange(Option<iced::Rectangle>),
     }
 
+    /// Where a 300 x 120 menu lands in a 566 x 700 window, for a trigger
+    /// 24 px tall at `(x, y)`.
+    fn origin(edge: MenuEdge, x: f32, y: f32, width: f32) -> (f32, f32) {
+        let trigger = Rectangle {
+            x,
+            y,
+            width,
+            height: 24.0,
+        };
+        let at = menu_origin(
+            trigger,
+            edge,
+            Size::new(300.0, 120.0),
+            Size::new(566.0, 700.0),
+        );
+        (at.x, at.y)
+    }
+
+    #[test]
+    fn a_menu_hangs_from_the_edge_its_trigger_asks_for() {
+        assert_eq!(origin(MenuEdge::Right, 400.0, 32.0, 24.0), (124.0, 60.0));
+        assert_eq!(origin(MenuEdge::Left, 120.0, 32.0, 200.0), (120.0, 60.0));
+    }
+
+    #[test]
+    fn an_action_menu_is_as_wide_as_its_widest_row_needs() {
+        let _font = crate::theme::THEME_MODE_LOCK.lock();
+        let menu = |subtitle: &'static str| -> CheckboxDropdown<'static, i32, TestMessage> {
+            action_menu(
+                iced::widget::Space::new().boxed(),
+                MenuEdge::Left,
+                vec![(0, "assets/icons/save.svg", "Save", subtitle)],
+                TestMessage::Toggle,
+                TestMessage::OpenChange,
+                false,
+                None,
+            )
+        };
+        assert_eq!(menu("").menu_width, ACTION_MENU_WIDTH);
+        let long = "A consequence so long that no font fits it into the usual width";
+        assert_eq!(menu(long).menu_width, action_row_width("Save", long));
+        assert!(menu(long).menu_width > ACTION_MENU_WIDTH);
+    }
+
+    #[test]
+    fn a_menu_stays_inside_the_window() {
+        // Leading the window: the inset, not the trigger's own edge.
+        assert_eq!(origin(MenuEdge::Left, 0.0, 32.0, 200.0).0, 5.0);
+        // A pane against the window's right side has no room to its right.
+        assert_eq!(origin(MenuEdge::Left, 400.0, 32.0, 160.0).0, 261.0);
+        // Too near the left for a right-aligned one.
+        assert_eq!(origin(MenuEdge::Right, 100.0, 32.0, 24.0).0, 5.0);
+        // No room below: above the trigger.
+        assert_eq!(origin(MenuEdge::Left, 120.0, 660.0, 200.0).1, 536.0);
+    }
+
     #[test]
     fn checkbox_dropdown_compiles_with_typical_inputs() {
         // Smoke test: the public API accepts the expected shape and produces
@@ -1204,7 +1366,7 @@ mod tests {
             (2, "Duration", true),
         ];
         let _el: Element<'_, String> = checkbox_dropdown(
-            DropdownTrigger::columns(TriggerSize::Toolbar),
+            trigger_button(COLUMNS_ICON, COLUMNS_LABEL, IconCell::full(), false),
             items,
             |key: usize| format!("toggle-{key}"),
             |bounds| match bounds {
@@ -1222,7 +1384,7 @@ mod tests {
         // Edge case: empty items vector is a valid input (overlay just won't
         // render anything when opened).
         let _el: Element<'_, String> = checkbox_dropdown(
-            DropdownTrigger::columns(TriggerSize::Toolbar),
+            trigger_button(COLUMNS_ICON, COLUMNS_LABEL, IconCell::full(), false),
             Vec::<(usize, &'static str, bool)>::new(),
             |key: usize| format!("toggle-{key}"),
             |_| "noop".to_string(),
@@ -1233,36 +1395,32 @@ mod tests {
     }
 
     #[test]
-    fn action_dropdown_compiles_with_typical_inputs() {
+    fn a_header_menu_of_commands_compiles_with_typical_inputs() {
         // Two close-on-click action rows with leading icon + label + consequence
         // subtitle — the shape the Queue server-sync (push / pull) menu produces.
         // The icon-path string literals here are also swept by the
         // `all_svg_paths_in_source_are_registered` guard, so they double as a
         // registration check for the sync glyphs.
-        let items: Vec<(usize, &'static str, &'static str, &'static str)> = vec![
+        let items: Vec<(String, &'static str, &'static str, &'static str)> = vec![
             (
-                0,
+                "push".to_string(),
                 "assets/icons/arrow-up-to-line.svg",
                 "Push to server",
                 "Replaces the queue saved on the server",
             ),
             (
-                1,
+                "pull".to_string(),
                 "assets/icons/arrow-down-to-line.svg",
                 "Pull from server",
                 "Replaces your local queue",
             ),
         ];
-        let _el: Element<'_, String> = action_dropdown(
+        let _el: Element<'_, String> = HeaderMenu::actions(
             "assets/icons/arrow-down-up.svg",
             "Server queue (push / pull)",
             items,
-            |key: usize| format!("action-{key}"),
-            |bounds| match bounds {
-                Some(_) => "open".to_string(),
-                None => "close".to_string(),
-            },
-            true,
+            |trigger_bounds| OpenMenu::QueueSync { trigger_bounds },
+            |menu| format!("{menu:?}"),
             Some(iced::Rectangle {
                 x: 0.0,
                 y: 0.0,
@@ -1270,6 +1428,7 @@ mod tests {
                 height: 50.0,
             }),
         )
+        .button(IconCell::full())
         .boxed();
     }
 

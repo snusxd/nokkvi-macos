@@ -105,7 +105,7 @@ pub(crate) struct BaseSlotListLayoutConfig {
     pub window_height: f32,
     pub show_artwork_column: bool,
     /// Slot-list chrome the view passes to `SlotListConfig::with_dynamic_slots`
-    /// (i.e. `chrome_height_with_select_header(select_visible)`). The vertical
+    /// (`SlotListChrome::height`, `queue_chrome_height`). The vertical
     /// orientation uses this to pin the slot-list rect to a Fixed height that
     /// exactly matches the slot-count math — without it, iced's flex layout
     /// can give the slot list a few pixels more than `with_dynamic_slots`
@@ -221,6 +221,18 @@ pub(crate) struct ArtworkLayout {
     pub panel_kind: PanelKind,
     /// Side of the slot list the artwork occupies.
     pub orientation: ArtworkOrientation,
+}
+
+/// Width of the list's own column, and of the header over it: the pane less an
+/// artwork column beside the list. A cover stacked above the list, or none,
+/// leaves it the whole width.
+pub(crate) fn list_column_width(config: &BaseSlotListLayoutConfig) -> f32 {
+    match resolve_artwork_layout(config) {
+        Some(layout) if matches!(layout.orientation, ArtworkOrientation::Horizontal) => {
+            (config.window_width - layout.extent).max(120.0)
+        }
+        _ => config.window_width,
+    }
 }
 
 /// Resolve the artwork-panel layout from window size, view config, and the

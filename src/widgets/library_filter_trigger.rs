@@ -28,11 +28,14 @@
 //!
 //! The trigger only emits the open-change message; the popover panel
 //! (built via [`super::checkbox_dropdown::library_selector_popover`])
-//! is mounted separately by the nav-bar row layout (see
-//! [`super::nav_bar`] `library_trigger_slot`) so the visible trigger and
-//! the overlay panel share the same captured trigger bounds.
+//! is mounted once, at the root of the home view
+//! (`Nokkvi::library_popover`), for whichever place draws the trigger.
 //!
-//! Chassis dimensions match [`super::hamburger_menu`] — 28 px button,
+//! While a Navigation pane draws the navigation there is no bar to hold the
+//! trigger: one view's toolbar carries it ([`LibraryPicker`],
+//! [`toolbar_library_trigger`]), in the toolbar's own ink and sizes.
+//!
+//! On a bar, chassis dimensions match [`super::hamburger_menu`] — 28 px button,
 //! 18 px icon — so the trigger reads as a peer of the hamburger when
 //! both render side-by-side on the right edge of the nav bar.
 
@@ -48,7 +51,11 @@ use iced::{
     alignment, mouse, touch,
 };
 
-use crate::theme;
+use crate::{
+    app_message::{LibraryHost, OpenMenu},
+    theme,
+    widgets::view_header::ToolbarRoom,
+};
 
 // ============================================================================
 // Constants
@@ -78,6 +85,14 @@ pub(crate) const FILTERED_CHASSIS_WIDTH: f32 = 56.0;
 // Public API
 // ============================================================================
 
+/// Whether a server with `library_count` libraries has one to pick: a server
+/// with one draws no picker anywhere, and neither does a count of 0 (the
+/// count is 0 until the first `refresh_libraries` lands, and a trigger
+/// flickering in before it would be wrong).
+pub(crate) const fn has_picker(library_count: usize) -> bool {
+    library_count > 1
+}
+
 /// Build the library-filter nav-bar trigger.
 ///
 /// Returns `Space::new()` when `library_count <= 1` (suppressed state);
@@ -104,44 +119,281 @@ pub(crate) fn library_filter_trigger<'a, Message>(
 where
     Message: Clone + 'a,
 {
-    // Suppression gate — `library_count == 0` is treated identically to
-    // `library_count == 1` because AppService starts at 0 until the
-    // first `refresh_libraries` lands; we don't want a brief flicker of
-    // the trigger before the count arrives.
-    if library_count <= 1 {
+    if !has_picker(library_count) {
         return iced::widget::Space::new().boxed();
     }
 
-    // Clamp active_count to the inclusive bound. A `> library_count`
-    // value can transiently appear if the active set carries IDs for
-    // libraries that have since been deleted server-side, before the
-    // refresh-prune pass runs. Render as if all selected, not >100 %.
-    let active_clamped = active_count.min(library_count);
-    let mode = if active_clamped == 0 || active_clamped == library_count {
-        RenderMode::Neutral
-    } else {
-        RenderMode::Filtered {
-            active: active_clamped,
-            total: library_count,
-        }
-    };
-
     LibraryFilterTrigger {
-        mode,
+        mode: RenderMode::of(active_count, library_count),
+        seat: Seat::Bar,
         is_open,
         neutral_size,
         filtered_size,
-        icon_handle: Handle::from_memory(
-            crate::embedded_svg::get_svg("assets/icons/library.svg").as_bytes(),
-        ),
+        icon_handle: library_icon(),
         on_open_change: Box::new(on_open_change),
     }
     .boxed()
 }
 
+/// The navigation's trigger on the line it shares with a list's toolbar, in
+/// the toolbar's own sizes and inks; `None` on a server with one library. It
+/// is as wide as [`line_trigger_width`] says.
+pub(crate) fn line_library_trigger<'a, Message>(
+    library_count: usize,
+    active_count: usize,
+    is_open: bool,
+    room: ToolbarRoom,
+    on_open_change: impl Fn(bool, Option<iced::Rectangle>) -> Message + 'a,
+) -> Option<iced::Element<'a, Message>>
+where
+    Message: Clone + 'a,
+{
+    has_picker(library_count).then(|| {
+        toolbar_seat(
+            library_count,
+            active_count,
+            is_open,
+            room,
+            Box::new(on_open_change),
+        )
+        .boxed()
+    })
+}
+
+/// The trigger in a toolbar's sizes and inks, as wide as
+/// [`toolbar_seat_width`]: the line's and a toolbar's.
+fn toolbar_seat<'a, Message>(
+    library_count: usize,
+    active_count: usize,
+    is_open: bool,
+    room: ToolbarRoom,
+    on_open_change: Box<dyn Fn(bool, Option<iced::Rectangle>) -> Message + 'a>,
+) -> LibraryFilterTrigger<'a, Message> {
+    let look = ToolbarLook::of(room);
+    let size = Size::new(
+        toolbar_seat_width(library_count, active_count, room),
+        look.height,
+    );
+    LibraryFilterTrigger {
+        mode: RenderMode::of(active_count, library_count),
+        seat: Seat::Toolbar(look),
+        is_open,
+        neutral_size: size,
+        filtered_size: size,
+        icon_handle: library_icon(),
+        on_open_change,
+    }
+}
+
+/// The width [`toolbar_seat`] draws at.
+fn toolbar_seat_width(library_count: usize, active_count: usize, room: ToolbarRoom) -> f32 {
+    ToolbarLook::of(room).width(RenderMode::of(active_count, library_count))
+}
+
+/// The width [`line_library_trigger`] draws at.
+pub(crate) fn line_trigger_width(
+    library_count: usize,
+    active_count: usize,
+    room: ToolbarRoom,
+) -> f32 {
+    if has_picker(library_count) {
+        toolbar_seat_width(library_count, active_count, room)
+    } else {
+        0.0
+    }
+}
+
+/// The library picker as the one toolbar that carries it draws it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LibraryPicker {
+    /// The view whose toolbar it is on.
+    pub view: crate::View,
+    /// Libraries the server has (more than one, or there is no picker).
+    pub total: usize,
+    /// Libraries shown; none and all both mean no filter.
+    pub active: usize,
+    /// Whether its popover is open.
+    pub open: bool,
+}
+
+impl LibraryPicker {
+    /// `None` on a server with one library, which has nothing to pick.
+    pub(crate) fn new(view: crate::View, total: usize, active: usize, open: bool) -> Option<Self> {
+        has_picker(total).then_some(Self {
+            view,
+            total,
+            active,
+            open,
+        })
+    }
+
+    /// The picker's cell, sending its open and close through the page's own
+    /// `SetOpenMenu`.
+    pub(crate) fn opening<Message>(
+        self,
+        on_set_open_menu: fn(Option<OpenMenu>) -> Message,
+    ) -> LibraryCell<Message> {
+        LibraryCell {
+            picker: self,
+            on_set_open_menu,
+        }
+    }
+}
+
+/// A [`LibraryPicker`] wired to its page: what `ViewHeaderConfig` holds.
+pub(crate) struct LibraryCell<Message> {
+    picker: LibraryPicker,
+    on_set_open_menu: fn(Option<OpenMenu>) -> Message,
+}
+
+impl<Message> LibraryCell<Message> {
+    /// Whether some library is left out of the lists.
+    pub(crate) fn is_filtered(&self) -> bool {
+        matches!(
+            RenderMode::of(self.picker.active, self.picker.total),
+            RenderMode::Filtered { .. }
+        )
+    }
+
+    /// The width [`toolbar_library_trigger`] draws at, for the fits that
+    /// share the toolbar with it.
+    pub(crate) fn width(&self, room: ToolbarRoom) -> f32 {
+        toolbar_seat_width(self.picker.total, self.picker.active, room)
+    }
+}
+
+/// What the filter reaches, for the toolbar's tooltip: beside "34 songs" the
+/// trigger would otherwise read as a filter on the list under it.
+const TOOLBAR_TOOLTIP: &str = "Libraries shown in Albums, Artists, Songs, Genres and Harbour";
+
+/// The trigger at a toolbar's right end.
+pub(crate) fn toolbar_library_trigger<'a, Message>(
+    cell: LibraryCell<Message>,
+    room: ToolbarRoom,
+) -> iced::Element<'a, Message>
+where
+    Message: Clone + 'a,
+{
+    let LibraryCell {
+        picker,
+        on_set_open_menu,
+    } = cell;
+    let trigger = super::hover_overlay::HoverOverlay::new(toolbar_seat(
+        picker.total,
+        picker.active,
+        picker.open,
+        room,
+        Box::new(move |_open, bounds| {
+            on_set_open_menu(bounds.map(|trigger_bounds| OpenMenu::LibrarySelector {
+                host: LibraryHost::Toolbar(picker.view),
+                trigger_bounds,
+            }))
+        }),
+    ))
+    .border_radius(0.0.into());
+    // Below: the toolbar can be the window's top line, where one above it
+    // would cover the toolbar itself.
+    super::menu_chrome::menu_tooltip(
+        trigger.boxed(),
+        TOOLBAR_TOOLTIP,
+        iced::widget::tooltip::Position::Bottom,
+        picker.open,
+    )
+}
+
+fn library_icon() -> Handle {
+    Handle::from_memory(crate::embedded_svg::get_svg("assets/icons/library.svg").as_bytes())
+}
+
 // ============================================================================
 // Widget
 // ============================================================================
+
+/// Where the trigger is drawn, which decides its ink and its parts' places.
+#[derive(Debug, Clone, Copy)]
+enum Seat {
+    /// The top bar or the sidebar: the navigation's inks.
+    Bar,
+    Toolbar(ToolbarLook),
+}
+
+/// The trigger's parts on a toolbar, in the sizes and inks of the toolbar's
+/// own icons and count.
+#[derive(Debug, Clone, Copy)]
+struct ToolbarLook {
+    height: f32,
+    /// Cell width with the icon alone.
+    neutral_width: f32,
+    icon: f32,
+    icon_ink: iced::Color,
+    label: f32,
+    label_font: iced::Font,
+    label_ink: iced::Color,
+    /// Padding before the icon and after the pip.
+    pad: f32,
+    /// Gap between the icon and the label.
+    gap: f32,
+    /// Diameter of the mark, its 1 px hairline included.
+    pip: f32,
+}
+
+/// Gap between the count label and the pip at its top corner.
+const TOOLBAR_PIP_GAP: f32 = 1.0;
+
+impl ToolbarLook {
+    /// For a toolbar drawn in `room`.
+    fn of(room: ToolbarRoom) -> Self {
+        if room.compact {
+            Self {
+                height: room.height,
+                // The line's cell, a little more than the strip's icon cell:
+                // it ends the toolbar.
+                neutral_width: room.cell_width.max(super::view_header::LINE_CELL_WIDTH),
+                icon: room.glyph(),
+                icon_ink: theme::fg3(),
+                label: 11.0,
+                label_font: theme::ui_font(),
+                label_ink: theme::fg2(),
+                pad: 8.0,
+                gap: 5.0,
+                pip: 7.0,
+            }
+        } else {
+            Self {
+                height: room.height,
+                neutral_width: room.cell_width,
+                icon: ICON_SIZE,
+                icon_ink: theme::fg0(),
+                label: 12.0,
+                label_font: theme::weighted_ui_font(iced::font::Weight::Medium),
+                label_ink: theme::fg2(),
+                pad: 12.0,
+                gap: 7.0,
+                pip: 8.0,
+            }
+        }
+    }
+
+    fn label_width(&self, label: &str) -> f32 {
+        use super::text_measure::{TextFace, text_width};
+        text_width(label, TextFace::new(self.label, self.label_font)).ceil()
+    }
+
+    fn width(&self, mode: RenderMode) -> f32 {
+        match mode {
+            RenderMode::Neutral => self.neutral_width,
+            RenderMode::Filtered { .. } => {
+                self.pad
+                    + self.icon
+                    + self.gap
+                    + self.label_width(&mode.label())
+                    + TOOLBAR_PIP_GAP
+                    + self.pip
+                    + self.pad
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 enum RenderMode {
@@ -153,8 +405,32 @@ enum RenderMode {
     Filtered { active: usize, total: usize },
 }
 
+impl RenderMode {
+    /// `active_count` can pass `library_count` for a moment, while the active
+    /// set still names a library deleted on the server: shown as all of them.
+    fn of(active_count: usize, library_count: usize) -> Self {
+        if active_count == 0 || active_count >= library_count {
+            Self::Neutral
+        } else {
+            Self::Filtered {
+                active: active_count,
+                total: library_count,
+            }
+        }
+    }
+
+    /// The count beside the icon; nothing without a filter.
+    fn label(self) -> String {
+        match self {
+            Self::Neutral => String::new(),
+            Self::Filtered { active, total } => format!("{active}/{total}"),
+        }
+    }
+}
+
 struct LibraryFilterTrigger<'a, Message> {
     mode: RenderMode,
+    seat: Seat,
     is_open: bool,
     /// Chassis size used when no filter is active. Caller decides per
     /// layout — top-nav passes a square pill-height cell, side-nav
@@ -174,6 +450,82 @@ impl<Message> LibraryFilterTrigger<'_, Message> {
             RenderMode::Neutral => self.neutral_size,
             RenderMode::Filtered { .. } => self.filtered_size,
         }
+    }
+}
+
+impl<Message> LibraryFilterTrigger<'_, Message> {
+    /// Icon, count and pip in the toolbar's sizes; `open_ink` replaces its
+    /// inks while the popover is open.
+    fn draw_on_toolbar(
+        &self,
+        renderer: &mut iced::Renderer,
+        bounds: Rectangle,
+        look: ToolbarLook,
+        open_ink: Option<iced::Color>,
+    ) {
+        use iced::advanced::{
+            svg::Renderer as SvgRenderer,
+            text::{Renderer as TextRenderer, Text},
+        };
+
+        let icon_x = match self.mode {
+            RenderMode::Neutral => bounds.center_x() - look.icon / 2.0,
+            RenderMode::Filtered { .. } => bounds.x + look.pad,
+        };
+        let icon = Rectangle {
+            x: icon_x,
+            y: bounds.center_y() - look.icon / 2.0,
+            width: look.icon,
+            height: look.icon,
+        };
+        renderer.draw_svg(
+            SvgData {
+                handle: self.icon_handle.clone(),
+                color: Some(open_ink.unwrap_or(look.icon_ink)),
+                rotation: Radians(0.0),
+                opacity: 1.0,
+            },
+            icon,
+            icon,
+        );
+        let label = self.mode.label();
+        if label.is_empty() {
+            return;
+        }
+        let text = Rectangle {
+            x: icon.x + icon.width + look.gap,
+            y: bounds.y,
+            width: look.label_width(&label),
+            height: bounds.height,
+        };
+        renderer.fill_text(
+            Text {
+                content: label,
+                bounds: text.size(),
+                size: look.label.into(),
+                line_height: crate::theme::UI_LINE_HEIGHT,
+                font: look.label_font,
+                align_x: alignment::Horizontal::Left.into(),
+                align_y: alignment::Vertical::Center,
+                shaping: iced::advanced::text::Shaping::default(),
+                wrapping: iced::advanced::text::Wrapping::None,
+                ellipsis: iced::advanced::text::Ellipsis::default(),
+                hint_factor: Some(1.0),
+            },
+            Point::new(text.x, text.center_y()),
+            open_ink.unwrap_or(look.label_ink),
+            text,
+        );
+        // At the label's top corner, as on a bar's trigger.
+        super::badge_pip::fill_pip(
+            renderer,
+            Rectangle {
+                x: text.x + text.width + TOOLBAR_PIP_GAP,
+                y: (bounds.center_y() - look.label / 2.0 - look.pip / 2.0).round(),
+                width: look.pip,
+                height: look.pip,
+            },
+        );
     }
 }
 
@@ -250,27 +602,32 @@ impl<'a, Message: Clone + 'a> Widget<Message, Theme, iced::Renderer>
         // Idle: no backdrop — the icon (and N/M label, when filtered)
         // floats directly on the nav-bar chrome, matching the idle
         // nav-tab treatment (transparent) instead of looking like a
-        // distinct pill button. Open state still fills with
-        // `accent_fill()` so the active-popover affordance reads the
-        // same as an active nav tab.
-        let fg_color = if self.is_open {
-            theme::on_accent_fill()
-        } else {
-            theme::fg0()
-        };
+        // distinct pill button. Open, it is raised as the nav's current
+        // tab is (`TabState::Open`).
+        let look = super::nav_tab::tab_look(super::nav_tab::TabState::open(self.is_open));
+        let fg_color = look.ink;
 
         if self.is_open {
             renderer.fill_quad(
                 renderer::Quad {
                     bounds,
                     border: iced::Border {
-                        radius: theme::ui_radius_pill(),
+                        radius: match self.seat {
+                            Seat::Bar => theme::ui_radius_pill(),
+                            // The toolbar's cells are square in both modes.
+                            Seat::Toolbar(_) => 0.0.into(),
+                        },
                         ..Default::default()
                     },
                     ..Default::default()
                 },
-                theme::accent_fill(),
+                look.fill,
             );
+        }
+
+        if let Seat::Toolbar(toolbar) = self.seat {
+            self.draw_on_toolbar(renderer, bounds, toolbar, self.is_open.then_some(look.ink));
+            return;
         }
 
         match self.mode {
@@ -404,6 +761,14 @@ mod tests {
     fn side_nav_sizes() -> (iced::Size, iced::Size) {
         let chassis = iced::Size::new(FILTERED_CHASSIS_WIDTH, 36.0);
         (chassis, chassis)
+    }
+
+    #[test]
+    fn a_toolbar_has_a_picker_only_with_libraries_to_pick_from() {
+        let picker = |total, active| LibraryPicker::new(crate::View::Albums, total, active, false);
+        assert_eq!(picker(0, 0), None);
+        assert_eq!(picker(1, 1), None);
+        assert!(picker(2, 0).is_some());
     }
 
     #[test]

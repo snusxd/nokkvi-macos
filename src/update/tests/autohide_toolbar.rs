@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::{View, test_helpers::*, widgets::SlotListPageMessage};
+use crate::{Nokkvi, View, test_helpers::*, widgets::SlotListPageMessage};
 
 // ----------------------------------------------------------------------------
 // Reveal predicate (SlotListPageState::toolbar_revealed)
@@ -454,6 +454,63 @@ fn window_unfocus_closes_header_dropdowns_only() {
     );
 }
 
+/// The app on the Queue, filled by a playlist whose name menu is open.
+fn queue_with_its_name_menu_open() -> Nokkvi {
+    let mut app = test_app();
+    app.current_view = View::Queue;
+    app.active_playlist_info = Some(crate::state::ActivePlaylistContext::minimal(
+        "pl-1".into(),
+        "Best Phonk".into(),
+        String::new(),
+    ));
+    app.open_menu = Some(crate::app_message::OpenMenu::QueuePlaylist {
+        trigger_bounds: iced::Rectangle::default(),
+    });
+    app
+}
+
+#[test]
+fn the_playlist_name_menu_closes_as_the_other_header_menus_do() {
+    use crate::app_message::{HotkeyMessage, Message, NavigationMessage};
+
+    let mut app = queue_with_its_name_menu_open();
+    let _ = app.update(Message::NoOp);
+    assert!(app.open_menu.is_some(), "it stays while its playlist does");
+
+    let _ = app.update(Message::WindowUnfocused);
+    assert!(app.open_menu.is_none(), "closes on unfocus");
+
+    for (what, message) in [
+        (
+            "the search takes the controls' room",
+            Message::Hotkey(HotkeyMessage::FocusSearch),
+        ),
+        (
+            "a resize moves the name",
+            Message::WindowResized(600.0, 900.0),
+        ),
+        (
+            "another view has no name",
+            Message::Navigation(NavigationMessage::SwitchView(View::Albums)),
+        ),
+    ] {
+        let mut app = queue_with_its_name_menu_open();
+        let _ = app.update(message);
+        assert!(app.open_menu.is_none(), "{what}");
+    }
+}
+
+#[test]
+fn the_playlist_name_menu_goes_with_its_playlist() {
+    // Another play (a hotkey, the CLI, an MPRIS client) can replace the queue
+    // while the menu is open. Its button goes with the playlist, so the menu
+    // has to go too, or the next playlist's name would come up with it open.
+    let mut app = queue_with_its_name_menu_open();
+    app.active_playlist_info = None;
+    let _ = app.update(crate::app_message::Message::NoOp);
+    assert!(app.open_menu.is_none());
+}
+
 #[test]
 fn window_unfocus_closes_the_playlists_create_menu() {
     // The Playlists header's create dropdown is header-anchored with stored
@@ -586,6 +643,7 @@ fn collapsed_chrome_reclaims_space() {
     use crate::widgets::slot_list::{
         chrome_height_with_header, collapsed_view_header_chrome, view_header_chrome,
     };
+    let _full = crate::test_helpers::FullToolbar::locked();
     // The collapsed footprint is strictly smaller than the full toolbar's.
     assert!(collapsed_view_header_chrome() < view_header_chrome());
     // Collapsing reduces total chrome by exactly the header-chrome delta, so

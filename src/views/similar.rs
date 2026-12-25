@@ -17,8 +17,9 @@ use nokkvi_data::{
 
 use crate::widgets::{
     self, SlotListPageMessage, SlotListPageState,
+    checkbox_dropdown::HeaderMenu,
     context_menu::LibraryContextEntry,
-    view_header::{HeaderButton, SortMode, ViewHeaderConfig},
+    view_header::{HeaderButton, SortMode, ToolbarRoom, ViewHeaderConfig},
 };
 
 /// Similar page local state — just a slot list, no sort/search/pagination.
@@ -65,9 +66,11 @@ pub struct SimilarViewData<'a> {
     /// layout, `Nokkvi::artwork_bleed`). Forwarded into
     /// `BaseSlotListLayoutConfig.bleed`. Always `NONE` in split-view.
     pub bleed: crate::widgets::base_slot_list_layout::ArtworkBleed,
-    /// Shared overlay-menu plumbing (column-dropdown open/bounds + borrowed
-    /// `open_menu` reference). See `super::OverlayMenuViewData`.
-    pub overlay: super::OverlayMenuViewData<'a>,
+    /// The columns button's bounds while its menu is open.
+    pub columns_at: Option<iced::Rectangle>,
+    /// Borrowed root open-menu state, so the rows' context menus resolve
+    /// their own open/closed status.
+    pub open_menu: Option<&'a crate::app_message::OpenMenu>,
 }
 
 /// Messages for local similar page interactions
@@ -288,17 +291,18 @@ impl SimilarPage {
         // Columns-cog dropdown for the view header. Emits its own
         // `OpenMenu::CheckboxDropdownSimilar` variant since `View` has no
         // `Similar` member to disambiguate against.
-        let column_dropdown: Element<'a, SimilarMessage> =
-            crate::widgets::checkbox_dropdown::similar_columns_dropdown(
-                self.column_visibility.dropdown_entries(),
-                SimilarMessage::ToggleColumnVisible,
-                SimilarMessage::SetOpenMenu,
-                data.overlay.column_dropdown_open,
-                data.overlay.column_dropdown_trigger_bounds,
-            )
-            .boxed();
+        let columns = HeaderMenu::columns(
+            self.column_visibility.dropdown_entries(),
+            SimilarMessage::ToggleColumnVisible,
+            |trigger_bounds| crate::app_message::OpenMenu::CheckboxDropdownSimilar {
+                trigger_bounds,
+            },
+            SimilarMessage::SetOpenMenu,
+            data.columns_at,
+        );
 
         let header = widgets::view_header::view_header(ViewHeaderConfig {
+            room: ToolbarRoom::header(data.chrome.list_width(), data.chrome.toolbar_collapsed),
             current_view: header_prefix,
             view_options: empty_options,
             sort_ascending: true, // ascending dummy
@@ -311,17 +315,19 @@ impl SimilarPage {
             show_search: false, // Hide search
             on_search_change: Box::new(|_| SimilarMessage::NoOp),
             // No sort/refresh/center/add buttons; only the columns-cog dropdown.
-            buttons: vec![HeaderButton::Trailing(column_dropdown)],
+            buttons: vec![HeaderButton::Menu(columns)],
             on_roulette: None, // Similar lives only in the browsing panel — no roulette
             // Similar's header is a static "Similar to: …" context label with no
             // sort/search controls and no hotkey to bring it back — never collapse it.
-            collapsed: false,
             on_hover_enter: None,
             on_hover_exit: None,
             on_dropdown_open: None,
             on_dropdown_close: None,
             total_duration_secs: None,
             sort_placeholder: None,
+            // Only ever beside the queue, whose toolbar has it.
+            more: None,
+            library_picker: None,
         });
 
         // Compose with the tri-state "select all" header bar when the
@@ -380,7 +386,7 @@ impl SimilarPage {
         let song_artwork = data.album_art;
         let placeholders = data.placeholders;
         let center_index = self.common.get_center_item_index(songs.len());
-        let open_menu_for_rows = data.overlay.open_menu;
+        let open_menu_for_rows = data.open_menu;
         let column_visibility = self.column_visibility;
 
         // Render slot list

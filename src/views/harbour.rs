@@ -650,13 +650,84 @@ pub(crate) enum HarbourRow {
     Hint(String),
 }
 
-/// The view header's "N items" total: every shelf's pick count (expanded,
+/// Which "Most Played" shelves show. Each is hidden when its top item has no
+/// plays (a fresh/near-empty library), so the shelf never shows arbitrary
+/// zero-play rows.
+struct MostPlayedShelves {
+    songs: bool,
+    albums: bool,
+    artists: bool,
+    /// Genres derive from the tracks pool, so they need plays (`songs`) AND at
+    /// least one tagged genre: otherwise the header would render an empty
+    /// "(0)" section when the top tracks carry no genre.
+    genres: bool,
+}
+
+impl MostPlayedShelves {
+    fn of(harbour: &crate::state::HarbourState) -> Self {
+        let played = |plays: Option<u32>| plays.unwrap_or(0) > 0;
+        let songs = harbour
+            .most_played_songs
+            .first()
+            .is_some_and(|s| played(s.play_count));
+        Self {
+            songs,
+            albums: harbour
+                .most_played_albums
+                .first()
+                .is_some_and(|a| played(a.play_count)),
+            artists: harbour
+                .most_played_artists
+                .first()
+                .is_some_and(|a| played(a.play_count)),
+            genres: songs && !harbour.most_played_genres.is_empty(),
+        }
+    }
+}
+
+/// The toolbar's "N items" total: every shelf's pick count (expanded,
 /// collapsed or one-press alike), so it reflects the populated home rather
 /// than dropping to "0 items" when every shelf is collapsed (the default
-/// landing state) and reads the same in both shelf styles. `count` already caps
-/// at HOT_PICKS / carries the search group size; Item and Hint rows add nothing
-/// (a section's items are tallied through its header).
-pub(crate) fn harbour_item_count(rows: &[HarbourRow]) -> usize {
+/// landing state) and reads the same in both shelf styles. A search counts
+/// its groups' matches.
+///
+/// Counted without building the rows (each is a handful of strings):
+/// `the_item_count_is_the_rows_total` holds it to [`build_harbour_rows`].
+pub(crate) fn harbour_item_count(harbour: &crate::state::HarbourState) -> usize {
+    let query = harbour.search_query.trim();
+    if query.is_empty() {
+        let shown = MostPlayedShelves::of(harbour);
+        let shelf = |shows: bool, len: usize| {
+            if shows {
+                len.min(HOT_PICKS_PER_SECTION)
+            } else {
+                0
+            }
+        };
+        return shelf(true, harbour.recently_played.len())
+            + shelf(true, harbour.recently_added.len())
+            + shelf(shown.songs, harbour.most_played_songs.len())
+            + shelf(shown.albums, harbour.most_played_albums.len())
+            + shelf(shown.artists, harbour.most_played_artists.len())
+            + shelf(shown.genres, harbour.most_played_genres.len());
+    }
+    if query.chars().count() < SEARCH_MIN_CHARS {
+        return 0;
+    }
+    harbour.search_results.as_ref().map_or(0, |results| {
+        results.artists.len()
+            + results.albums.len()
+            + results.songs.len()
+            + results.genres.len()
+            + results.playlists.len()
+    })
+}
+
+/// The pick counts `rows` carry: what [`harbour_item_count`] must come to.
+/// Item and Hint rows add nothing (a section's items are tallied through its
+/// header).
+#[cfg(test)]
+pub(crate) fn rows_item_count(rows: &[HarbourRow]) -> usize {
     rows.iter()
         .map(|r| match r {
             HarbourRow::Section { count, .. } | HarbourRow::ShelfPlay { count, .. } => *count,
@@ -724,15 +795,8 @@ pub(crate) fn build_harbour_rows(
             ShelfFlavor::Recent,
             style,
         );
-        // "Most Played" shelves. Each is hidden when its top item has no plays
-        // (a fresh/near-empty library), so the shelf never shows arbitrary
-        // zero-play rows. Genres derive from the tracks pool, so they share the
-        // tracks' has-plays gate.
-        let tracks_played = harbour
-            .most_played_songs
-            .first()
-            .is_some_and(|s| s.play_count.unwrap_or(0) > 0);
-        if tracks_played {
+        let shown = MostPlayedShelves::of(harbour);
+        if shown.songs {
             push_song_section(
                 &mut rows,
                 HarbourSectionId::MostPlayedTracks,
@@ -742,11 +806,7 @@ pub(crate) fn build_harbour_rows(
                 style,
             );
         }
-        if harbour
-            .most_played_albums
-            .first()
-            .is_some_and(|a| a.play_count.unwrap_or(0) > 0)
-        {
+        if shown.albums {
             push_album_section(
                 &mut rows,
                 HarbourSectionId::MostPlayedAlbums,
@@ -756,11 +816,7 @@ pub(crate) fn build_harbour_rows(
                 style,
             );
         }
-        if harbour
-            .most_played_artists
-            .first()
-            .is_some_and(|a| a.play_count.unwrap_or(0) > 0)
-        {
+        if shown.artists {
             push_artist_section(
                 &mut rows,
                 HarbourSectionId::MostPlayedArtists,
@@ -769,10 +825,7 @@ pub(crate) fn build_harbour_rows(
                 style,
             );
         }
-        // Genres derive from the tracks pool, so they need plays (tracks_played)
-        // AND at least one tagged genre — otherwise the header would render an
-        // empty "(0)" section when the top tracks carry no genre.
-        if tracks_played && !harbour.most_played_genres.is_empty() {
+        if shown.genres {
             push_genre_section(
                 &mut rows,
                 HarbourSectionId::MostPlayedGenres,
@@ -1502,6 +1555,14 @@ pub enum HarbourMessage {
     NoOp,
 }
 
+/// What Harbour's toolbar shows of the app's state.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HarbourToolbarData<'a> {
+    pub base: super::ToolbarData,
+    /// The search is the shelves' state's, not the page's.
+    pub search_query: &'a str,
+}
+
 /// Borrowed app state the Harbour view renders from.
 pub(crate) struct HarbourViewData<'a> {
     pub harbour: &'a crate::state::HarbourState,
@@ -1589,26 +1650,28 @@ impl HarbourPage {
         ))
     }
 
-    /// Render the Harbour view — mirrors Similar's slot-list layout.
-    pub(crate) fn view<'a>(&'a self, data: HarbourViewData<'a>) -> Element<'a, HarbourMessage> {
-        let rows = build_harbour_rows(
-            data.harbour,
-            &self.collapsed,
-            data.trawl_crate,
-            data.shelf_style,
-            data.instant_mix_playing.clone(),
-        );
-        let item_count = harbour_item_count(&rows);
+    /// The view's toolbar, drawn by [`Self::view`] in its header's place.
+    pub(crate) fn toolbar<'a>(data: &HarbourToolbarData<'a>) -> Element<'a, HarbourMessage> {
+        widgets::view_header::view_header(Self::toolbar_config(data))
+    }
 
+    /// What the view's toolbar ([`Self::toolbar`]) is built from: its sort,
+    /// buttons, search and count, which the state side also reads (whether a
+    /// line folds them, `Nokkvi::line_tools_folded`).
+    /// Nothing in it is the page's own: it has no sort and no column toggles.
+    pub(crate) fn toolbar_config<'a>(
+        data: &HarbourToolbarData<'a>,
+    ) -> ViewHeaderConfig<'a, String, HarbourMessage> {
         // No sort dropdown — pass an empty slice so the header hides it.
         let empty_options: &[String] = &[];
-        let header = widgets::view_header::view_header(ViewHeaderConfig {
+        ViewHeaderConfig {
+            room: data.base.room,
             current_view: "Harbour".to_string(),
             view_options: empty_options,
             sort_ascending: true,
-            search_query: &data.harbour.search_query,
-            filtered_count: item_count,
-            total_count: item_count,
+            search_query: data.search_query,
+            filtered_count: data.base.shown,
+            total_count: data.base.total,
             item_type: Noun::ITEM,
             search_input_id: crate::views::HARBOUR_SEARCH_ID,
             on_view_selected: Box::new(|_| HarbourMessage::NoOp),
@@ -1620,14 +1683,43 @@ impl HarbourPage {
                 SlotListPageMessage::RefreshViewData,
             ))],
             on_roulette: None,
-            collapsed: false,
             on_hover_enter: None,
             on_hover_exit: None,
             on_dropdown_open: None,
             on_dropdown_close: None,
             total_duration_secs: None,
             sort_placeholder: None,
+            more: Some(crate::widgets::view_header::MoreMenu::of(
+                crate::View::Harbour,
+                HarbourMessage::SetOpenMenu,
+                data.base.more_at,
+            )),
+            library_picker: data
+                .base
+                .library_picker
+                .map(|picker| picker.opening(HarbourMessage::SetOpenMenu)),
+        }
+    }
+
+    /// Render the Harbour view — mirrors Similar's slot-list layout.
+    ///
+    /// `toolbar` is `None` while something outside the page draws it
+    /// (`header_on_line` in its chrome): the header's slot is then empty.
+    pub(crate) fn view<'a>(
+        &'a self,
+        data: HarbourViewData<'a>,
+        toolbar: Option<HarbourToolbarData<'a>>,
+    ) -> Element<'a, HarbourMessage> {
+        let header = toolbar.map_or_else(widgets::view_header::header_left_out, |data| {
+            Self::toolbar(&data)
         });
+        let rows = build_harbour_rows(
+            data.harbour,
+            &self.collapsed,
+            data.trawl_crate,
+            data.shelf_style,
+            data.instant_mix_playing.clone(),
+        );
 
         use crate::widgets::{
             base_slot_list_layout::BaseSlotListLayoutConfig,

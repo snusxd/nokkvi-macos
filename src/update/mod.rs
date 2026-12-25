@@ -76,6 +76,7 @@ pub(crate) mod milkdrop;
 mod milkdrop_picker;
 pub(crate) mod modals;
 mod mpris;
+pub(crate) mod nav_line;
 mod navigation;
 pub(crate) mod needs;
 mod notifications;
@@ -168,11 +169,13 @@ impl Nokkvi {
         // them after `handle_queue`'s own resync has run, so one resync here
         // covers every writer. It reads no rows, so the pointer-motion
         // messages stay O(1) in the queue length.
+        self.settle_open_menu();
         self.resync_slot_counts();
         // The pane layout's own invariants, for the same reason: what is on
         // screen changes by routes all over the app.
         if let Some(settle) = self.settle_pane_layout() {
             task = Task::batch([task, settle]);
+            self.settle_open_menu();
             self.resync_slot_counts();
         }
         self.sync_harbour_feed();
@@ -596,6 +599,10 @@ impl Nokkvi {
             }
             Message::CursorLeftWindow => {
                 self.lifted_bar_pointer_left();
+                Task::none()
+            }
+            Message::SearchFocusSettled(focused) => {
+                self.settle_search_focus(focused.as_ref());
                 Task::none()
             }
             Message::CursorMovedCaptured(position) => {

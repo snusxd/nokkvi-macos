@@ -90,7 +90,10 @@ impl Nokkvi {
                 let drag_task = self.handle_cross_pane_drag_pressed();
                 let focus_task = crate::widgets::query_focused_widget()
                     .map(|id| Message::CrossPaneDrag(CrossPaneDragMessage::FocusedWidget(id)));
-                Task::batch([drag_task, focus_task])
+                // A press can move the keyboard into or out of a search field
+                // with no message of ours: ask where it went.
+                let settle = crate::widgets::focused_widget_id().map(Message::SearchFocusSettled);
+                Task::batch([drag_task, focus_task, settle])
             }
             CrossPaneDragMessage::FocusedWidget(focused) => {
                 self.sync_search_focus(focused);

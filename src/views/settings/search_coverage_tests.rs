@@ -46,7 +46,9 @@ fn view_data(interface: InterfaceSettingsData, playback: PlaybackSettingsData) -
 /// Data variants whose union renders every conditional row. AGC and ReplayGain
 /// are mutually exclusive, so no single variant can show them all.
 fn all_variants() -> Vec<SettingsViewData> {
+    // Auto-Hide's rows show under the Full toolbar only.
     let expanded_interface = || InterfaceSettingsData {
+        toolbar_style: "Full".into(),
         autohide_toolbar: true,
         autohide_collapsed_appearance: "Hairline".into(),
         player_bar_style: "Mini Player".into(),
@@ -55,6 +57,12 @@ fn all_variants() -> Vec<SettingsViewData> {
         player_bar_over_cover: true,
         player_bar_over_cover_style: "Card".into(),
         artwork_column_mode: "Always (Stretched)".into(),
+        ..Default::default()
+    };
+    // One Strip's row shows under the Compact toolbar (the shipped default,
+    // named here so the variant holds if the default moves).
+    let compact_interface = || InterfaceSettingsData {
+        toolbar_style: "Compact".into(),
         ..Default::default()
     };
     let fades_on = || PlaybackSettingsData {
@@ -72,6 +80,7 @@ fn all_variants() -> Vec<SettingsViewData> {
             InterfaceSettingsData::default(),
             PlaybackSettingsData::default(),
         ),
+        view_data(compact_interface(), PlaybackSettingsData::default()),
         view_data(
             expanded_interface(),
             PlaybackSettingsData {
@@ -270,6 +279,28 @@ fn subtitle_only_vocabulary_still_matches() {
         assert!(
             hits.iter().any(|l| l == expected),
             "subtitle-only term {query:?} should still find {expected:?}, got {hits:?}"
+        );
+    }
+}
+
+#[test]
+fn one_strip_is_found_by_what_it_joins() {
+    let data = view_data(
+        InterfaceSettingsData {
+            toolbar_style: "Compact".into(),
+            ..Default::default()
+        },
+        PlaybackSettingsData::default(),
+    );
+    for query in ["one strip", "single", "compact", "tabs", "toolbar"] {
+        assert!(
+            SettingsPage::search_all_entries(&data, query)
+                .iter()
+                .any(|entry| matches!(
+                    entry,
+                    SettingsEntry::Item(item) if item.key.as_ref() == "general.nav_one_strip"
+                )),
+            "{query:?}"
         );
     }
 }

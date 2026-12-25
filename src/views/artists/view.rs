@@ -19,11 +19,12 @@ use nokkvi_data::{
 };
 
 use super::{
-    super::expansion::SlotListEntry, ArtistsMessage, ArtistsPage, ArtistsViewData, DiscographyRow,
-    SectionHeader, discography,
+    super::{ToolbarData, expansion::SlotListEntry},
+    ArtistsMessage, ArtistsPage, ArtistsViewData, DiscographyRow, SectionHeader, discography,
 };
 use crate::widgets::{
     self,
+    checkbox_dropdown::HeaderMenu,
     context_menu::LibraryContextEntry,
     view_header::{HeaderButton, SortMode, ViewHeaderConfig},
 };
@@ -47,35 +48,39 @@ impl ArtistsPage {
         crate::widgets::context_menu::batch_entries()
     }
 
-    /// Build the view
-    pub fn view<'a>(&'a self, data: ArtistsViewData<'a>) -> Element<'a, ArtistsMessage> {
+    /// The view's toolbar, drawn by [`Self::view`] in its header's place.
+    pub(crate) fn toolbar<'a>(&'a self, data: &ToolbarData) -> Element<'a, ArtistsMessage> {
+        widgets::view_header::view_header(self.toolbar_config(data))
+    }
+
+    /// What the view's toolbar ([`Self::toolbar`]) is built from: its sort,
+    /// buttons, search and count, which the state side also reads (whether a
+    /// line folds them, `Nokkvi::line_tools_folded`).
+    pub(crate) fn toolbar_config<'a>(
+        &'a self,
+        data: &ToolbarData,
+    ) -> ViewHeaderConfig<'a, crate::widgets::view_header::SortMode, ArtistsMessage> {
         // Build the columns-visibility dropdown for the artists view header.
-        let column_dropdown: Element<'a, ArtistsMessage> =
-            crate::widgets::checkbox_dropdown::view_columns_dropdown(
-                crate::View::Artists,
-                self.column_visibility.dropdown_entries(),
-                ArtistsMessage::ToggleColumnVisible,
-                ArtistsMessage::SetOpenMenu,
-                data.overlay.column_dropdown_open,
-                data.overlay.column_dropdown_trigger_bounds,
-            )
-            .boxed();
+        let columns = HeaderMenu::view_columns(
+            crate::View::Artists,
+            self.column_visibility.dropdown_entries(),
+            ArtistsMessage::ToggleColumnVisible,
+            ArtistsMessage::SetOpenMenu,
+            data.columns_at,
+        );
 
         // Auto-hide toolbar: collapse to a hairline when enabled and not
         // currently revealed (hover / active search / hotkey window).
         let autohide = crate::theme::is_autohide_toolbar();
-        // The collapse state (an open columns menu holds the header expanded)
-        // rides in the shared chrome inputs, so the render and
-        // `resync_slot_counts` read one derivation.
-        let toolbar_collapsed = data.chrome.toolbar_collapsed;
 
-        let header = widgets::view_header::view_header(ViewHeaderConfig {
+        ViewHeaderConfig {
+            room: data.room,
             current_view: self.common.current_sort_mode,
             view_options: crate::views::sort_api::sort_modes_for_view(crate::View::Artists),
             sort_ascending: self.common.sort_ascending,
             search_query: &self.common.search_query,
-            filtered_count: data.artists.len(),
-            total_count: data.total_artist_count,
+            filtered_count: data.shown,
+            total_count: data.total,
             item_type: Noun::ARTIST,
             search_input_id: crate::views::ARTISTS_SEARCH_ID,
             on_view_selected: Box::new(ArtistsMessage::SortModeSelected),
@@ -102,7 +107,7 @@ impl ArtistsPage {
                         crate::widgets::SlotListPageMessage::CenterOnPlaying,
                     )));
                 }
-                btns.push(HeaderButton::Trailing(column_dropdown));
+                btns.push(HeaderButton::Menu(columns));
                 btns
             },
             // Roulette is main-pane only — see Albums view for rationale.
@@ -111,7 +116,6 @@ impl ArtistsPage {
             } else {
                 Some(ArtistsMessage::Roulette)
             },
-            collapsed: toolbar_collapsed,
             on_hover_enter: autohide.then_some({
                 ArtistsMessage::SlotList(crate::widgets::SlotListPageMessage::ToolbarHoverEnter)
             }),
@@ -127,6 +131,28 @@ impl ArtistsPage {
             // Artists carry no aggregate duration — count only.
             total_duration_secs: None,
             sort_placeholder: None,
+            more: Some(crate::widgets::view_header::MoreMenu::of(
+                crate::View::Artists,
+                ArtistsMessage::SetOpenMenu,
+                data.more_at,
+            )),
+            library_picker: data
+                .library_picker
+                .map(|picker| picker.opening(ArtistsMessage::SetOpenMenu)),
+        }
+    }
+
+    /// Build the view
+    ///
+    /// `toolbar` is `None` while something outside the page draws it
+    /// (`header_on_line` in its chrome): the header's slot is then empty.
+    pub fn view<'a>(
+        &'a self,
+        data: ArtistsViewData<'a>,
+        toolbar: Option<ToolbarData>,
+    ) -> Element<'a, ArtistsMessage> {
+        let header = toolbar.map_or_else(widgets::view_header::header_left_out, |data| {
+            self.toolbar(&data)
         });
 
         // Compose with the tri-state "select all" header bar when the
@@ -182,7 +208,7 @@ impl ArtistsPage {
         let artists = data.artists; // Borrow slice to extend lifetime
         let artist_art = data.artist_art;
         let placeholders = data.placeholders;
-        let open_menu_for_rows = data.overlay.open_menu;
+        let open_menu_for_rows = data.open_menu;
 
         // Build flattened list (artists + injected albums when expanded)
         let flattened = self.expansion.build_flattened_list(artists, |a| &a.id);

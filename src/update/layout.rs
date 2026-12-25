@@ -422,7 +422,7 @@ impl Nokkvi {
         let window_bars: f32 = Chrome::ALL
             .into_iter()
             .filter(|chrome| matches!(self.grid_chrome_place(*chrome), ChromePlace::Window(_)))
-            .map(|chrome| self.grid_chrome_height(chrome))
+            .map(|chrome| self.grid_chrome_height_under(chrome, false))
             .sum();
         Size::new(
             self.grid_content_width(),
@@ -450,7 +450,7 @@ impl Nokkvi {
             PanelKind::SeekBar => (SEEK_PANE_MIN_HEIGHT, SEEK_PANE_MIN_HEIGHT),
             // As short as the top bar it stands in for: a row of tabs.
             PanelKind::Navigation => {
-                let bar = theme::nav_bar_height();
+                let bar = theme::nav_strip_height();
                 (bar, bar)
             }
             PanelKind::Main
@@ -492,7 +492,7 @@ impl Nokkvi {
             .filter(|chrome| {
                 matches!(self.grid_chrome_place(*chrome), ChromePlace::Pane(on, _) if on == pane)
             })
-            .map(|chrome| self.grid_chrome_height(chrome) + handle(chrome))
+            .map(|chrome| self.grid_chrome_height_under(chrome, editor) + handle(chrome))
             .sum();
         let title = if editor { PANE_TITLE_HEIGHT } else { 0.0 };
         let sidebar = if self.pane_side_nav(pane).is_some() {
@@ -569,7 +569,9 @@ impl Nokkvi {
     /// grid's size or shape just changed and is read again in the same
     /// handler. It never touches what is saved: the saved ratios are the
     /// intent.
-    pub(crate) fn fit_panes(&mut self) {
+    ///
+    /// Returns whether a square pane stepped aside or came back.
+    pub(crate) fn fit_panes(&mut self) -> bool {
         let mut fit = Fit::default();
         self.fit_node(
             self.layout.grid.layout(),
@@ -580,13 +582,15 @@ impl Nokkvi {
         for (split, ratio) in fit.ratios {
             self.layout.grid.resize(split, ratio);
         }
-        if fit.collapsed != self.layout.collapsed {
+        let moved = fit.collapsed != self.layout.collapsed;
+        if moved {
             debug!(
                 " [LAYOUT] {} square pane(s) without room stepped aside",
                 fit.collapsed.len()
             );
             self.layout.collapsed = fit.collapsed;
         }
+        moved
     }
 
     fn fit_node(&self, node: &pane_grid::Node, size: Size, editor: bool, out: &mut Fit) {
@@ -930,6 +934,13 @@ impl Nokkvi {
         (self.window.width - sidebar).max(0.0)
     }
 
+    /// What one view filling the content area lays out against while the pane
+    /// grid is drawn: the content column's width, and the window's height
+    /// (`PaneBox::height` is a virtual one).
+    pub(super) fn grid_window_size(&self) -> Size {
+        Size::new(self.grid_content_width(), self.window.height)
+    }
+
     /// The side of `pane` the sidebar is docked on, if it is docked there.
     fn pane_side_nav(&self, pane: Pane) -> Option<SideEdge> {
         match self.grid_side_nav_place()? {
@@ -1048,23 +1059,33 @@ impl Nokkvi {
         }
     }
 
+    /// Height of `chrome` while the pane grid is drawn, with the layout editor
+    /// as it is now ([`Self::grid_chrome_height_under`]).
+    pub(super) fn grid_chrome_height(&self, chrome: Chrome) -> f32 {
+        self.grid_chrome_height_under(chrome, self.layout.editing)
+    }
+
     /// Height of `chrome` while the pane grid is drawn. That is its height
     /// right now, except where a pane shows the Metadata Strip panel and
     /// the panes are not what is drawn: the strip is then back on its bar
     /// ([`Self::sync_strip_host`]), and comes off it again with the grid.
     /// The grid's fit is measured with this one, so whether the panes fit
-    /// never depends on whether they are drawn.
-    fn grid_chrome_height(&self, chrome: Chrome) -> f32 {
+    /// never depends on whether they are drawn. `editor` is the layout editor
+    /// open, which parts the one line the navigation may share with a list's
+    /// toolbar ([`Self::grid_line_pane`]).
+    fn grid_chrome_height_under(&self, chrome: Chrome, editor: bool) -> f32 {
         // The top chrome is measured whole from the grid's own navigation
         // and strip host: a Navigation pane replaces the top bar, and what
         // is drawn right now (`chrome_height`) has the bar back wherever
         // the panes are not.
         if chrome == Chrome::NavBar {
             let top_nav = self.grid_nav_layout() == NavLayout::Top;
-            let nav = if top_nav {
-                theme::nav_bar_height()
-            } else {
+            let nav = if !top_nav {
                 0.0
+            } else if self.grid_line_pane(editor).is_some() {
+                theme::nav_line_height()
+            } else {
+                theme::nav_strip_height()
             };
             let strip = if theme::top_strip_row_mode(top_nav)
                 && !self.layout.has(PanelKind::MetadataStrip)
@@ -1237,9 +1258,9 @@ impl Nokkvi {
         }
     }
 
-    /// All of the above: what the panes draw in place of the bars. Whether
-    /// any of the three hosts changed, which resizes the bars or takes one
-    /// off screen.
+    /// All of the above: what the panes draw in place of the bars, and the
+    /// line the navigation shares with a toolbar. Whether any of them changed,
+    /// which resizes the bars or takes one off screen.
     pub(crate) fn sync_pane_hosts(&mut self) -> bool {
         // First: the seek bar's fold credit counts the bar's menu button.
         let nav = self.sync_nav_host();
@@ -1247,7 +1268,8 @@ impl Nokkvi {
         let seek = self.sync_seek_host();
         // Last: whether the panes fit reads the strip's and seek bar's hosts.
         let bar = self.sync_bar_host();
-        nav || strip || seek || bar
+        let line = self.sync_nav_line();
+        nav || strip || seek || bar || line
     }
 
     /// Put the panes back as `saved` held them (an edit taken back, a fit
@@ -1255,18 +1277,22 @@ impl Nokkvi {
     /// hosts as they are now told to the bars.
     fn restore_layout(&mut self, saved: crate::state::LayoutState) {
         // The app's own records of what it drew are not the layout's.
-        let (strip, seek, nav, bar) = (
+        let (strip, seek, nav, bar, line) = (
             self.layout.strip_drawn,
             self.layout.seek_drawn,
             self.layout.nav_drawn,
             self.layout.bar_lifted,
+            self.layout.nav_on_line,
         );
+        let spot = self.layout.toolbar_spot;
         let shown = self.layout.shown.take();
         self.layout = saved;
         self.layout.strip_drawn = strip;
         self.layout.seek_drawn = seek;
         self.layout.nav_drawn = nav;
         self.layout.bar_lifted = bar;
+        self.layout.nav_on_line = line;
+        self.layout.toolbar_spot = spot;
         self.layout.shown = shown;
         self.sync_pane_hosts();
     }
@@ -1274,7 +1300,7 @@ impl Nokkvi {
     /// Where `chrome` goes while the pane grid is drawn. The grid's own
     /// geometry is worked out from this, whether or not the grid is what is
     /// drawn right now (it decides that: [`Self::layout_fits`]).
-    fn grid_chrome_place(&self, chrome: Chrome) -> ChromePlace {
+    pub(super) fn grid_chrome_place(&self, chrome: Chrome) -> ChromePlace {
         let home = chrome_home(chrome);
         if !self.chrome_movable(chrome) {
             return home;
@@ -1734,7 +1760,7 @@ impl Nokkvi {
     /// The panel `view`'s page renders in under the layout: its own when it
     /// is pinned, else the main pane (where it shows, or would after a
     /// switch to it).
-    fn view_panel_kind(&self, view: View) -> PanelKind {
+    pub(super) fn view_panel_kind(&self, view: View) -> PanelKind {
         // A view behind another tab of its pane is sized for that pane,
         // where its tab would bring it up.
         pane_view_of(view)
@@ -2329,7 +2355,7 @@ impl Nokkvi {
     // =========================================================================
 
     /// The view a pane shows; `None` for a pane that shows no view.
-    fn pane_view(&self, pane: Pane) -> Option<View> {
+    pub(super) fn pane_view(&self, pane: Pane) -> Option<View> {
         match self.layout.grid.get(pane)? {
             PanelKind::Main => Some(self.layout.main_view),
             PanelKind::View(pane_view) => Some(view_of(*pane_view)),
@@ -2357,7 +2383,7 @@ impl Nokkvi {
 
     /// Hand the keyboard to `view`, which is on screen in a pane. Nothing
     /// leaves the screen, so none of a view switch's unmount work runs.
-    fn focus_view(&mut self, view: View) {
+    pub(super) fn focus_view(&mut self, view: View) {
         if self.current_view != view {
             debug!(" [LAYOUT] focus {:?} -> {view:?}", self.current_view);
             self.current_view = view;
@@ -2950,6 +2976,35 @@ impl Nokkvi {
         }
     }
 
+    /// The view whose toolbar carries the library picker: `Some` only while a
+    /// Navigation pane draws the navigation, whose bars would have it, and
+    /// while the user has not hidden it. It is the view the nav tabs change:
+    /// the main pane's, or in a layout without one the pane a tab would take
+    /// over ([`Self::main_pane_heir`]), so it keeps its place across views.
+    /// `None` in a layout where neither shows a list.
+    pub(crate) fn library_toolbar_view(&self) -> Option<View> {
+        let hidden = self
+            .nav_hidden()
+            .hides(crate::widgets::nav_bar::NavItem::Libraries);
+        if hidden || !self.nav_pane_drawn() {
+            return None;
+        }
+        if self.layout.has_main() {
+            return Some(self.layout.main_view);
+        }
+        self.main_pane_heir()
+            .map(|(_, pane_view)| view_of(pane_view))
+    }
+
+    /// Whether `host` draws the library picker's trigger in this layout.
+    pub(crate) fn draws_library_picker(&self, host: crate::app_message::LibraryHost) -> bool {
+        use crate::app_message::LibraryHost;
+        match host {
+            LibraryHost::Bar => !self.nav_pane_drawn(),
+            LibraryHost::Toolbar(view) => self.library_toolbar_view() == Some(view),
+        }
+    }
+
     /// The pane that takes the nav tabs over when the main pane closes: the
     /// largest pane showing a pinned view (one with no tabs behind it, as
     /// the main view keeps a pane to itself). `None` when no pane could:
@@ -2958,25 +3013,10 @@ impl Nokkvi {
     fn main_pane_heir(&self) -> Option<(Pane, PaneView)> {
         let regions = self.layout.regions(self.layout_grid_size());
         self.layout
-            .grid
-            .iter()
-            .filter(|(pane, _)| self.layout.tabs(**pane).is_none())
-            .filter_map(|(pane, kind)| match kind {
-                PanelKind::View(pane_view) => {
-                    let region = regions.get(pane)?;
-                    Some((*pane, *pane_view, region.width * region.height, *region))
-                }
-                PanelKind::Main
-                | PanelKind::NowPlaying
-                | PanelKind::Visualizer
-                | PanelKind::Lyrics
-                | PanelKind::Artwork
-                | PanelKind::TrackInfo
-                | PanelKind::MetadataStrip
-                | PanelKind::SeekBar
-                | PanelKind::PlayerBar
-                | PanelKind::Navigation
-                | PanelKind::Empty => None,
+            .lone_view_panes()
+            .filter_map(|(pane, pane_view)| {
+                let region = regions.get(&pane)?;
+                Some((pane, pane_view, region.width * region.height, *region))
             })
             // The largest; of equals, the first in reading order.
             .max_by(|(_, _, a, at), (_, _, b, bt)| {
@@ -4003,7 +4043,7 @@ impl Nokkvi {
         // The counts are read after the fit below, which sizes the panes for
         // the bars' new heights (a Player Bar pane steps aside or back with
         // Over the Cover): read before it, they held for one message.
-        let hosts_changed = self.sync_pane_hosts();
+        let mut hosts_changed = self.sync_pane_hosts();
         // A new song or station, a play, a pause or a mode brings the lifted
         // player bar up, whichever route changed it.
         self.note_bar_changes();
@@ -4012,10 +4052,15 @@ impl Nokkvi {
         // A fit can take a square Browsing Art pane off screen or bring it back,
         // and the views' own artwork columns with it.
         let art_pane = self.artwork_pane_on_screen();
-        self.fit_panes();
+        if self.fit_panes() {
+            // Whether the panes are drawn read the panes that had stepped
+            // aside before the fit, and the navigation's form follows that.
+            hosts_changed |= self.sync_nav_line();
+        }
         if hosts_changed || art_pane != self.artwork_pane_on_screen() {
             self.resync_slot_counts();
         }
+        self.settle_line_form();
         if (self.layout.dragging.is_some() || self.layout.carrying.is_some())
             && !self.chrome_handles_shown()
         {
@@ -4046,7 +4091,11 @@ impl Nokkvi {
             self.layout.art_subject = subject;
             subject.and_then(|subject| self.artwork_subject_changed_task(subject))
         };
-        let tasks: Vec<Task<Message>> = [came, reconcile, art].into_iter().flatten().collect();
+        let search = self.refocus_moved_search();
+        let tasks: Vec<Task<Message>> = [came, reconcile, art, search]
+            .into_iter()
+            .flatten()
+            .collect();
         match tasks.len() {
             0 => None,
             _ => Some(Task::batch(tasks)),
