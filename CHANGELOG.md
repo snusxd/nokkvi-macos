@@ -22,7 +22,7 @@ All notable changes to this project will be documented in this file.
 
 - Clicking a scrolled lyric line in Theater Mode now glides smoothly to it instead of snapping.
 - Widened the Theater Mode bottom hover strip so moving from the player bar to the fullscreen exit button no longer dismisses it.
-- Track changes while the window is hidden now update Theater Mode backdrop, cover, and lyrics immediately on return without replaying stale transitions.
+- Track changes while the window or Theater Mode is hidden now update backdrop, cover, and lyrics immediately on return without stale transitions.
 
 ## v0.36.1-macos.4 — 2026-12-21
 

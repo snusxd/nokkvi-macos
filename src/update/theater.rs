@@ -485,6 +485,7 @@ impl Nokkvi {
         let now = Instant::now();
         let from = reveal_progress(&self.theater, now);
         self.theater.active = true;
+        self.theater.snap_epoch = self.theater.snap_epoch.wrapping_add(1);
         let split = self.theater_lyrics().is_some();
         self.theater.split_layout = split;
         self.theater.split_anim = if split { 1.0 } else { 0.0 };
