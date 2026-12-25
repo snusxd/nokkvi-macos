@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## v0.36.1-macos.5 — 2026-12-25
+
 ### Added
 
 - Theater Mode now shows the cover on the left and lyrics on the right, smoothly centering the cover when lyrics are hidden or unavailable.
