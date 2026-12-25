@@ -6,12 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- Theater Mode now places the cover on the left and lyrics on the right, smoothly gliding to center when lyrics are off or unavailable.
-- Theater Mode now renders an animated cover-colored fBM shader backdrop with a soft DissolveLuma enter and exit transition.
-- Theater Mode covers now feature a soft multi-radius DeepGlow halo with blur-in and blur-out transitions synchronized to the backdrop.
-- Track changes in Theater Mode now animate both the backdrop and cover along a synchronized diagonal fabric-tear wave.
-- Added an experimental Auto-Beat toggle under Visualizer in the player modes menu to pulse Theater Mode cover, DeepGlow, and backdrop on beats.
-- Theater Mode now renders dedicated synced lyrics with karaoke sweeps and instrumental break animations.
+- Theater Mode now shows the cover on the left and lyrics on the right, smoothly centering the cover when lyrics are hidden or unavailable.
+- Theater Mode now has an animated cover-colored shader background with a soft dissolve transition when opening and closing.
+- Theater Mode covers now have a soft ambient glow and smooth blur transitions when opening or closing.
+- Switching tracks in Theater Mode now transitions both the background and cover with a synchronized diagonal wave.
+- Added an experimental Auto-Beat toggle under Visualizer in the player modes menu to pulse the Theater Mode cover, glow, and background on beats.
+- Theater Mode now includes redesigned synced lyrics with karaoke highlights and instrumental break animations.
 - Synced Theater Mode lyrics now support smooth manual mouse-wheel scrolling with a four-second hold before easing back to the active line.
 - The docked Now Playing sidebar can now be resized by dragging its right edge.
 - Clicking the Now Playing sidebar's album or cover opens the album, the artist opens discography, and the title copies "Title - Artist".
@@ -20,8 +20,8 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- MP3 seeking and HTTP range prefetching are now faster for both CBR and VBR streams.
-- Theater Mode now starts with the bottom player bar hidden until the pointer enters the bottom edge.
+- MP3 seeking and streaming prefetch are now faster.
+- Theater Mode now keeps the bottom player bar hidden on entry until you hover near the bottom edge.
 - Theater Mode lyrics now blur in and out with the cover and transition across track changes along the backdrop tear line.
 - The Theater Mode backdrop now smoothly slows to a stop when paused and accelerates back when playback resumes.
 - Beat detection now tracks tempo, snare backbeats, and song-relative loudness to stay locked on drums while ignoring sustained basslines.
