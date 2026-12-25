@@ -81,7 +81,10 @@ impl Nokkvi {
         // With the panes up, the one panel that draws them
         // (`lyrics_host`): the Lyrics panel, or a cover pane that has not
         // left them off.
-        self.queue_artwork_on_screen() || self.theater.active || self.lyrics_host().is_some()
+        self.queue_artwork_on_screen()
+            || self.theater.active
+            || self.lyrics_host().is_some()
+            || self.now_playing_sidebar_shown()
     }
 
     /// Whether the lyrics layer belongs on the now-playing cover for the

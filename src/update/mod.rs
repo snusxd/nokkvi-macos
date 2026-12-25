@@ -231,6 +231,7 @@ impl Nokkvi {
                 }
             }
             Message::ToggleNowPlayingSidebar => self.handle_toggle_now_playing_sidebar(),
+            Message::NowPlayingSidebar(msg) => self.handle_now_playing_sidebar(msg),
             Message::SetOpenMenu(next) => self.handle_set_open_menu(next),
             Message::Roulette(msg) => self.handle_roulette_message(msg),
             Message::Login(msg) => self.handle_login(msg),
@@ -886,6 +887,62 @@ impl Nokkvi {
             // IPC (nokkvi-ipc workspace crate)
             // -----------------------------------------------------------------
             Message::Ipc(incoming) => ipc::handle(self, *incoming),
+        }
+    }
+
+    /// Resize the Now Playing sidebar, open the album/artist page, or copy
+    /// the track title to the clipboard.
+    pub(crate) fn handle_now_playing_sidebar(
+        &mut self,
+        msg: crate::app_message::NowPlayingSidebarMessage,
+    ) -> Task<Message> {
+        use crate::app_message::NowPlayingSidebarMessage;
+        match msg {
+            NowPlayingSidebarMessage::Resize(width) => {
+                self.layout.now_playing_sidebar_width =
+                    crate::widgets::sidebar_resize_handle::clamp_sidebar_width(
+                        width,
+                        self.window.width,
+                    );
+                Task::none()
+            }
+            NowPlayingSidebarMessage::OpenAlbum(album_id) => {
+                if !album_id.is_empty() {
+                    self.handle_navigate_and_expand_album(album_id)
+                } else {
+                    Task::none()
+                }
+            }
+            NowPlayingSidebarMessage::OpenArtist(artist_id) => {
+                if !artist_id.is_empty() {
+                    self.handle_navigate_and_expand_artist(artist_id)
+                } else {
+                    Task::none()
+                }
+            }
+            NowPlayingSidebarMessage::CopyTrackTitle => {
+                let text = self.sidebar_copy_track_title_text();
+                if text.is_empty() {
+                    return Task::none();
+                }
+                self.toast_info("Copied to clipboard");
+                iced::clipboard::write(text).map(|_| Message::NoOp)
+            }
+        }
+    }
+
+    /// The "Title - Artist" text the sidebar's title click copies.
+    pub(crate) fn sidebar_copy_track_title_text(&self) -> String {
+        let data = self.now_playing_sidebar_data();
+        let title = data.title;
+        let artist = data.artist;
+        if title.is_empty() {
+            return String::new();
+        }
+        if artist.is_empty() {
+            title.to_string()
+        } else {
+            format!("{title} - {artist}")
         }
     }
 

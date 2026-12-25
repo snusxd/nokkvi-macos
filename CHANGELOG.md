@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - Synced Theater Mode lyrics now support smooth manual mouse-wheel scrolling with a four-second hold before easing back to the active line.
+- The docked Now Playing sidebar can now be resized by dragging its right edge.
+- Clicking the Now Playing sidebar's album or cover opens the album, the artist opens discography, and the title copies "Title - Artist".
+- The Now Playing sidebar now shows an animated two-line synced lyrics strip under the artist when lyrics are enabled.
 
 ### Changed
 

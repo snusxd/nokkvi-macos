@@ -7438,3 +7438,108 @@ fn now_playing_pane_resizes_in_width_and_height() {
     let regions = app.layout.regions(app.layout_grid_size());
     assert!(regions.contains_key(&now_playing));
 }
+
+// ============================================================================
+// Now Playing sidebar: resize, clicks, and lyrics surface
+// ============================================================================
+
+#[test]
+fn now_playing_sidebar_resize_clamps_to_min_and_max() {
+    use crate::app_message::NowPlayingSidebarMessage;
+
+    let mut app = crate::test_helpers::test_app();
+    app.screen = crate::Screen::Home;
+    app.settings.now_playing_sidebar = true;
+    app.window.width = 1000.0;
+
+    // Below the minimum: clamped to 180.
+    let _ = app.update(Message::NowPlayingSidebar(
+        NowPlayingSidebarMessage::Resize(50.0),
+    ));
+    assert_eq!(app.layout.now_playing_sidebar_width, 180.0);
+    assert_eq!(app.now_playing_sidebar_inset(), 181.0);
+
+    // Above the max (520, and half of 1000 = 500, so 500): clamped to 500.
+    let _ = app.update(Message::NowPlayingSidebar(
+        NowPlayingSidebarMessage::Resize(800.0),
+    ));
+    assert_eq!(app.layout.now_playing_sidebar_width, 500.0);
+    assert_eq!(app.now_playing_sidebar_inset(), 501.0);
+
+    // Window width 0: falls back to [180, 520].
+    app.window.width = 0.0;
+    let _ = app.update(Message::NowPlayingSidebar(
+        NowPlayingSidebarMessage::Resize(600.0),
+    ));
+    assert_eq!(app.layout.now_playing_sidebar_width, 520.0);
+}
+
+#[test]
+fn sidebar_copy_track_title_text_formats_title_and_artist() {
+    let mut app = crate::test_helpers::test_app();
+    app.screen = crate::Screen::Home;
+    app.settings.now_playing_sidebar = true;
+    // The default app has "Not Playing" as title; clear it to test the empty case.
+    app.playback.title = String::new();
+    assert_eq!(app.sidebar_copy_track_title_text(), "");
+    // With a title and artist, the text is "Title - Artist".
+    app.playback.title = "Blue Train".to_string();
+    app.playback.artist = "John Coltrane".to_string();
+    assert_eq!(
+        app.sidebar_copy_track_title_text(),
+        "Blue Train - John Coltrane"
+    );
+    // With a title and no artist, just the title.
+    app.playback.artist = String::new();
+    assert_eq!(app.sidebar_copy_track_title_text(), "Blue Train");
+}
+
+#[test]
+fn now_playing_sidebar_open_album_and_artist_trigger_navigation() {
+    use crate::{app_message::NowPlayingSidebarMessage, state::PendingExpand};
+
+    let mut app = crate::test_helpers::test_app();
+    app.screen = crate::Screen::Home;
+    app.settings.now_playing_sidebar = true;
+
+    // Empty album_id: no-op (no pending expand).
+    let _ = app.update(Message::NowPlayingSidebar(
+        NowPlayingSidebarMessage::OpenAlbum(String::new()),
+    ));
+    assert!(app.pending_expand.target.is_none());
+
+    // Empty artist_id: no-op.
+    let _ = app.update(Message::NowPlayingSidebar(
+        NowPlayingSidebarMessage::OpenArtist(String::new()),
+    ));
+    assert!(app.pending_expand.target.is_none());
+
+    // Non-empty album_id: triggers navigation (pending expand is set).
+    let _ = app.update(Message::NowPlayingSidebar(
+        NowPlayingSidebarMessage::OpenAlbum("album-1".to_string()),
+    ));
+    assert!(
+        matches!(app.pending_expand.target, Some(PendingExpand::Album { ref album_id, .. }) if album_id == "album-1")
+    );
+
+    // Non-empty artist_id: triggers navigation.
+    let _ = app.update(Message::NowPlayingSidebar(
+        NowPlayingSidebarMessage::OpenArtist("artist-1".to_string()),
+    ));
+    assert!(
+        matches!(app.pending_expand.target, Some(PendingExpand::Artist { ref artist_id, .. }) if artist_id == "artist-1")
+    );
+}
+
+#[test]
+fn lyrics_surface_visible_is_true_when_now_playing_sidebar_shown() {
+    let mut app = crate::test_helpers::test_app();
+    app.screen = crate::Screen::Home;
+    app.settings.now_playing_sidebar = true;
+    // No Now Playing pane in the layout, so the docked sidebar shows.
+    let _ =
+        app.apply_pane_layout(&nokkvi_data::types::pane_layout::PaneLayout::parse("main").unwrap());
+    let _ = app.settle_pane_layout();
+    assert!(app.now_playing_sidebar_shown());
+    assert!(app.lyrics_surface_visible());
+}

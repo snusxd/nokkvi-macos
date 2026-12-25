@@ -2175,13 +2175,25 @@ impl ContextMenuId {
 /// - Navigation & Login
 /// - Data Loading
 /// - Playback Control
-/// - Slot List Navigation (namespaced)
-/// - Window Events
-/// - Component Bubbling
+// Sidebar messages for the now-playing column: resize and row clicks.
+#[derive(Debug, Clone)]
+pub enum NowPlayingSidebarMessage {
+    /// Drag the sidebar's right edge to this inner width.
+    Resize(f32),
+    /// Open the album page for the playing song's album.
+    OpenAlbum(String),
+    /// Open the artist's discography for the playing song's artist.
+    OpenArtist(String),
+    /// Copy "Title - Artist" of the playing song to the clipboard.
+    CopyTrackTitle,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     // --- Navigation (namespaced) ---
     Navigation(NavigationMessage),
+    /// Now Playing sidebar: resize and row clicks.
+    NowPlayingSidebar(NowPlayingSidebarMessage),
     /// Track info strip was clicked — dispatch depends on strip_click_action setting
     StripClicked,
     /// Track info strip right-click context menu action

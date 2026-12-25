@@ -358,6 +358,10 @@ pub(crate) struct LayoutState {
     /// The layout rules' say: which saved layout the window's size put on
     /// screen, and what to go back to (`Nokkvi::settle_auto_layout`).
     pub auto: AutoLayout,
+    /// The current width of the Now Playing sidebar column (the inner
+    /// width, without its hairline). Resized by the drag handle; clamped
+    /// in `Nokkvi::update`.
+    pub now_playing_sidebar_width: f32,
 }
 
 /// What the layout rules (`settings.layout_rules`) have done.
@@ -416,6 +420,7 @@ impl Default for LayoutState {
             nav_drawn: false,
             main_zoomed: false,
             auto: AutoLayout::default(),
+            now_playing_sidebar_width: crate::widgets::now_playing_sidebar::SIDEBAR_WIDTH,
         }
     }
 }

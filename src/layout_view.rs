@@ -918,6 +918,8 @@ impl Nokkvi {
                 let data = self.now_playing_sidebar_data();
                 crate::widgets::now_playing_sidebar::now_playing_sidebar_pane(
                     data,
+                    self.now_playing_sidebar_actions(),
+                    self.now_playing_sidebar_lyrics(),
                     self.pane_body_width(pane, region),
                     region.height,
                 )

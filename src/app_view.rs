@@ -619,12 +619,95 @@ impl Nokkvi {
         }
     }
 
+    /// The current inner width of the Now Playing sidebar column.
+    pub(crate) fn now_playing_sidebar_width(&self) -> f32 {
+        crate::widgets::sidebar_resize_handle::clamp_sidebar_width(
+            self.layout.now_playing_sidebar_width,
+            self.window.width,
+        )
+    }
+
+    /// Compact two-line synced lyrics strip for the Now Playing sidebar (docked
+    /// or pane), shown whenever lyrics are enabled for the playing track and a
+    /// synced sheet with lines is active.
+    pub(crate) fn now_playing_sidebar_lyrics(&self) -> Option<Element<'_, Message>> {
+        if !self.lyrics_layer_wanted()
+            || self.active_playback.is_radio()
+            || !(self.playback.playing || self.playback.paused)
+            || self.playing().song().is_none()
+            || !self.lyrics.doc.synced
+            || self.lyrics.doc.lines.is_empty()
+        {
+            return None;
+        }
+        Some(widgets::sidebar_lyrics::sidebar_lyrics(
+            widgets::sidebar_lyrics::SidebarLyricsData {
+                song_id: self.lyrics.matched_song_id.as_deref(),
+                lines: &self.lyrics.doc.lines,
+                synced: self.lyrics.doc.synced,
+                active_index: self.lyrics.active_index,
+            },
+        ))
+    }
+
     /// Horizontal footprint of the Now Playing sidebar on screen, or 0.
     pub(crate) fn now_playing_sidebar_inset(&self) -> f32 {
         if self.now_playing_sidebar_shown() {
-            crate::widgets::now_playing_sidebar::sidebar_total_width()
+            crate::widgets::now_playing_sidebar::sidebar_total_width_for(
+                self.now_playing_sidebar_width(),
+            )
         } else {
             0.0
+        }
+    }
+
+    /// The click handlers the Now Playing sidebar wires on its rows.
+    pub(crate) fn now_playing_sidebar_actions(
+        &self,
+    ) -> crate::widgets::now_playing_sidebar::NowPlayingSidebarActions<crate::app_message::Message>
+    {
+        use crate::{
+            app_message::NowPlayingSidebarMessage,
+            widgets::now_playing_sidebar::NowPlayingSidebarActions,
+        };
+        let data = self.now_playing_sidebar_data();
+        let on_album_click = self
+            .playing()
+            .song()
+            .and_then(|s| self.queue_row(s))
+            .and_then(|row| {
+                if !row.album_id.is_empty() {
+                    Some(Message::NowPlayingSidebar(
+                        NowPlayingSidebarMessage::OpenAlbum(row.album_id.clone()),
+                    ))
+                } else {
+                    None
+                }
+            });
+        let on_artist_click = self
+            .playing()
+            .song()
+            .and_then(|s| self.queue_row(s))
+            .and_then(|row| {
+                if !row.artist_id.is_empty() {
+                    Some(Message::NowPlayingSidebar(
+                        NowPlayingSidebarMessage::OpenArtist(row.artist_id.clone()),
+                    ))
+                } else {
+                    None
+                }
+            });
+        let on_title_click = if data.has_track && !data.title.is_empty() {
+            Some(Message::NowPlayingSidebar(
+                NowPlayingSidebarMessage::CopyTrackTitle,
+            ))
+        } else {
+            None
+        };
+        NowPlayingSidebarActions {
+            on_album_click,
+            on_title_click,
+            on_artist_click,
         }
     }
 
@@ -1417,7 +1500,24 @@ impl Nokkvi {
         _strip: &widgets::track_info_strip::TrackInfoStripData<'a>,
     ) -> Element<'a, Message> {
         let data = self.now_playing_sidebar_data();
-        widgets::now_playing_sidebar::now_playing_sidebar(&data)
+        let width = self.now_playing_sidebar_width();
+        let resize_handle = widgets::sidebar_resize_handle::SidebarResizeHandle::new(
+            width,
+            widgets::now_playing_sidebar::SIDEBAR_BORDER,
+            |new_width| {
+                Message::NowPlayingSidebar(crate::app_message::NowPlayingSidebarMessage::Resize(
+                    new_width,
+                ))
+            },
+        )
+        .boxed();
+        widgets::now_playing_sidebar::now_playing_sidebar(
+            &data,
+            width,
+            self.now_playing_sidebar_actions(),
+            Some(resize_handle),
+            self.now_playing_sidebar_lyrics(),
+        )
     }
 
     /// The player bar lifted over a cover (Over the Cover), or a placeholder
