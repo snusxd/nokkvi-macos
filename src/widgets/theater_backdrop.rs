@@ -11,7 +11,10 @@
 //! organic liquid wave with ripples and a glowing crest that transitions
 //! between the outgoing and incoming palettes over ~1.85 s.
 
-use std::time::Instant;
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use iced::{
     Element, Length, Rectangle, Widget as _, mouse, wgpu,
@@ -135,6 +138,12 @@ fn colors_differ(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> bool {
 // Shader Program
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+pub(crate) struct BackdropProgramState {
+    last_playing: Option<bool>,
+    ramp_until: Option<Instant>,
+}
+
 /// State carried by the shader widget across frames.
 pub(crate) struct TheaterBackdropProgram {
     colors: [[f32; 4]; 4],
@@ -143,9 +152,15 @@ pub(crate) struct TheaterBackdropProgram {
     beat_level: f32,
     wave_flip: f32,
     animate: bool,
+    playing: bool,
+    snap_epoch: u64,
 }
 
 impl TheaterBackdropProgram {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "backdrop shader builder receiving palette, clock origin, reveal, beat, wave flip, animate flag, playing state, and snap epoch"
+    )]
     pub(crate) fn theater_backdrop<'a, Message: 'a>(
         colors: [[f32; 4]; 4],
         started_at: Instant,
@@ -153,6 +168,8 @@ impl TheaterBackdropProgram {
         beat_level: f32,
         wave_flip: f32,
         animate: bool,
+        playing: bool,
+        snap_epoch: u64,
     ) -> Element<'a, Message> {
         iced::widget::shader(TheaterBackdropProgram {
             colors,
@@ -161,6 +178,8 @@ impl TheaterBackdropProgram {
             beat_level: beat_level.clamp(0.0, 1.0),
             wave_flip,
             animate,
+            playing,
+            snap_epoch,
         })
         .width(Length::Fill)
         .height(Length::Fill)
@@ -169,17 +188,29 @@ impl TheaterBackdropProgram {
 }
 
 impl<Message> shader::Program<Message> for TheaterBackdropProgram {
-    type State = ();
+    type State = BackdropProgramState;
     type Primitive = TheaterBackdropPrimitive;
 
     fn update(
         &self,
-        _state: &mut Self::State,
+        state: &mut Self::State,
         event: &iced::Event,
         _bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Option<shader::Action<Message>> {
+        let now = Instant::now();
+        if state.last_playing != Some(self.playing) {
+            if state.last_playing.is_some() {
+                state.ramp_until = Some(now + Duration::from_millis(1600));
+            }
+            state.last_playing = Some(self.playing);
+        }
+        let ramping = state.ramp_until.is_some_and(|until| now < until);
+        if !ramping {
+            state.ramp_until = None;
+        }
         if self.animate
+            && (self.playing || ramping || current_backdrop_wave().is_some())
             && matches!(
                 event,
                 iced::Event::Window(iced::window::Event::RedrawRequested(_))
@@ -204,6 +235,9 @@ impl<Message> shader::Program<Message> for TheaterBackdropProgram {
             reveal: self.reveal.clamp(0.0, 1.0),
             beat_level: self.beat_level,
             wave_flip: self.wave_flip,
+            animate: self.animate,
+            playing: self.playing,
+            snap_epoch: self.snap_epoch,
             target_colors: self.colors,
         }
     }
@@ -220,6 +254,9 @@ pub(crate) struct TheaterBackdropPrimitive {
     reveal: f32,
     beat_level: f32,
     wave_flip: f32,
+    animate: bool,
+    playing: bool,
+    snap_epoch: u64,
     target_colors: [[f32; 4]; 4],
 }
 
@@ -256,13 +293,36 @@ impl shader::Primitive for TheaterBackdropPrimitive {
         _viewport: &Viewport,
     ) {
         let now = Instant::now();
-        let _dt = now.duration_since(pipeline.last_prepare).as_secs_f32();
+        let dt = now
+            .duration_since(pipeline.last_prepare)
+            .as_secs_f32()
+            .min(0.05);
         pipeline.last_prepare = now;
 
+        let snap = !self.animate || self.snap_epoch != pipeline.last_snap_epoch;
+        pipeline.last_snap_epoch = self.snap_epoch;
+
         if pipeline.first_prepare {
+            pipeline.anim_time = self.time;
+            pipeline.time_speed = if self.playing { 1.0 } else { 0.0 };
+        } else {
+            let target_speed = if self.playing { 1.0 } else { 0.0 };
+            let rate = if self.playing { 3.5 } else { 2.8 };
+            let alpha = 1.0 - (-dt * rate).exp();
+            pipeline.time_speed += (target_speed - pipeline.time_speed) * alpha;
+            if (target_speed - pipeline.time_speed).abs() < 0.002 {
+                pipeline.time_speed = target_speed;
+            }
+            pipeline.anim_time += dt * pipeline.time_speed;
+        }
+
+        if pipeline.first_prepare || snap {
             pipeline.old_colors = self.target_colors;
             pipeline.new_colors = self.target_colors;
             pipeline.wave_start = None;
+            if let Ok(mut guard) = ACTIVE_WAVE.lock() {
+                *guard = None;
+            }
             pipeline.first_prepare = false;
         } else if colors_differ(&pipeline.new_colors, &self.target_colors) {
             // A palette change was detected.  If a wave was already in
@@ -292,6 +352,14 @@ impl shader::Primitive for TheaterBackdropPrimitive {
                 ((pipeline.wave_counter as f32 * 0.618_034 + hash_frac).fract()) * 1000.0;
             pipeline.wave_flip = if self.wave_flip < 0.0 { -1.0 } else { 1.0 };
             pipeline.wave_start = Some(now);
+            if let Ok(mut guard) = ACTIVE_WAVE.lock() {
+                *guard = Some(BackdropWaveState {
+                    start: now,
+                    duration: BACKDROP_WAVE_DURATION,
+                    seed: pipeline.wave_seed,
+                    flip: pipeline.wave_flip,
+                });
+            }
         }
 
         // Compute wave clock and wave mix from the (possibly just-set)
@@ -301,6 +369,9 @@ impl shader::Primitive for TheaterBackdropPrimitive {
             let mix = (clock / BACKDROP_WAVE_DURATION).clamp(0.0, 1.0);
             if mix >= 1.0 {
                 pipeline.wave_start = None;
+                if let Ok(mut guard) = ACTIVE_WAVE.lock() {
+                    *guard = None;
+                }
                 pipeline.old_colors = pipeline.new_colors;
                 (0.0, 1.0)
             } else {
@@ -314,7 +385,7 @@ impl shader::Primitive for TheaterBackdropPrimitive {
             frame: [
                 self.bounds.width.max(1.0),
                 self.bounds.height.max(1.0),
-                self.time,
+                pipeline.anim_time,
                 if pipeline.decode_srgb { 1.0 } else { 0.0 },
             ],
             params: [self.reveal, wave_mix, wave_clock, pipeline.wave_seed],
@@ -351,7 +422,169 @@ impl shader::Primitive for TheaterBackdropPrimitive {
 /// Duration of the Backdrop Wave transition in seconds.  A slower, more
 /// deliberate cinematic fabric-tear (1.85 s) than the Radiant Lyrics panel's
 /// `KAWARP_BLEND_MS = 1000`.
-const BACKDROP_WAVE_DURATION: f32 = 1.85;
+pub(crate) const BACKDROP_WAVE_DURATION: f32 = 1.85;
+
+// ---------------------------------------------------------------------------
+// Shared wave state (CPU mirror for the lyrics widget)
+// ---------------------------------------------------------------------------
+
+/// Snapshot of the active backdrop tear-wave, mirrored on the CPU so the
+/// lyrics widget can transition along the exact same wavy tear line.
+#[allow(
+    dead_code,
+    reason = "exported for the lyrics widget's tear-line transition; consumed outside this module"
+)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BackdropWaveState {
+    pub start: Instant,
+    pub duration: f32,
+    pub seed: f32,
+    pub flip: f32,
+}
+
+/// Module-level store for the currently-active backdrop wave.  Locked only
+/// briefly in `prepare` and `current_backdrop_wave`; never `.unwrap()`-ed.
+static ACTIVE_WAVE: Mutex<Option<BackdropWaveState>> = Mutex::new(None);
+
+/// Return the currently-active backdrop wave, or `None` when no wave is in
+/// flight or the previous one has expired.
+#[allow(
+    dead_code,
+    reason = "exported for the lyrics widget's tear-line transition; consumed outside this module"
+)]
+pub(crate) fn current_backdrop_wave() -> Option<BackdropWaveState> {
+    ACTIVE_WAVE
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .filter(|s| s.start.elapsed().as_secs_f32() < s.duration)
+}
+
+/// WGSL `fract` — `x - floor(x)` — which is *not* what `f32::fract()` does
+/// (Rust's `fract` is `x - trunc(x)` and can be negative).
+#[allow(
+    dead_code,
+    reason = "WGSL mirror used by backdrop_wave_side and the lyrics widget"
+)]
+fn wgsl_fract(x: f32) -> f32 {
+    x - x.floor()
+}
+
+/// WGSL `smoothstep(edge0, edge1, x)` — Hermite interpolation between 0 and 1.
+#[allow(
+    dead_code,
+    reason = "WGSL mirror used by backdrop_wave_side and the lyrics widget"
+)]
+fn wgsl_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 1:1 mirror of the WGSL `hash` (see `WGSL` source in this file).
+#[allow(
+    dead_code,
+    reason = "WGSL mirror used by backdrop_wave_side and the lyrics widget"
+)]
+fn wgsl_hash(p: [f32; 2]) -> f32 {
+    let mut p3 = [
+        wgsl_fract(p[0] * 0.1031),
+        wgsl_fract(p[1] * 0.1031),
+        wgsl_fract(p[0] * 0.1031),
+    ];
+    let dot = p3[0] * (p3[1] + 33.33) + p3[1] * (p3[2] + 33.33) + p3[2] * (p3[0] + 33.33);
+    p3[0] += dot;
+    p3[1] += dot;
+    p3[2] += dot;
+    wgsl_fract((p3[0] + p3[1]) * p3[2])
+}
+
+/// 1:1 mirror of the WGSL `noise` (quintic value noise).
+#[allow(
+    dead_code,
+    reason = "WGSL mirror used by backdrop_wave_side and the lyrics widget"
+)]
+fn wgsl_noise(p: [f32; 2]) -> f32 {
+    let i = [p[0].floor(), p[1].floor()];
+    let f = [wgsl_fract(p[0]), wgsl_fract(p[1])];
+    let u = [
+        f[0] * f[0] * f[0] * (f[0] * (f[0] * 6.0 - 15.0) + 10.0),
+        f[1] * f[1] * f[1] * (f[1] * (f[1] * 6.0 - 15.0) + 10.0),
+    ];
+    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    mix(
+        mix(
+            wgsl_hash([i[0] + 0.0, i[1] + 0.0]),
+            wgsl_hash([i[0] + 1.0, i[1] + 0.0]),
+            u[0],
+        ),
+        mix(
+            wgsl_hash([i[0] + 0.0, i[1] + 1.0]),
+            wgsl_hash([i[0] + 1.0, i[1] + 1.0]),
+            u[0],
+        ),
+        u[1],
+    )
+}
+
+/// 1:1 mirror of the WGSL `fbm` (4 octaves, rot `mat2x2(0.8, 0.6, -0.6, 0.8)`).
+///
+/// WGSL `mat2x2` is column-major: `rot * q = [0.8*q.x - 0.6*q.y, 0.6*q.x + 0.8*q.y]`.
+#[allow(
+    dead_code,
+    reason = "WGSL mirror used by backdrop_wave_side and the lyrics widget"
+)]
+fn wgsl_fbm(p: [f32; 2]) -> f32 {
+    let mut value = 0.0;
+    let mut amp = 0.5;
+    let mut freq = 1.0;
+    let mut q = p;
+    for _ in 0..4 {
+        value += amp * wgsl_noise([q[0] * freq, q[1] * freq]);
+        freq *= 2.0;
+        amp *= 0.45;
+        q = [0.8 * q[0] - 0.6 * q[1], 0.6 * q[0] + 0.8 * q[1]];
+    }
+    value
+}
+
+/// Pure 1:1 CPU mirror of the WGSL tear-line math (the `side` computation in
+/// `fs_main`).  Returns `1.0` on the old/before side of the tear, `0.0` on the
+/// new/after side.
+#[allow(
+    dead_code,
+    reason = "exported for the lyrics widget's tear-line transition; consumed outside this module"
+)]
+#[allow(
+    clippy::excessive_precision,
+    reason = "kept verbatim from the WGSL source; f32 rounds it to the same value as 43_758.547"
+)]
+pub(crate) fn backdrop_wave_side(
+    uv: [f32; 2],
+    eased: f32,
+    wclock: f32,
+    seed: f32,
+    flip: f32,
+) -> f32 {
+    let angle_hash = wgsl_fract((seed * 12.9898 + 78.233).sin() * 43758.5453);
+    let flip = if flip < 0.0 { -1.0 } else { 1.0 };
+    let ang = (angle_hash - 0.5) * 0.96;
+    let dir = [ang.cos() * flip, ang.sin()];
+    let perp = [-dir[1], dir[0]];
+    let proj = (uv[0] - 0.5) * dir[0] + (uv[1] - 0.5) * dir[1] + 0.5;
+    let freq = 5.5 + wgsl_fract(seed * 3.17) * 3.0;
+    let along = uv[0] * perp[0] + uv[1] * perp[1];
+    let warp_p = [uv[0] * 2.4 + seed * 0.37, uv[1] * 2.4 + wclock * 0.14];
+    let fold_broad = (wgsl_fbm(warp_p) - 0.46) * 0.36;
+    let fold_fine = (wgsl_fbm([
+        uv[0] * 5.8 + fold_broad * 1.8 + seed * 0.19,
+        uv[1] * 5.8 - wclock * 0.22 + seed * 0.19,
+    ]) - 0.46)
+        * 0.14;
+    let wave_bend = (along * freq + wclock * 1.35 + seed).sin() * 0.085;
+    let w = proj + wave_bend + fold_broad + fold_fine;
+    let gap = w - (-0.60 + (1.60 - (-0.60)) * eased);
+    wgsl_smoothstep(-0.07, 0.07, gap)
+}
 
 pub(crate) struct TheaterBackdropPipeline {
     pipeline: wgpu::RenderPipeline,
@@ -366,6 +599,9 @@ pub(crate) struct TheaterBackdropPipeline {
     wave_seed: f32,
     wave_counter: u32,
     wave_flip: f32,
+    last_snap_epoch: u64,
+    anim_time: f32,
+    time_speed: f32,
 }
 
 impl shader::Pipeline for TheaterBackdropPipeline {
@@ -453,6 +689,9 @@ impl shader::Pipeline for TheaterBackdropPipeline {
             wave_seed: 0.0,
             wave_counter: 0,
             wave_flip: 1.0,
+            last_snap_epoch: 0,
+            anim_time: 0.0,
+            time_speed: 1.0,
         }
     }
 }
@@ -781,5 +1020,78 @@ mod tests {
         for row in three {
             assert!(row.iter().all(|v| v.is_finite()));
         }
+    }
+
+    /// `backdrop_wave_side` at `eased = 0.0` — the wave has not started, so
+    /// every UV in [0,1]×[0,1] must be on the old side (~1.0).
+    #[test]
+    fn backdrop_wave_side_eased_zero_all_old() {
+        let seed = 42.0;
+        let wclock = 0.3;
+        for u in 0..=10 {
+            for v in 0..=10 {
+                let uv = [u as f32 / 10.0, v as f32 / 10.0];
+                let side = backdrop_wave_side(uv, 0.0, wclock, seed, 1.0);
+                assert!(
+                    (side - 1.0).abs() < 1e-6,
+                    "eased=0 uv={uv:?} side={side} (expected ~1.0)"
+                );
+            }
+        }
+    }
+
+    /// `backdrop_wave_side` at `eased = 1.0` — the wave has fully passed, so
+    /// every UV in [0,1]×[0,1] must be on the new side (~0.0).
+    #[test]
+    fn backdrop_wave_side_eased_one_all_new() {
+        let seed = 42.0;
+        let wclock = 0.3;
+        for u in 0..=10 {
+            for v in 0..=10 {
+                let uv = [u as f32 / 10.0, v as f32 / 10.0];
+                let side = backdrop_wave_side(uv, 1.0, wclock, seed, 1.0);
+                assert!(
+                    side.abs() < 1e-6,
+                    "eased=1 uv={uv:?} side={side} (expected ~0.0)"
+                );
+            }
+        }
+    }
+
+    /// `backdrop_wave_side` at `eased = 0.5` — the wave is mid-transition.
+    /// With `flip = 1.0` the left edge (u=0.05) is new (<0.5) and the right
+    /// edge (u=0.95) is old (>0.5); with `flip = -1.0` the directions swap.
+    #[test]
+    fn backdrop_wave_side_eased_half_flip_splits() {
+        let seed = 42.0;
+        let wclock = 0.3;
+
+        // flip = 1.0: left is new, right is old.
+        let left = backdrop_wave_side([0.05, 0.5], 0.5, wclock, seed, 1.0);
+        let right = backdrop_wave_side([0.95, 0.5], 0.5, wclock, seed, 1.0);
+        assert!(left < 0.5, "flip=1 left side={left} (expected < 0.5)");
+        assert!(right > 0.5, "flip=1 right side={right} (expected > 0.5)");
+
+        // flip = -1.0: reversed — left is old, right is new.
+        let left_flipped = backdrop_wave_side([0.05, 0.5], 0.5, wclock, seed, -1.0);
+        let right_flipped = backdrop_wave_side([0.95, 0.5], 0.5, wclock, seed, -1.0);
+        assert!(
+            left_flipped > 0.5,
+            "flip=-1 left side={left_flipped} (expected > 0.5)"
+        );
+        assert!(
+            right_flipped < 0.5,
+            "flip=-1 right side={right_flipped} (expected < 0.5)"
+        );
+    }
+
+    /// `current_backdrop_wave` returns `None` when no wave has been set.
+    #[test]
+    fn current_backdrop_wave_empty_when_none() {
+        // Ensure the global is empty for this test.
+        if let Ok(mut guard) = ACTIVE_WAVE.lock() {
+            *guard = None;
+        }
+        assert!(current_backdrop_wave().is_none());
     }
 }

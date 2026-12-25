@@ -573,6 +573,7 @@ impl Nokkvi {
                 // real activity after refocus, not on focus alone; an
                 // unfocused surface gets no `on_exit` to clear the hover.
                 self.theater.window_focused = false;
+                self.theater.snap_epoch = self.theater.snap_epoch.wrapping_add(1);
                 self.window.focused = false;
                 self.theater.bar_hovered = false;
                 self.theater.bottom_zone_hovered = false;
@@ -608,6 +609,7 @@ impl Nokkvi {
                 // a genuine cursor move re-fires the header hover.
                 self.set_all_window_focused(true);
                 self.theater.window_focused = true;
+                self.theater.snap_epoch = self.theater.snap_epoch.wrapping_add(1);
                 self.window.focused = true;
                 Task::none()
             }

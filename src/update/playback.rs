@@ -2747,6 +2747,10 @@ impl Nokkvi {
         // Stays AHEAD of the dispatch, and of the no-shell early return inside
         // it, because the target is known here and this write is the guard —
         // it must land whether or not the seek itself can be sent.
+        if self.theater.active {
+            self.theater.seek_anim_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(650));
+        }
         self.scrobble.last_position = val;
         self.dispatch_seek(crate::state::SeekRequest::Absolute(val))
     }

@@ -120,6 +120,8 @@ pub(crate) fn theater_panel<'a, Message: Clone + 'a + 'static>(
     reveal: f32,
     beat_level: f32,
     animate_backdrop: bool,
+    playing: bool,
+    snap_epoch: u64,
     menu_entries: Vec<PanelMenuEntry<Message>>,
     is_open: bool,
     open_position: Option<iced::Point>,
@@ -138,6 +140,8 @@ pub(crate) fn theater_panel<'a, Message: Clone + 'a + 'static>(
         beat_level,
         wave_flip,
         animate_backdrop,
+        playing,
+        snap_epoch,
     );
 
     let foreground = iced::widget::responsive(move |size| {
@@ -170,6 +174,8 @@ pub(crate) fn theater_panel<'a, Message: Clone + 'a + 'static>(
                 wave_flip,
                 corner_radius,
                 fallback_glow,
+                animate_backdrop,
+                snap_epoch,
             )
         } else {
             Space::new().boxed()
@@ -205,30 +211,29 @@ pub(crate) fn theater_panel<'a, Message: Clone + 'a + 'static>(
                 Space::new().boxed()
             };
 
-        let lyrics_layer: iced::Element<'a, Message> = if let Some(ly) = lyrics
-            && reveal > 0.12
-            && t > 0.35
-            && layout.right_width > 1.0
-            && layout.height > 1.0
-        {
-            let right = theater_lyrics_layer(
-                ly,
-                backdrop_colors[3],
-                beat_level,
-                lyrics_on_wheel,
-                lyrics_on_seek,
-                layout.right_width,
-                layout.height,
-            );
-            OverflowPin::new(right)
-                .position(Point::new(
-                    layout.h_pad + layout.left_width + layout.gap,
-                    0.0,
-                ))
-                .boxed()
-        } else {
-            Space::new().boxed()
-        };
+        let lyrics_layer: iced::Element<'a, Message> =
+            if layout.right_width > 1.0 && layout.height > 1.0 {
+                let lyrics_origin = Point::new(layout.h_pad + layout.left_width + layout.gap, 0.0);
+                let right = theater_lyrics_layer(
+                    lyrics,
+                    backdrop_colors[3],
+                    beat_level,
+                    reveal,
+                    t,
+                    lyrics_origin,
+                    iced::Size::new(width, height),
+                    wave_flip,
+                    animate_backdrop,
+                    snap_epoch,
+                    lyrics_on_wheel,
+                    lyrics_on_seek,
+                    layout.right_width,
+                    layout.height,
+                );
+                OverflowPin::new(right).position(lyrics_origin).boxed()
+            } else {
+                Space::new().boxed()
+            };
 
         Stack::new()
             .width(Length::Fill)

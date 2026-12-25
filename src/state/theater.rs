@@ -33,6 +33,14 @@ pub struct TheaterState {
     pub corner_hovered: bool,
     /// OS window focus, mirrored from `WindowFocused` / `WindowUnfocused`.
     pub window_focused: bool,
+    /// Bumped whenever the window loses or regains focus so track changes that
+    /// happened while the window was hidden snap backdrop, cover, and lyrics
+    /// immediately instead of replaying a stale wave transition on reopen.
+    pub snap_epoch: u64,
+    /// Deadline until which Theater Mode keeps display-rate frames running
+    /// after a seek (so paused click-to-seek glides camera and line scale at
+    /// full refresh rate).
+    pub seek_anim_until: Option<Instant>,
     /// Where the chrome is going, since when, and from what offset it left.
     pub chrome: ChromeMotion,
     /// The window's mode before Theater Fills the Screen went fullscreen;
@@ -137,6 +145,8 @@ impl Default for TheaterState {
             bottom_zone_hovered: false,
             corner_hovered: false,
             window_focused: true,
+            snap_epoch: 0,
+            seek_anim_until: None,
             chrome: ChromeMotion::Shown {
                 since: Instant::now(),
                 from: 0.0,

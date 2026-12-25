@@ -34,6 +34,7 @@ const COVER_SWAP_DURATION: f32 = 1.95;
 pub(crate) struct CoverFxState {
     last_key: Option<String>,
     last_key_change: Option<std::time::Instant>,
+    last_snap_epoch: u64,
 }
 
 /// The uniform buffer handed to the WGSL shader each frame.
@@ -317,6 +318,8 @@ struct TheaterCoverFxProgram {
     wave_flip: f32,
     corner_radius: f32,
     fallback_glow_color: [f32; 4],
+    allow_swap: bool,
+    snap_epoch: u64,
 }
 
 impl<Message> shader::Program<Message> for TheaterCoverFxProgram {
@@ -330,9 +333,16 @@ impl<Message> shader::Program<Message> for TheaterCoverFxProgram {
         _bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Option<shader::Action<Message>> {
-        // Trigger redraws while the Cover Wave is still running — the
-        // authoritative swap timing now lives in the pipeline, but we keep
-        // frames flowing for COVER_SWAP_DURATION + 0.05 s after a key change.
+        // Trigger redraws while the Cover Wave is still running — unless the
+        // window is hidden/reopening after a focus change, in which case we
+        // snap immediately instead of playing a stale swap animation.
+        let snap = !self.allow_swap || self.snap_epoch != state.last_snap_epoch;
+        state.last_snap_epoch = self.snap_epoch;
+        if snap {
+            state.last_key_change = None;
+            state.last_key.clone_from(&self.cover_key);
+            return None;
+        }
         if self.cover_key != state.last_key {
             if state.last_key.is_some() && self.cover_key.is_some() {
                 state.last_key_change = Some(std::time::Instant::now());
@@ -382,6 +392,8 @@ impl<Message> shader::Program<Message> for TheaterCoverFxProgram {
             handle: self.handle.clone(),
             cover_key: self.cover_key.clone(),
             wave_flip: self.wave_flip,
+            allow_swap: self.allow_swap,
+            snap_epoch: self.snap_epoch,
         }
     }
 }
@@ -392,6 +404,8 @@ pub(crate) struct TheaterCoverFxPrimitive {
     handle: Option<iced::widget::image::Handle>,
     cover_key: Option<String>,
     wave_flip: f32,
+    allow_swap: bool,
+    snap_epoch: u64,
 }
 
 impl shader::Primitive for TheaterCoverFxPrimitive {
@@ -405,6 +419,13 @@ impl shader::Primitive for TheaterCoverFxPrimitive {
         _bounds: &Rectangle,
         _viewport: &Viewport,
     ) {
+        let snap = !self.allow_swap || self.snap_epoch != pipeline.last_snap_epoch;
+        pipeline.last_snap_epoch = self.snap_epoch;
+        if snap {
+            pipeline.swap_start = None;
+            pipeline.has_old_texture = false;
+        }
+
         // Upload texture FIRST when the handle changed so `has_texture` is
         // accurate on the very first frame.
         let current_id = self.handle.as_ref().map(|h| h.id());
@@ -474,7 +495,7 @@ impl shader::Primitive for TheaterCoverFxPrimitive {
                     // the album/station key actually changed — an 80 px mini ->
                     // large art upgrade for the same song replaces the live
                     // texture in place without touching `old_cover_tex`.
-                    if pipeline.has_texture && self.cover_key != pipeline.uploaded_key {
+                    if !snap && pipeline.has_texture && self.cover_key != pipeline.uploaded_key {
                         pipeline.wave_flip = if self.wave_flip < 0.0 { -1.0 } else { 1.0 };
                         let new_cover_tex = device.create_texture(&wgpu::TextureDescriptor {
                             label: Some("theater cover fx cover texture"),
@@ -805,6 +826,7 @@ pub(crate) struct TheaterCoverFxPipeline {
     /// the primitive on each cover swap so the cover and backdrop waves
     /// always travel in the same horizontal direction.
     wave_flip: f32,
+    last_snap_epoch: u64,
 }
 
 impl shader::Pipeline for TheaterCoverFxPipeline {
@@ -1073,6 +1095,7 @@ impl shader::Pipeline for TheaterCoverFxPipeline {
             swap_seed: 0.0,
             swap_count: 0,
             wave_flip: 1.0,
+            last_snap_epoch: 0,
         }
     }
 }
@@ -1105,6 +1128,8 @@ pub(crate) fn theater_cover_fx<'a, Message: 'a>(
     wave_flip: f32,
     corner_radius: f32,
     fallback_glow_color: [f32; 4],
+    allow_swap: bool,
+    snap_epoch: u64,
 ) -> iced::Element<'a, Message> {
     iced::widget::shader(TheaterCoverFxProgram {
         handle,
@@ -1118,6 +1143,8 @@ pub(crate) fn theater_cover_fx<'a, Message: 'a>(
         wave_flip,
         corner_radius,
         fallback_glow_color,
+        allow_swap,
+        snap_epoch,
     })
     .width(Length::Fill)
     .height(Length::Fill)

@@ -275,6 +275,13 @@ impl Nokkvi {
         if !self.theater.active {
             return false;
         }
+        if self
+            .theater
+            .seek_anim_until
+            .is_some_and(|until| now < until)
+        {
+            return true;
+        }
         // Experimental Theater Auto-Beat keeps stepping while enabled and the
         // transport runs, even with the global visualizer Off.
         if self.theater.auto_beat && self.transport_running() {

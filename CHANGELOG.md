@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Synced Theater Mode lyrics now support smooth manual mouse-wheel scrolling with a four-second hold before easing back to the active line.
+
+### Changed
+
+- Theater Mode lyrics now blur in and out with the cover and transition across track changes along the backdrop tear line.
+- The Theater Mode backdrop now smoothly slows to a stop when paused and accelerates back when playback resumes.
+
+### Fixed
+
+- Clicking a scrolled lyric line in Theater Mode now glides smoothly to it instead of snapping.
+- Widened the Theater Mode bottom hover strip so moving from the player bar to the fullscreen exit button no longer dismisses it.
+- Track changes while the window is hidden now update Theater Mode backdrop, cover, and lyrics immediately on return without replaying stale transitions.
+
 ## v0.36.1-macos.4 — 2026-12-21
 
 ### Added

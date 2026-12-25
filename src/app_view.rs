@@ -1580,14 +1580,16 @@ impl Nokkvi {
         });
         let bar_h = widgets::player_bar::player_bar_height();
         let chrome_h = bar_h + CORNER_BUTTON_SIZE + CORNER_INSET;
-        // Invisible bottom hover strip so moving the cursor to the bottom of
-        // the window summons the hidden player bar (which sits off-screen at
-        // `y = window.height` while hidden).
+        let trigger_h = chrome_h + 16.0;
+        // Invisible bottom hover strip covering the bar, the corner exit
+        // button above it, and a small top buffer so moving the cursor from
+        // the bar up toward the Fullscreen/Exit corner button never drops
+        // hover and dismisses the chrome.
         let bottom_trigger = OverflowPin::new(
             iced::widget::mouse_area(
                 iced::widget::Space::new()
                     .width(Length::Fill)
-                    .height(Length::Fixed(bar_h)),
+                    .height(Length::Fixed(trigger_h)),
             )
             .on_enter(Message::Theater(
                 crate::app_message::TheaterMessage::BottomZoneHover(true),
@@ -1596,7 +1598,10 @@ impl Nokkvi {
                 crate::app_message::TheaterMessage::BottomZoneHover(false),
             )),
         )
-        .position(iced::Point::new(0.0, self.window.height - bar_h))
+        .position(iced::Point::new(
+            0.0,
+            (self.window.height - trigger_h).max(0.0),
+        ))
         .boxed();
         let bar = iced::widget::mouse_area(player_bar)
             .on_enter(Message::Theater(
@@ -1707,6 +1712,8 @@ impl Nokkvi {
             reveal,
             self.theater_beat_level(now),
             animate_backdrop,
+            self.playback.playing,
+            self.theater.snap_epoch,
             entries,
             menu_open,
             menu_position,
