@@ -3,9 +3,9 @@
 //!
 //! The persistent two-pane settings shell drives the detail-pane entries from
 //! `SettingsPage::active_category`. Sidebar entries are `SettingsTab::ALL`
-//! directly; the detail entries come from `build_category_sections`. Cross-tab
-//! search ([`SettingsPage::search_all_entries`]) flattens results from every
-//! tab into one list.
+//! directly; the detail entries come from `build_category_sections`, and live
+//! search ([`SettingsPage::search_category_entries`]) filters only the active
+//! category tab.
 //!
 //! ## Search ranking
 //!
@@ -116,6 +116,7 @@ impl SettingsPage {
     // ========================================================================
 
     /// Build entries from ALL tabs (for cross-tab search)
+    #[cfg(test)]
     fn build_all_entries(data: &SettingsViewData) -> Vec<SettingsEntry> {
         let mut all = Vec::new();
         for tab in SettingsTab::ALL {
@@ -130,6 +131,7 @@ impl SettingsPage {
     /// section relevance (most-relevant section first), so a precise hit in one
     /// tab can outrank a whole tab pulled in only by a tab-name match. An empty
     /// query returns the natural (unranked) order of all entries.
+    #[cfg(test)]
     pub(super) fn search_all_entries(data: &SettingsViewData, query: &str) -> Vec<SettingsEntry> {
         if query.trim().is_empty() {
             return Self::build_all_entries(data);
@@ -145,6 +147,28 @@ impl SettingsPage {
             sections.extend(score_sections(entries, &nq, tab_score));
         }
         // Stable sort preserves tab/section source order for equal scores.
+        sections.sort_by_key(|s| Reverse(s.score));
+        flatten(sections)
+    }
+
+    /// Search within the active category tab, fuzzy-matched and relevance-ranked.
+    ///
+    /// Only entries belonging to `tab` are scored and returned; sections and
+    /// items from other tabs are never included. An empty or whitespace-only
+    /// query returns the natural (unranked) order of that tab's entries.
+    pub(super) fn search_category_entries(
+        tab: SettingsTab,
+        data: &SettingsViewData,
+        query: &str,
+    ) -> Vec<SettingsEntry> {
+        if query.trim().is_empty() {
+            return Self::build_tab_entries(tab, data);
+        }
+        let nq = query.trim().to_lowercase();
+        let tab_score = fuzzy::prefix_query_score(tab.label(), &nq);
+        let entries = Self::build_tab_entries(tab, data);
+        let mut sections = score_sections(entries, &nq, tab_score);
+        // Stable sort preserves section source order for equal scores.
         sections.sort_by_key(|s| Reverse(s.score));
         flatten(sections)
     }
@@ -323,6 +347,71 @@ mod tests {
                 SettingsEntry::Header { .. } => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn search_category_entries_general_excludes_interface_theater() {
+        let data = crate::test_helpers::make_settings_view_data();
+        let out = SettingsPage::search_category_entries(SettingsTab::General, &data, "theater");
+        let labels = labels(&out);
+        assert!(
+            !labels
+                .iter()
+                .any(|l| l.contains("Theater") || l.contains("Interface")),
+            "General tab search for 'theater' must not surface Interface/Theater sections, got {labels:?}"
+        );
+    }
+
+    #[test]
+    fn search_category_entries_interface_returns_only_theater() {
+        let data = crate::test_helpers::make_settings_view_data();
+        let out = SettingsPage::search_category_entries(SettingsTab::Interface, &data, "theater");
+        let labels = labels(&out);
+        let keys = keys(&out);
+        assert!(
+            labels.iter().any(|l| l.contains("Theater")),
+            "Interface tab search for 'theater' should include the Theater section, got {labels:?}"
+        );
+        assert!(
+            keys.iter().all(|k| !k.starts_with("hotkey.")),
+            "Interface tab search for 'theater' must not include Hotkeys rows, got {keys:?}"
+        );
+    }
+
+    #[test]
+    fn search_category_entries_hotkeys_returns_only_hotkeys() {
+        let data = crate::test_helpers::make_settings_view_data();
+        let out = SettingsPage::search_category_entries(SettingsTab::Hotkeys, &data, "theater");
+        let labels = labels(&out);
+        let keys = keys(&out);
+        assert!(
+            keys.iter().any(|k| k == "hotkey.toggle_theater"),
+            "Hotkeys tab search for 'theater' should include Toggle Theater binding, got {keys:?}"
+        );
+        assert!(
+            !labels.iter().any(|l| l == "[Theater]"),
+            "Hotkeys tab search for 'theater' must not include Interface's Theater header, got {labels:?}"
+        );
+    }
+
+    #[test]
+    fn search_category_entries_empty_query_matches_build() {
+        let data = crate::test_helpers::make_settings_view_data();
+        for tab in SettingsTab::ALL {
+            let empty = SettingsPage::search_category_entries(*tab, &data, "");
+            let ws = SettingsPage::search_category_entries(*tab, &data, "   ");
+            let built = SettingsPage::build_category_sections(*tab, &data);
+            assert_eq!(
+                labels(&empty),
+                labels(&built),
+                "empty query should match build for {tab:?}"
+            );
+            assert_eq!(
+                labels(&ws),
+                labels(&built),
+                "whitespace query should match build for {tab:?}"
+            );
+        }
     }
 
     #[test]

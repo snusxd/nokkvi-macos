@@ -8,7 +8,10 @@
 
 use crate::{
     test_helpers::*,
-    views::settings::{SettingsMessage, SettingsTab},
+    views::settings::{
+        SettingsMessage, SettingsTab,
+        test_support::{extract_keys, header_labels},
+    },
 };
 
 /// `SettingsTab::ALL` order is the ground truth for sidebar row indices.
@@ -150,9 +153,129 @@ fn sidebar_motion_preserves_search_query() {
 
     assert_eq!(
         page.search_query, "crossfade",
-        "sidebar nav must not touch the cross-tab search query",
+        "sidebar nav must not touch the active search query",
     );
     assert!(page.search_active);
+}
+
+#[test]
+fn search_only_shows_entries_from_active_category() {
+    let mut page = crate::views::SettingsPage::new();
+    let data = make_settings_view_data();
+
+    let _ = page.update(SettingsMessage::SearchChanged("theater".to_string()), &data);
+
+    let headers = header_labels(&page.cached_entries);
+    let keys = extract_keys(&page.cached_entries);
+    assert!(
+        !headers.contains(&"Theater"),
+        "General search must not surface Interface's Theater header, got headers: {headers:?}",
+    );
+    assert!(
+        keys.iter().all(|key| !key.contains("theater")
+            && !key.starts_with("interface.")
+            && !key.starts_with("theater.")),
+        "General search must not surface Interface's Theater rows, got keys: {keys:?}",
+    );
+
+    let _ = page.update(
+        SettingsMessage::SearchChanged("crossfade".to_string()),
+        &data,
+    );
+
+    let keys = extract_keys(&page.cached_entries);
+    assert!(
+        keys.iter().all(|key| !key.contains("crossfade")),
+        "General search must not surface Playback's crossfade rows, got keys: {keys:?}",
+    );
+}
+
+#[test]
+fn switching_category_during_search_refilters_for_new_category() {
+    let mut page = crate::views::SettingsPage::new();
+    let data = make_settings_view_data();
+    let _ = page.update(SettingsMessage::SearchChanged("theater".to_string()), &data);
+
+    let _ = page.update(SettingsMessage::SidebarClickItem(1), &data);
+    assert_eq!(page.active_category, SettingsTab::Interface);
+    assert_eq!(page.search_query, "theater");
+    let headers = header_labels(&page.cached_entries);
+    let keys = extract_keys(&page.cached_entries);
+    assert!(
+        headers.contains(&"Theater"),
+        "Interface search must keep its Theater section, got headers: {headers:?}",
+    );
+    assert!(
+        keys.contains(&"general.theater_cover_fit"),
+        "Interface search must include its Theater rows, got keys: {keys:?}",
+    );
+    assert!(
+        keys.iter().all(|key| !key.starts_with("hotkey.")),
+        "Interface search must not include Hotkeys rows, got keys: {keys:?}",
+    );
+
+    let _ = page.update(SettingsMessage::SidebarClickItem(3), &data);
+    assert_eq!(page.active_category, SettingsTab::Hotkeys);
+    assert_eq!(page.search_query, "theater");
+    let headers = header_labels(&page.cached_entries);
+    let keys = extract_keys(&page.cached_entries);
+    assert!(
+        keys.contains(&"hotkey.toggle_theater"),
+        "Hotkeys search must include the Theater Mode binding, got keys: {keys:?}",
+    );
+    assert!(
+        !headers.contains(&"Theater"),
+        "Hotkeys search must not include Interface's Theater header, got headers: {headers:?}",
+    );
+
+    let _ = page.update(SettingsMessage::SidebarClickItem(2), &data);
+    assert_eq!(page.active_category, SettingsTab::Playback);
+    assert_eq!(page.search_query, "theater");
+    let headers = header_labels(&page.cached_entries);
+    let keys = extract_keys(&page.cached_entries);
+    assert!(
+        !headers.contains(&"Theater") && headers.iter().all(|header| *header != "Views"),
+        "Playback search must not include Interface or Hotkeys sections, got headers: {headers:?}",
+    );
+    assert!(
+        keys.iter().all(|key| !key.starts_with("hotkey.")
+            && !key.starts_with("general.theater")
+            && *key != "general.artwork_cover"
+            && *key != "general.cover_extend_edges"),
+        "Playback search must not include Interface or Hotkeys rows, got keys: {keys:?}",
+    );
+}
+
+#[test]
+fn clearing_search_restores_active_category_entries() {
+    let mut page = crate::views::SettingsPage::new();
+    let data = make_settings_view_data();
+    let _ = page.update(SettingsMessage::SidebarClickItem(1), &data);
+    assert_eq!(page.active_category, SettingsTab::Interface);
+    let full_interface = page.cached_entries.clone();
+    let full_headers = header_labels(&full_interface);
+    let full_keys = extract_keys(&full_interface);
+
+    let _ = page.update(SettingsMessage::SearchChanged("theater".to_string()), &data);
+    let filtered_headers = header_labels(&page.cached_entries);
+    let filtered_keys = extract_keys(&page.cached_entries);
+    assert!(
+        filtered_headers.len() < full_headers.len() && filtered_keys.len() < full_keys.len(),
+        "search must narrow Interface before clearing: filtered {} sections / {} items vs full {} / {}",
+        filtered_headers.len(),
+        filtered_keys.len(),
+        full_headers.len(),
+        full_keys.len(),
+    );
+    assert!(
+        filtered_keys.iter().all(|key| !key.starts_with("hotkey.")),
+        "Interface search must not include Hotkeys rows, got keys: {filtered_keys:?}",
+    );
+
+    let _ = page.update(SettingsMessage::SearchChanged(String::new()), &data);
+
+    assert_eq!(header_labels(&page.cached_entries), full_headers);
+    assert_eq!(extract_keys(&page.cached_entries), full_keys);
 }
 
 #[test]

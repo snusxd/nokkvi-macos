@@ -1602,13 +1602,14 @@ impl SettingsPage {
         SettingsAction::None
     }
 
-    /// Populate cached entries from config data: either the cross-tab
-    /// search results (when a query is active) or the active category's
-    /// items. The persistent sidebar drives `active_category`; the detail
-    /// pane renders what this populates.
+    /// Populate cached entries from config data: the active category's items,
+    /// filtered by the live search query when one is active. The persistent
+    /// sidebar drives `active_category`; the detail pane renders what this
+    /// populates. Search is scoped to the active category only.
     pub(crate) fn refresh_entries(&mut self, data: &SettingsViewData) {
         if !self.search_query.is_empty() {
-            self.cached_entries = Self::search_all_entries(data, &self.search_query);
+            self.cached_entries =
+                Self::search_category_entries(self.active_category, data, &self.search_query);
         } else {
             self.cached_entries = Self::build_category_sections(self.active_category, data);
         }
