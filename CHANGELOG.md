@@ -10,7 +10,7 @@ All notable changes to this project will be documented in this file.
 - Theater Mode now renders an animated cover-colored fBM shader backdrop with a soft DissolveLuma enter and exit transition.
 - Theater Mode covers now feature a soft multi-radius DeepGlow halo with blur-in and blur-out transitions synchronized to the backdrop.
 - Track changes in Theater Mode now animate both the backdrop and cover along a synchronized diagonal fabric-tear wave.
-- Theater Mode now keeps Cover Beat active during playback, pulsing the cover, DeepGlow exposure, and backdrop folds on kicks.
+- Added an experimental Auto-Beat toggle under Visualizer in the player modes menu to pulse Theater Mode cover, DeepGlow, and backdrop on beats.
 - Theater Mode now renders dedicated synced lyrics with karaoke sweeps and instrumental break animations.
 - Synced Theater Mode lyrics now support smooth manual mouse-wheel scrolling with a four-second hold before easing back to the active line.
 - The docked Now Playing sidebar can now be resized by dragging its right edge.
@@ -24,6 +24,7 @@ All notable changes to this project will be documented in this file.
 - Theater Mode now starts with the bottom player bar hidden until the pointer enters the bottom edge.
 - Theater Mode lyrics now blur in and out with the cover and transition across track changes along the backdrop tear line.
 - The Theater Mode backdrop now smoothly slows to a stop when paused and accelerates back when playback resumes.
+- Beat detection now tracks tempo, snare backbeats, and song-relative loudness to stay locked on drums while ignoring sustained basslines.
 - On macOS, search now lives centered in a 52 px unified titlebar with centered traffic lights instead of the view header.
 - Window titles during playback no longer append the "— Nokkvi" suffix.
 - The Compact toolbar and One Strip are now enabled by default, keeping search centered in the macOS titlebar without duplicating it.
