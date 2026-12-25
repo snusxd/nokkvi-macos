@@ -165,9 +165,14 @@ rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] 
 particle-milkdrop = { git = "https://github.com/f-o-o-g-s/ojodrop", rev = "7787e441cf2152c170335c04bf660290957a85cb", default-features = false }
 particle-audio = { git = "https://github.com/f-o-o-g-s/ojodrop", rev = "7787e441cf2152c170335c04bf660290957a85cb", default-features = false }
 
-# Now Playing / media keys on macOS (MPNowPlayingInfoCenter + MPRemoteCommandCenter).
+# Now Playing / media keys on macOS (MPNowPlayingInfoCenter + MPRemoteCommandCenter),
+# plus AppKit NSToolbar setup for vertically centering traffic lights in the 52 px titlebar.
 # macOS only: Linux keeps its tuned mpris-server backend.
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSResponder", "NSToolbar", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString"] }
+raw-window-handle = "0.6.2"
 souvlaki = { version = "0.9.3", default-features = false }
 
 [dev-dependencies]

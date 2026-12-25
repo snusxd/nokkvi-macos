@@ -2116,10 +2116,11 @@ fn the_bars_start_where_they_always_were() {
     let bar = app.chrome_rect(Chrome::PlayerBar);
     assert_eq!(bar.y + bar.height, app.window.height);
     assert_eq!(bar.width, app.window.width);
-    assert_eq!(app.chrome_rect(Chrome::NavBar).y, 0.0);
+    let tb = crate::widgets::macos_titlebar::macos_titlebar_height();
+    assert_eq!(app.chrome_rect(Chrome::NavBar).y, tb);
     assert_eq!(
         app.layout_grid_origin().y,
-        bar_height(Chrome::NavBar),
+        tb + bar_height(Chrome::NavBar),
         "the grid starts under the top chrome"
     );
     assert_eq!(app.bottom_chrome_reserve(), bar_height(Chrome::PlayerBar));
@@ -2138,13 +2139,14 @@ fn a_bar_on_the_other_window_edge_moves_the_panes_and_keeps_their_size() {
     assert_eq!(app.layout_grid_size(), home.layout_grid_size());
     assert_eq!(app.view_box(View::Queue), home.view_box(View::Queue));
     // The navigation is the outer bar on a shared edge.
+    let tb = crate::widgets::macos_titlebar::macos_titlebar_height();
     assert_eq!(
         app.chrome_rect(Chrome::PlayerBar).y,
-        bar_height(Chrome::NavBar)
+        tb + bar_height(Chrome::NavBar)
     );
     assert_eq!(
         app.layout_grid_origin().y,
-        bar_height(Chrome::NavBar) + bar_height(Chrome::PlayerBar)
+        tb + bar_height(Chrome::NavBar) + bar_height(Chrome::PlayerBar)
     );
     // Nothing is docked along the bottom: what rides on the player bar
     // rides on the window's edge.
@@ -2194,11 +2196,12 @@ fn two_bars_on_one_pane_edge_stack_with_the_navigation_outside() {
         View::Albums,
         "row(50, main, over(over(queue, nav), player-bar))",
     );
-    assert_eq!(top.layout_grid_origin().y, 0.0);
-    assert_eq!(top.chrome_rect(Chrome::NavBar).y, 0.0);
+    let tb = crate::widgets::macos_titlebar::macos_titlebar_height();
+    assert_eq!(top.layout_grid_origin().y, tb);
+    assert_eq!(top.chrome_rect(Chrome::NavBar).y, tb);
     assert_eq!(
         top.chrome_rect(Chrome::PlayerBar).y,
-        bar_height(Chrome::NavBar)
+        tb + bar_height(Chrome::NavBar)
     );
 
     // Radios: a pinned view that draws the over-cover layers (a pinned
@@ -2301,7 +2304,8 @@ fn the_editor_gives_each_bar_a_handle() {
         closed - EDIT_BANNER_HEIGHT - 2.0 * PANE_TITLE_HEIGHT
     );
     // Each handle sits above its bar.
-    assert_eq!(app.chrome_rect(Chrome::NavBar).y, PANE_TITLE_HEIGHT);
+    let tb = crate::widgets::macos_titlebar::macos_titlebar_height();
+    assert_eq!(app.chrome_rect(Chrome::NavBar).y, tb + PANE_TITLE_HEIGHT);
     let player = app.chrome_rect(Chrome::PlayerBar);
     assert_eq!(player.y + player.height, app.window.height);
     assert_eq!(
@@ -6279,7 +6283,10 @@ fn a_navigation_pane_takes_the_top_bars_place() {
     assert_eq!(crate::theme::nav_layout(), NavLayout::Top);
     assert_eq!(crate::widgets::slot_list::top_chrome_height(), chrome - bar);
     assert_eq!(app.layout_grid_size().height, with_bar + bar);
-    assert_eq!(app.layout_grid_origin().y, chrome - bar);
+    assert_eq!(
+        app.layout_grid_origin().y,
+        crate::widgets::macos_titlebar::macos_titlebar_height() + chrome - bar
+    );
 
     // The pane closed: the bar is back where the setting puts it.
     let _ = app.apply_pane_layout(&PaneLayout::parse("row(60, main, queue)").unwrap());

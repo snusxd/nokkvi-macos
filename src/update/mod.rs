@@ -549,6 +549,9 @@ impl Nokkvi {
             // Window Events
             // -----------------------------------------------------------------
             Message::WindowResized(width, height) => self.handle_window_resized(width, height),
+            Message::DragWindow => self
+                .main_window_id
+                .map_or_else(Task::none, iced::window::drag),
             Message::ScaleFactorChanged(scale_factor) => {
                 self.handle_scale_factor_changed(scale_factor)
             }

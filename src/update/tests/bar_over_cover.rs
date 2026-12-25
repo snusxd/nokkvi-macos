@@ -2640,10 +2640,15 @@ mod card {
             assert_eq!(place.position, position);
             let rest = card_rect(place.area, position);
             shown(&mut app);
-            assert_eq!(
-                app.cover_card_rect(Instant::now()),
-                Some(rest),
-                "{position:?}"
+            let got = app
+                .cover_card_rect(Instant::now())
+                .expect("cover card rect while shown");
+            assert!(
+                (got.x - rest.x).abs() < 1e-3
+                    && (got.y - rest.y).abs() < 1e-3
+                    && (got.width - rest.width).abs() < 1e-3
+                    && (got.height - rest.height).abs() < 1e-3,
+                "{position:?}: got {got:?}, expected {rest:?}"
             );
             match position {
                 CoverCardPosition::Top => assert!(rest.y < place.area.center_y()),

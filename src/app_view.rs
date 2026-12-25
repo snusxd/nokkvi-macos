@@ -832,10 +832,102 @@ impl Nokkvi {
 
     /// Login screen view - delegates to LoginPage component
     fn login_view(&self) -> Element<'_, Message> {
-        self.login_page
+        let login = self
+            .login_page
             .view(self.login_view_data())
             .map(Message::Login)
+            .boxed();
+        if cfg!(target_os = "macos") {
+            iced::widget::column![
+                widgets::macos_titlebar::macos_titlebar(None, Message::DragWindow),
+                login,
+            ]
+            .height(Length::Fill)
             .boxed()
+        } else {
+            login
+        }
+    }
+
+    /// Custom macOS titlebar carrying a compact centered search field for the
+    /// active searchable view (or a pure draggable strip on Views without
+    /// header search).
+    fn macos_titlebar_element(&self) -> Element<'_, Message> {
+        use widgets::{macos_titlebar::TitlebarSearch, slot_list_page::SlotListPageMessage};
+
+        let search: Option<TitlebarSearch<'_, Message>> = match self.current_target_view() {
+            Some(View::Albums) => Some(TitlebarSearch {
+                query: &self.albums_page.common.search_query,
+                placeholder: "Search...",
+                input_id: views::ALBUMS_SEARCH_ID,
+                on_change: Box::new(|q| {
+                    Message::Albums(views::AlbumsMessage::SearchQueryChanged(q))
+                }),
+            }),
+            Some(View::Queue) => Some(TitlebarSearch {
+                query: &self.queue_page.common.search_query,
+                placeholder: "Search...",
+                input_id: views::QUEUE_SEARCH_ID,
+                on_change: Box::new(|q| {
+                    Message::Queue(views::QueueMessage::SlotList(
+                        SlotListPageMessage::SearchQueryChanged(q),
+                    ))
+                }),
+            }),
+            Some(View::Songs) => Some(TitlebarSearch {
+                query: &self.songs_page.common.search_query,
+                placeholder: "Search...",
+                input_id: views::SONGS_SEARCH_ID,
+                on_change: Box::new(|q| {
+                    Message::Songs(views::SongsMessage::SlotList(
+                        SlotListPageMessage::SearchQueryChanged(q),
+                    ))
+                }),
+            }),
+            Some(View::Artists) => Some(TitlebarSearch {
+                query: &self.artists_page.common.search_query,
+                placeholder: "Search...",
+                input_id: views::ARTISTS_SEARCH_ID,
+                on_change: Box::new(|q| {
+                    Message::Artists(views::ArtistsMessage::SearchQueryChanged(q))
+                }),
+            }),
+            Some(View::Genres) => Some(TitlebarSearch {
+                query: &self.genres_page.common.search_query,
+                placeholder: "Search...",
+                input_id: views::GENRES_SEARCH_ID,
+                on_change: Box::new(|q| {
+                    Message::Genres(views::GenresMessage::SearchQueryChanged(q))
+                }),
+            }),
+            Some(View::Playlists) => Some(TitlebarSearch {
+                query: &self.playlists_page.common.search_query,
+                placeholder: "Search...",
+                input_id: views::PLAYLISTS_SEARCH_ID,
+                on_change: Box::new(|q| {
+                    Message::Playlists(views::PlaylistsMessage::SearchQueryChanged(q))
+                }),
+            }),
+            Some(View::Radios) => Some(TitlebarSearch {
+                query: &self.radios_page.common.search_query,
+                placeholder: "Search...",
+                input_id: views::RADIOS_SEARCH_ID,
+                on_change: Box::new(|q| {
+                    Message::Radios(views::RadiosMessage::SlotList(
+                        SlotListPageMessage::SearchQueryChanged(q),
+                    ))
+                }),
+            }),
+            Some(View::Harbour) => Some(TitlebarSearch {
+                query: &self.harbour.search_query,
+                placeholder: "Search...",
+                input_id: views::HARBOUR_SEARCH_ID,
+                on_change: Box::new(|q| Message::Harbour(views::HarbourMessage::SearchChanged(q))),
+            }),
+            Some(View::Settings | View::PlaylistEditor) | None => None,
+        };
+
+        widgets::macos_titlebar::macos_titlebar(search, Message::DragWindow)
     }
 
     /// What the login screen draws from root: the saved accounts.
@@ -1281,6 +1373,14 @@ impl Nokkvi {
                     .boxed()
             }
             (Some(_), Some(SideNavPlace::Pane(..)) | None) | (None, _) => docked,
+        };
+
+        let base_layer: Element<'_, Message> = if cfg!(target_os = "macos") {
+            iced::widget::column![self.macos_titlebar_element(), base_layer]
+                .height(Length::Fill)
+                .boxed()
+        } else {
+            base_layer
         };
 
         // The visualizer (and boat) overlay rides on the player bar across

@@ -206,6 +206,23 @@ pub(crate) fn view_header_with_identity<
     config: ViewHeaderConfig<'a, V, Message>,
     identity: Option<HeaderIdentity<'a, Message>>,
 ) -> Element<'a, Message> {
+    // On macOS the in-view search field is hidden: the centered titlebar search
+    // bar ([`super::macos_titlebar`]) is the search surface there, and two
+    // fields would fight over `/` focus. Every other platform honors the
+    // config. Tests exercise the search-visible path through the inner helper.
+    let render_search = config.show_search && !cfg!(target_os = "macos");
+    view_header_with_identity_inner(config, identity, render_search)
+}
+
+fn view_header_with_identity_inner<
+    'a,
+    Message: 'a + Clone,
+    V: 'a + std::fmt::Display + Clone + PartialEq,
+>(
+    config: ViewHeaderConfig<'a, V, Message>,
+    identity: Option<HeaderIdentity<'a, Message>>,
+    render_search: bool,
+) -> Element<'a, Message> {
     let count_strip = CountStripParts::new(&config);
     let ViewHeaderConfig {
         current_view,
@@ -217,7 +234,7 @@ pub(crate) fn view_header_with_identity<
         item_type,
         search_input_id,
         on_view_selected,
-        show_search,
+        show_search: _,
         on_search_change,
         buttons,
         on_roulette,
@@ -234,7 +251,7 @@ pub(crate) fn view_header_with_identity<
     // whatever the pointer does, so neither `collapsed` nor the hover and
     // dropdown reveal hooks apply.
     if theme::is_toolbar_compact() {
-        return compact_toolbar(
+        return compact_toolbar_inner(
             CompactParts {
                 current_view,
                 view_options,
@@ -242,7 +259,6 @@ pub(crate) fn view_header_with_identity<
                 search_query,
                 search_input_id,
                 on_view_selected,
-                show_search,
                 on_search_change,
                 buttons,
                 on_roulette,
@@ -251,6 +267,7 @@ pub(crate) fn view_header_with_identity<
                 count_alone: count_strip.count_alone,
             },
             identity,
+            render_search,
         );
     }
 
@@ -449,7 +466,7 @@ pub(crate) fn view_header_with_identity<
 
     let button_cells = header_button_cells(buttons, sort_ascending, HEADER_HEIGHT);
 
-    let search_field: Option<Element<'a, Message>> = if show_search {
+    let search_field: Option<Element<'a, Message>> = if render_search {
         let bar = crate::widgets::search_bar::search_bar(
             search_query,
             "Search...",
@@ -774,7 +791,6 @@ struct CompactParts<'a, V, Message> {
     search_query: &'a str,
     search_input_id: &'static str,
     on_view_selected: Box<dyn Fn(V) -> Message + 'a>,
-    show_search: bool,
     on_search_change: Box<dyn Fn(String) -> Message + 'a>,
     buttons: Vec<HeaderButton<'a, Message>>,
     on_roulette: Option<Message>,
@@ -790,9 +806,15 @@ struct CompactParts<'a, V, Message> {
 /// buttons, and the stretch between them and the count is the search field,
 /// which draws no box until it is hovered, focused or holds a query. It is
 /// one height always, so nothing a pointer or a key does to it moves a row.
-fn compact_toolbar<'a, Message: 'a + Clone, V: 'a + std::fmt::Display + Clone + PartialEq>(
+///
+/// On macOS the in-view search field is hidden (the centered titlebar search
+/// bar is the search surface there); `show_search` is honoured on every other
+/// platform. Tests exercise the search-visible path through
+/// [`compact_toolbar_inner`].
+fn compact_toolbar_inner<'a, Message: 'a + Clone, V: 'a + std::fmt::Display + Clone + PartialEq>(
     parts: CompactParts<'a, V, Message>,
     identity: Option<HeaderIdentity<'a, Message>>,
+    render_search: bool,
 ) -> Element<'a, Message> {
     let CompactParts {
         current_view,
@@ -801,7 +823,6 @@ fn compact_toolbar<'a, Message: 'a + Clone, V: 'a + std::fmt::Display + Clone + 
         search_query,
         search_input_id,
         on_view_selected,
-        show_search,
         on_search_change,
         buttons,
         on_roulette,
@@ -928,7 +949,7 @@ fn compact_toolbar<'a, Message: 'a + Clone, V: 'a + std::fmt::Display + Clone + 
     // for it and the count, the count is what goes (`TailRow`), its duration
     // first: a field a few pixels wide is no use, and the count is only
     // information.
-    let (search, search_min): (Element<'a, Message>, f32) = if show_search {
+    let (search, search_min): (Element<'a, Message>, f32) = if render_search {
         (
             container(crate::widgets::search_bar::compact_search_bar(
                 search_query,
@@ -954,7 +975,7 @@ fn compact_toolbar<'a, Message: 'a + Clone, V: 'a + std::fmt::Display + Clone + 
     if let Some(count_alone) = count_alone {
         strip_row = strip_row.short_tail(strip_text(count_alone).boxed());
     }
-    if show_search {
+    if render_search {
         // A search in progress on a strip with little room takes the
         // controls' place and keeps the count: the query stays readable in a
         // narrow pane. A strip with room keeps every control where it is.
@@ -1376,7 +1397,7 @@ mod tests {
             hide_count,
             below: None,
         };
-        view_header_with_identity(config, Some(identity))
+        view_header_with_identity_inner(config, Some(identity), true)
     }
 
     /// The first `text_input` node in `tree`, depth-first.
@@ -1424,7 +1445,6 @@ mod tests {
             search_query: query,
             search_input_id: "view_header_test_search",
             on_view_selected: Box::new(str::to_string),
-            show_search: true,
             on_search_change: Box::new(|q| q),
             buttons: vec![
                 HeaderButton::SortToggle("sort".to_string()),
@@ -1445,7 +1465,7 @@ mod tests {
             hide_count: false,
             below: None,
         });
-        compact_toolbar(parts, identity)
+        compact_toolbar_inner(parts, identity, true)
     }
 
     #[test]

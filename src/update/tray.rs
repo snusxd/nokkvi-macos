@@ -208,12 +208,19 @@ impl Nokkvi {
         // a new id. Always replace, then mark the app as visible again.
         self.main_window_id = Some(id);
         self.tray_window_hidden = false;
+        #[cfg(target_os = "macos")]
+        let toolbar_task = crate::widgets::macos_titlebar::configure_macos_window_toolbar(id);
+        #[cfg(not(target_os = "macos"))]
+        let toolbar_task = Task::none();
         // Auto-focus the first empty login field once the surface actually
         // exists (covers cold start and a tray re-open while logged out).
         if self.screen == crate::Screen::Login {
-            return Task::done(Message::Login(crate::views::LoginMessage::FocusFirstField));
+            return Task::batch([
+                toolbar_task,
+                Task::done(Message::Login(crate::views::LoginMessage::FocusFirstField)),
+            ]);
         }
-        Task::none()
+        toolbar_task
     }
 
     /// Bring the main window back. The single entry point for every caller

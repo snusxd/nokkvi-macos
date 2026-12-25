@@ -2424,6 +2424,8 @@ pub enum Message {
     /// Window close button (X) was pressed. Branches on close_to_tray + tray
     /// availability to either hide the window or quit the app.
     WindowCloseRequested(iced::window::Id),
+    /// Begin dragging the main window from a custom titlebar region (macOS).
+    DragWindow,
 
     // --- Per-Frame Tick ---
     /// Per-frame tick from `iced::window::frames()`, driving everything that

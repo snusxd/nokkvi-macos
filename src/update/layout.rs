@@ -1387,7 +1387,9 @@ impl Nokkvi {
     pub(crate) fn layout_grid_origin(&self) -> Point {
         Point::new(
             self.side_nav_inset(),
-            self.grid_window_chrome(ChromeEdge::Top) + self.edit_banner_height(),
+            crate::widgets::macos_titlebar::macos_titlebar_height()
+                + self.grid_window_chrome(ChromeEdge::Top)
+                + self.edit_banner_height(),
         )
     }
 
@@ -1505,7 +1507,7 @@ impl Nokkvi {
             ChromePlace::Window(_) => (
                 self.side_nav_inset(),
                 self.content_pane_width(),
-                0.0,
+                crate::widgets::macos_titlebar::macos_titlebar_height(),
                 self.window.height,
             ),
             // Handled above.
@@ -1694,7 +1696,9 @@ impl Nokkvi {
     /// Height of the two bars together, which the slot-list arithmetic
     /// subtracts from a page's height itself, wherever they are docked.
     fn docked_chrome_height() -> f32 {
-        top_chrome_height() + crate::widgets::player_bar::player_bar_reserve()
+        crate::widgets::macos_titlebar::macos_titlebar_height()
+            + top_chrome_height()
+            + crate::widgets::player_bar::player_bar_reserve()
     }
 
     /// The pane grid's size: the content area between the bars docked along
@@ -1703,6 +1707,7 @@ impl Nokkvi {
         Size::new(
             self.grid_content_width(),
             (self.window.height
+                - crate::widgets::macos_titlebar::macos_titlebar_height()
                 - self.grid_window_chrome(ChromeEdge::Top)
                 - self.grid_window_chrome(ChromeEdge::Bottom)
                 - self.edit_banner_height())

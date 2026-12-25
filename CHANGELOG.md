@@ -12,6 +12,8 @@ All notable changes to this project will be documented in this file.
 
 - Theater Mode lyrics now blur in and out with the cover and transition across track changes along the backdrop tear line.
 - The Theater Mode backdrop now smoothly slows to a stop when paused and accelerates back when playback resumes.
+- On macOS, search now lives centered in a 52 px unified titlebar with centered traffic lights instead of the view header.
+- Window titles during playback no longer append the "— Nokkvi" suffix.
 
 ### Fixed
 

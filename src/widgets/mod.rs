@@ -30,6 +30,7 @@ pub(crate) mod hug_label;
 pub(crate) mod library_filter_trigger;
 pub(crate) mod link_text;
 pub(crate) mod lyrics_viewport;
+pub(crate) mod macos_titlebar;
 pub(crate) mod marquee_text;
 pub(crate) mod menu_chrome;
 pub(crate) mod menu_constants;

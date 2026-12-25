@@ -50,7 +50,7 @@ mod widgets;
 use std::time::Duration;
 
 pub use app_message::Message;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use iced::window::settings::PlatformSpecific;
 use iced::{Event, Task, Theme, event, keyboard, time};
 use nokkvi_data::{backend::app_service::AppService, types::hotkey_config::HotkeyConfig};
@@ -731,9 +731,9 @@ impl Nokkvi {
                 " (Paused)"
             };
             if let Some(station) = self.active_playback.radio_station() {
-                format!("{}{} \u{2014} Nokkvi", station.name, status)
+                format!("{}{}", station.name, status)
             } else {
-                format!("{}{} \u{2014} Nokkvi", self.playback.title, status)
+                format!("{}{}", self.playback.title, status)
             }
         } else if self.playback.has_track() {
             let status = if self.playback.playing {
@@ -742,10 +742,10 @@ impl Nokkvi {
                 " (Paused)"
             };
             if self.playback.artist.is_empty() {
-                format!("{}{} \u{2014} Nokkvi", self.playback.title, status)
+                format!("{}{}", self.playback.title, status)
             } else {
                 format!(
-                    "{} - {}{} \u{2014} Nokkvi",
+                    "{} - {}{}",
                     self.playback.artist, self.playback.title, status
                 )
             }
@@ -2107,6 +2107,12 @@ pub(crate) fn main_window_settings() -> iced::window::Settings {
             application_id: "org.nokkvi.nokkvi".to_string(),
             ..Default::default()
         },
+        #[cfg(target_os = "macos")]
+        platform_specific: PlatformSpecific {
+            title_hidden: true,
+            titlebar_transparent: true,
+            fullsize_content_view: true,
+        },
         // Routed via `Message::WindowCloseRequested` so close-to-tray can
         // close + reopen the window instead of exiting the runtime.
         exit_on_close_request: false,
@@ -2523,5 +2529,116 @@ mod view_metadata_tests {
                 "settings table offers {name:?} but no View claims it via start_view_option"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use nokkvi_data::types::radio_station::RadioStation;
+
+    use crate::{
+        state::{ActivePlayback, PlaybackState, RadioPlaybackState},
+        test_helpers::test_app,
+    };
+
+    fn window_id() -> iced::window::Id {
+        iced::window::Id::unique()
+    }
+
+    #[test]
+    fn idle_returns_nokkvi() {
+        let app = test_app();
+        let title = app.title(window_id());
+        assert_eq!(title, "Nokkvi");
+    }
+
+    #[test]
+    fn playing_track_with_artist_has_no_nokkvi_suffix() {
+        let mut app = test_app();
+        app.playback = PlaybackState {
+            title: "Test Song".to_string(),
+            artist: "Test Artist".to_string(),
+            playing: true,
+            ..Default::default()
+        };
+        let title = app.title(window_id());
+        assert_eq!(title, "Test Artist - Test Song");
+        assert!(!title.contains("Nokkvi"));
+        assert!(!title.contains('\u{2014}'));
+    }
+
+    #[test]
+    fn playing_track_without_artist_has_no_nokkvi_suffix() {
+        let mut app = test_app();
+        app.playback = PlaybackState {
+            title: "Test Song".to_string(),
+            artist: String::new(),
+            playing: true,
+            ..Default::default()
+        };
+        let title = app.title(window_id());
+        assert_eq!(title, "Test Song");
+        assert!(!title.contains("Nokkvi"));
+        assert!(!title.contains('\u{2014}'));
+    }
+
+    #[test]
+    fn paused_track_has_no_nokkvi_suffix() {
+        let mut app = test_app();
+        app.playback = PlaybackState {
+            title: "Paused Song".to_string(),
+            artist: "Paused Artist".to_string(),
+            playing: false,
+            paused: true,
+            ..Default::default()
+        };
+        let title = app.title(window_id());
+        assert_eq!(title, "Paused Artist - Paused Song (Paused)");
+        assert!(!title.contains("Nokkvi"));
+        assert!(!title.contains('\u{2014}'));
+    }
+
+    #[test]
+    fn radio_playing_has_no_nokkvi_suffix() {
+        let mut app = test_app();
+        app.active_playback = ActivePlayback::Radio(RadioPlaybackState {
+            station: RadioStation {
+                id: "r1".into(),
+                name: "Test Station".into(),
+                stream_url: "http://example.invalid/stream".into(),
+                home_page_url: None,
+                cover_art: None,
+            },
+            icy_artist: None,
+            icy_title: None,
+            icy_url: None,
+        });
+        app.playback.playing = true;
+        let title = app.title(window_id());
+        assert_eq!(title, "Test Station");
+        assert!(!title.contains("Nokkvi"));
+        assert!(!title.contains('\u{2014}'));
+    }
+
+    #[test]
+    fn radio_paused_has_no_nokkvi_suffix() {
+        let mut app = test_app();
+        app.active_playback = ActivePlayback::Radio(RadioPlaybackState {
+            station: RadioStation {
+                id: "r2".into(),
+                name: "Paused Station".into(),
+                stream_url: "http://example.invalid/stream".into(),
+                home_page_url: None,
+                cover_art: None,
+            },
+            icy_artist: None,
+            icy_title: None,
+            icy_url: None,
+        });
+        app.playback.playing = false;
+        let title = app.title(window_id());
+        assert_eq!(title, "Paused Station (Paused)");
+        assert!(!title.contains("Nokkvi"));
+        assert!(!title.contains('\u{2014}'));
     }
 }

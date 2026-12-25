@@ -863,7 +863,10 @@ pub(crate) fn chrome_height_with_header(collapsed_header: bool) -> f32 {
     } else {
         view_header_chrome()
     };
-    top_chrome_height() + crate::widgets::player_bar::player_bar_reserve() + header_chrome
+    super::macos_titlebar::macos_titlebar_height()
+        + top_chrome_height()
+        + crate::widgets::player_bar::player_bar_reserve()
+        + header_chrome
 }
 
 /// Chrome height for a view whose own bar fully **replaces** the view header

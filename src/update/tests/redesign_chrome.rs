@@ -103,7 +103,10 @@ fn expected_chrome(tid: TrackInfoDisplay, layout: NavLayout) -> f32 {
     } else {
         72.0
     };
-    expected_top_chrome(tid, layout) + player + view_header_chrome()
+    crate::widgets::macos_titlebar::macos_titlebar_height()
+        + expected_top_chrome(tid, layout)
+        + player
+        + view_header_chrome()
 }
 
 const LAYOUTS: [NavLayout; 3] = [NavLayout::Top, NavLayout::Side, NavLayout::None];

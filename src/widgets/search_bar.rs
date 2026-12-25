@@ -139,6 +139,98 @@ pub(crate) fn search_bar<'a, Message: Clone + 'a>(
     }
 }
 
+/// The macOS titlebar's centered search field: a slim 38 px capsule, a
+/// magnifier on the left and a conditional clear button on the right. Built on
+/// [`text_field`] like every text input in nokkvi, with the flat search style
+/// (pill radius, `bg0`/`bg0_soft` fill, `border()` unfocused, `accent_bright()`
+/// focused) so it reads as an inset capsule against the `bg0_hard()` titlebar.
+pub(crate) fn titlebar_search_bar<'a, Message: Clone + 'a>(
+    query: &'a str,
+    placeholder: &'a str,
+    input_id: &'static str,
+    on_change: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    let clear_msg = on_change(String::new());
+
+    let input = text_field(
+        placeholder,
+        query,
+        theme::weighted_ui_font(Weight::Medium),
+        |input| {
+            input
+                .id(input_id)
+                .on_input(on_change)
+                .width(Length::Fill)
+                .padding(iced::Padding {
+                    top: 8.0,
+                    bottom: 8.0,
+                    left: 32.0,
+                    right: 32.0,
+                })
+                .size(crate::theme::fs(12.0))
+                .style(flat_search_input_style)
+        },
+    );
+
+    // Left magnifying glass icon — the same SVG path `search_bar` uses.
+    let search_icon = crate::embedded_svg::svg_widget("assets/icons/search.svg")
+        .width(Length::Fixed(16.0))
+        .height(Length::Fixed(16.0))
+        .style(|_, _| iced::widget::svg::Style {
+            color: Some(theme::fg4()),
+        });
+
+    let search_icon_container = container(search_icon)
+        .height(Length::Fill)
+        .padding([0, 8])
+        .align_y(Alignment::Center)
+        .align_x(Alignment::Start);
+
+    if query.is_empty() {
+        container(stack![
+            input,
+            container(search_icon_container)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Start)
+        ])
+        .width(Length::Fill)
+        .boxed()
+    } else {
+        // Right clear button — the same SVG path `search_bar` uses.
+        let clear_icon = crate::embedded_svg::svg_widget("assets/icons/x.svg")
+            .width(Length::Fixed(16.0))
+            .height(Length::Fixed(16.0))
+            .style(|_, _| iced::widget::svg::Style {
+                color: Some(theme::fg4()),
+            });
+
+        let clear_button = mouse_area(clear_icon)
+            .on_press(clear_msg)
+            .interaction(iced::mouse::Interaction::Pointer);
+
+        let clear_container = container(clear_button)
+            .height(Length::Fill)
+            .padding([0, 8])
+            .align_y(Alignment::Center)
+            .align_x(Alignment::End);
+
+        container(stack![
+            input,
+            container(search_icon_container)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Start),
+            container(clear_container)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::End)
+        ])
+        .width(Length::Fill)
+        .boxed()
+    }
+}
+
 /// Room [`compact_search_bar`] keeps on each side of its text: the magnifier
 /// on the left, the clear button on the right. A field with no room for text
 /// is still twice this wide (its box under the pointer).
