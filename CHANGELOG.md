@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Added an Auto theme mode that follows the operating system's dark and light appearance automatically.
+- Split theme selection into separate Dark Theme and Light Theme pickers, each previewing its own dark or light palette.
+- Added a Show on Pause toggle under Playback → Discord to control whether Discord Rich Presence stays visible while paused.
+
 ### Fixed
 
 - One Strip no longer flashes back to two strips during the Theater Mode enter transition.

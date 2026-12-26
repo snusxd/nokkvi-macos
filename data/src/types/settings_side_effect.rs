@@ -9,18 +9,22 @@
 //! `on_dispatch:` closure, and add a match arm in
 //! `dispatch_settings_side_effect` to run the iced-side work.
 
-use crate::types::{player_settings::VerboseConfig, toast::ToastLevel};
+use crate::types::{
+    player_settings::{ThemeMode, VerboseConfig},
+    toast::ToastLevel,
+};
 
 #[derive(Debug, Clone)]
 pub enum SettingsSideEffect {
     /// No side effect — the setter's persistence is the whole story. This is
     /// the default for entries that do not declare an `on_dispatch:` clause.
     None,
-    /// Flip the UI-crate `theme::set_light_mode()` atomic and write
-    /// `settings.light_mode` to `config.toml`. Used by `general.light_mode`,
-    /// which has no redb persistence path of its own — its truth lives in the
+    /// Apply the theme mode (`theme::set_theme_mode()`), write
+    /// `settings.theme_mode` / `settings.light_mode` to `config.toml`, and
+    /// follow the OS theme when `Auto`. Used by `general.light_mode`, which
+    /// has no redb persistence path of its own — its truth lives in the
     /// theme module + `config.toml`.
-    SetLightModeAtomic(bool),
+    SetThemeModeAtomic(ThemeMode),
     /// Push a toast at the requested severity.
     Toast { level: ToastLevel, message: String },
     /// Re-fetch the artists list. Used by

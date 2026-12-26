@@ -388,6 +388,7 @@ pub(crate) fn build_playback_items(data: &PlaybackSettingsData) -> Vec<SettingsE
             icon: DISCORD,
         },
         macro_rows.take("general.discord_presence"),
+        macro_rows.take("general.discord_presence_on_pause"),
         // Opens the free-text input dialog, like the Local Music Path row.
         macro_rows
             .take("general.discord_app_id")

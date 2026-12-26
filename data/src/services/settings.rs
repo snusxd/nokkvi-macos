@@ -631,6 +631,11 @@ impl SettingsManager {
         self.save()
     }
 
+    pub fn set_discord_presence_on_pause(&mut self, enabled: bool) -> Result<()> {
+        self.settings.player.discord_presence_on_pause = enabled;
+        self.save()
+    }
+
     pub fn set_slot_row_height(&mut self, height: SlotRowHeight) -> Result<()> {
         self.settings.player.slot_row_height = height;
         self.save()
@@ -2244,6 +2249,7 @@ mod sentinel_roundtrip_tests {
             rating_reminder_percent: 85,              // default 75
             discord_presence: true,                   // default false
             discord_app_id: "1234567890".to_string(), // default ""
+            discord_presence_on_pause: false,         // default true (tests non-default)
         }
     }
 
@@ -2388,6 +2394,10 @@ mod sentinel_roundtrip_tests {
         );
         assert_eq!(ui_ps1.discord_presence, ui_ps2.discord_presence);
         assert_eq!(ui_ps1.discord_app_id, ui_ps2.discord_app_id);
+        assert_eq!(
+            ui_ps1.discord_presence_on_pause,
+            ui_ps2.discord_presence_on_pause
+        );
 
         // Playlists
         assert_eq!(ui_ps1.quick_add_to_playlist, ui_ps2.quick_add_to_playlist);
@@ -3214,6 +3224,7 @@ name = "sentinel preset"
         assert_eq!(lhs.rating_reminder_percent, rhs.rating_reminder_percent);
         assert_eq!(lhs.discord_presence, rhs.discord_presence);
         assert_eq!(lhs.discord_app_id, rhs.discord_app_id);
+        assert_eq!(lhs.discord_presence_on_pause, rhs.discord_presence_on_pause);
     }
 
     /// M3-S3: `get_player_settings` mirrors the manager's in-memory

@@ -431,6 +431,8 @@ pub struct PlaybackSettingsData {
     pub discord_presence: bool,
     /// Discord application id override (empty = nokkvi's own application).
     pub discord_app_id: Cow<'static, str>,
+    /// Keep Discord Rich Presence visible while playback is paused.
+    pub discord_presence_on_pause: bool,
     /// Which layer supplies each radio-scrobble credential (env / config.toml /
     /// redb / unset), so the settings rows show "Saved" vs "Set in config.toml"
     /// vs "Set via env var" — and a GUI clear can warn when a higher layer still
@@ -510,6 +512,7 @@ impl PlaybackSettingsData {
             radio_now_playing_enabled: live.radio_now_playing_enabled,
             discord_presence: live.discord_presence,
             discord_app_id: live.discord_app_id.clone().into(),
+            discord_presence_on_pause: live.discord_presence_on_pause,
             listenbrainz_source: CredSource::Unset,
             lastfm_credentials_source: CredSource::Unset,
             lastfm_username: Cow::Borrowed(""),
@@ -571,6 +574,7 @@ impl Default for PlaybackSettingsData {
             radio_now_playing_enabled: false,
             discord_presence: false,
             discord_app_id: Cow::Borrowed(""),
+            discord_presence_on_pause: true,
             listenbrainz_source: crate::services::radio_scrobble::source::CredSource::Unset,
             lastfm_credentials_source: crate::services::radio_scrobble::source::CredSource::Unset,
             lastfm_username: Cow::Borrowed(""),

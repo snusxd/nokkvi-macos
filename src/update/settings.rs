@@ -43,6 +43,10 @@ impl Nokkvi {
         let viz_config = self.visualizer_config.snapshot();
         let theme_file = crate::theme_config::load_active_theme_file();
         let active_theme_stem = nokkvi_data::services::theme_loader::read_theme_name_from_config();
+        let dark_theme_name =
+            nokkvi_data::services::theme_loader::read_dark_theme_name_from_config();
+        let light_theme_name =
+            nokkvi_data::services::theme_loader::read_light_theme_name_from_config();
 
         // The setting itself: a Navigation pane on screen hides the bar it
         // names, and the row still shows the user's choice.
@@ -157,9 +161,11 @@ impl Nokkvi {
             visualizer_config: viz_config,
             theme_file,
             active_theme_stem,
+            dark_theme_name,
+            light_theme_name,
+            theme_mode: crate::theme::theme_mode(),
             hotkey_config: self.hotkey_config.clone(),
             tab_numbers: self.tab_numbers(),
-            is_light_mode: crate::theme::is_light_mode(),
             rounded_mode: crate::theme::rounded_mode(),
             opacity_gradient: crate::theme::is_opacity_gradient(),
             dynamic_accent: self.settings.dynamic_accent,
@@ -318,8 +324,21 @@ impl Nokkvi {
                 }
                 Task::done(Message::Playback(crate::app_message::PlaybackMessage::Tick))
             }
-            crate::views::SettingsAction::ApplyPreset { stem, display_name } => {
-                if let Err(e) = crate::views::settings::presets::apply_theme(&stem) {
+            crate::views::SettingsAction::ApplyPreset {
+                stem,
+                display_name,
+                target,
+            } => {
+                use crate::views::settings::ThemePickerTarget;
+                let result = match target {
+                    ThemePickerTarget::Dark => {
+                        crate::views::settings::presets::apply_dark_theme(&stem)
+                    }
+                    ThemePickerTarget::Light => {
+                        crate::views::settings::presets::apply_light_theme(&stem)
+                    }
+                };
+                if let Err(e) = result {
                     tracing::warn!(" [SETTINGS] Failed to apply theme '{display_name}': {e}");
                     self.toast_warn(format!("Failed to apply theme '{display_name}': {e}"));
                 } else {
@@ -327,6 +346,7 @@ impl Nokkvi {
                     // Reload theme immediately (watcher suppresses internal writes)
                     crate::theme::reload_theme();
                     self.settings_page.config_dirty = true;
+                    self.refresh_settings_entries_if_dirty();
                     self.toast_success(format!("Applied theme: {display_name}"));
                 }
                 Task::done(Message::Playback(crate::app_message::PlaybackMessage::Tick))
@@ -937,11 +957,29 @@ impl Nokkvi {
 
         match effect {
             SettingsSideEffect::None => Task::none(),
-            SettingsSideEffect::SetLightModeAtomic(on) => {
-                crate::theme::set_light_mode(on);
+            SettingsSideEffect::SetThemeModeAtomic(mode) => {
+                use nokkvi_data::types::player_settings::ThemeMode;
+
+                crate::theme::set_theme_mode(mode);
+                if let Err(e) =
+                    crate::config_writer::ConfigKey::app_scalar("settings.theme_mode".to_string())
+                        .write(
+                            &crate::views::settings::items::SettingValue::Text(mode.to_string()),
+                            None,
+                        )
+                {
+                    tracing::warn!(" [SETTINGS] Failed to write theme_mode to config.toml: {e}");
+                }
+                // Keep the legacy light_mode bool in sync for backwards compat
+                // with scripts and older readers.
                 if let Err(e) =
                     crate::config_writer::ConfigKey::app_scalar("settings.light_mode".to_string())
-                        .write(&crate::views::settings::items::SettingValue::Bool(on), None)
+                        .write(
+                            &crate::views::settings::items::SettingValue::Bool(
+                                mode == ThemeMode::Light,
+                            ),
+                            None,
+                        )
                 {
                     tracing::warn!(" [SETTINGS] Failed to write light_mode to config.toml: {e}");
                 }
@@ -955,7 +993,12 @@ impl Nokkvi {
                 // watcher-suppressed, so no reload fixes this up later.
                 self.settings_page.config_dirty = true;
                 self.refresh_settings_entries_if_dirty();
-                Task::done(Message::Playback(crate::app_message::PlaybackMessage::Tick))
+                let tick = Task::done(Message::Playback(crate::app_message::PlaybackMessage::Tick));
+                if mode == ThemeMode::Auto {
+                    Task::batch([iced::system::theme().map(Message::SystemThemeChanged), tick])
+                } else {
+                    tick
+                }
             }
             SettingsSideEffect::Toast { level, message } => {
                 match level {

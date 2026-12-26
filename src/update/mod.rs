@@ -766,6 +766,7 @@ impl Nokkvi {
             // Visualizer / Theme / Settings Hot-Reload (see update/config.rs)
             // -----------------------------------------------------------------
             Message::ThemeConfigReloaded => self.handle_theme_config_reloaded(),
+            Message::SystemThemeChanged(mode) => self.handle_system_theme_changed(mode),
             Message::SettingsConfigReloaded => self.handle_settings_config_reloaded(),
             Message::SettingsReloadDataLoaded(vp, hotkeys, settings) => {
                 self.handle_settings_reload_data_loaded(vp, hotkeys, settings)

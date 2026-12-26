@@ -182,6 +182,13 @@ pub(crate) struct ThemeRow {
     pub preview: ThemePreviewColors,
 }
 
+/// Which palette the theme picker previews and writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThemePickerTarget {
+    Dark,
+    Light,
+}
+
 /// State for the theme picker sub-list — mirrors [`FontSubListState`], but each
 /// row previews its own palette (see [`ThemeRow`]). Selection reuses the
 /// existing apply path via [`SettingsAction::ApplyPreset`].
@@ -197,25 +204,33 @@ pub(crate) struct ThemeSubListState {
     pub slot_list: SlotListView,
     /// Parent detail-pane offset to restore on exit.
     pub parent_offset: usize,
+    /// Whether this picker edits `dark_theme` or `light_theme`.
+    pub target: ThemePickerTarget,
 }
 
 impl ThemeSubListState {
     /// Build the picker state, resolving every discovered theme's preview
     /// colors ONCE here (disk read + TOML parse), so the render path only ever
-    /// reads the cached [`ThemePreviewColors`]. Previews use the app's current
-    /// mode (dark/light) — what selecting the theme would actually produce.
-    pub(super) fn new(parent_offset: usize) -> Self {
+    /// reads the cached [`ThemePreviewColors`]. Previews always use the
+    /// `dark` palette for `Dark` and the `light` palette for `Light` — never
+    /// the active light/dark mode.
+    pub(super) fn new(parent_offset: usize, target: ThemePickerTarget) -> Self {
         use crate::theme_config::ResolvedTheme;
 
-        let active = super::presets::active_theme_stem();
-        let light = crate::theme::is_light_mode();
+        let active = match target {
+            ThemePickerTarget::Dark => super::presets::active_dark_theme_stem(),
+            ThemePickerTarget::Light => super::presets::active_light_theme_stem(),
+        };
 
         // Discover + parse each theme file ONCE here (never in the render path),
-        // resolving its preview colors for the app's current mode.
+        // resolving its preview colors for the target palette.
         let rows: Vec<ThemeRow> = super::presets::all_theme_files()
             .into_iter()
             .map(|(info, file)| {
-                let palette = if light { &file.light } else { &file.dark };
+                let palette = match target {
+                    ThemePickerTarget::Dark => &file.dark,
+                    ThemePickerTarget::Light => &file.light,
+                };
                 let resolved = ResolvedTheme::from_theme_palette(palette);
                 ThemeRow {
                     is_active: info.stem == active,
@@ -244,6 +259,7 @@ impl ThemeSubListState {
             search_query: String::new(),
             slot_list,
             parent_offset,
+            target,
         }
     }
 
@@ -516,9 +532,14 @@ impl SettingsPage {
                     let stem = row.stem.clone();
                     let display_name = row.display_name.clone();
                     let parent_offset = tsw.parent_offset;
+                    let target = tsw.target;
                     self.theme_sub_list = None;
                     self.restore_parent_offset(parent_offset);
-                    return SettingsAction::ApplyPreset { stem, display_name };
+                    return SettingsAction::ApplyPreset {
+                        stem,
+                        display_name,
+                        target,
+                    };
                 }
                 SettingsAction::None
             }
@@ -668,5 +689,60 @@ impl SettingsPage {
             .height(Length::Fill);
 
         slot_list::slot_list_background_container(content.boxed())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nokkvi_data::services::theme_loader;
+
+    use super::*;
+
+    /// The picker's swatch previews must come from the TARGET palette — dark
+    /// for Dark Theme, light for Light Theme — regardless of the currently
+    /// active light/dark mode.
+    #[test]
+    fn theme_picker_target_selects_dark_or_light_palette_for_previews() {
+        let _guard = crate::theme::THEME_MODE_LOCK.lock();
+        let saved_light = crate::theme::is_light_mode();
+        theme_loader::seed_builtin_themes().expect("seed built-in themes");
+
+        let files = super::super::presets::all_theme_files();
+        let sample = files
+            .iter()
+            .find(|(info, _)| info.stem == theme_loader::DEFAULT_THEME)
+            .expect("default theme must be discovered");
+        let expected_dark = crate::theme_config::ResolvedTheme::from_theme_palette(&sample.1.dark);
+        let expected_light =
+            crate::theme_config::ResolvedTheme::from_theme_palette(&sample.1.light);
+        assert_ne!(
+            expected_dark.bg0, expected_light.bg0,
+            "the two palettes must differ for this assertion to be meaningful"
+        );
+
+        for active_light in [false, true] {
+            crate::theme::set_light_mode(active_light);
+            let dark = ThemeSubListState::new(0, ThemePickerTarget::Dark);
+            let light = ThemeSubListState::new(0, ThemePickerTarget::Light);
+            let dark_row = dark
+                .all_rows
+                .iter()
+                .find(|r| r.stem == theme_loader::DEFAULT_THEME)
+                .expect("default theme row");
+            let light_row = light
+                .all_rows
+                .iter()
+                .find(|r| r.stem == theme_loader::DEFAULT_THEME)
+                .expect("default theme row");
+            assert_eq!(dark.target, ThemePickerTarget::Dark);
+            assert_eq!(light.target, ThemePickerTarget::Light);
+            assert_eq!(dark_row.preview.bg, expected_dark.bg0);
+            assert_eq!(dark_row.preview.fg, expected_dark.fg0);
+            assert_eq!(dark_row.preview.accent, expected_dark.accent_bright);
+            assert_eq!(light_row.preview.bg, expected_light.bg0);
+            assert_eq!(light_row.preview.fg, expected_light.fg0);
+            assert_eq!(light_row.preview.accent, expected_light.accent_bright);
+        }
+        crate::theme::set_light_mode(saved_light);
     }
 }

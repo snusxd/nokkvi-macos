@@ -636,6 +636,10 @@ crate::player_settings_schema! {
     /// nokkvi's own application, `discord_rpc::NOKKVI_APP_ID`).
     #[serde(default)]
     same discord_app_id: String = String::new(),
+    /// Keep Discord Rich Presence visible while playback is paused (default:
+    /// on, preserving the existing behaviour).
+    #[serde(default = "default_true")]
+    same discord_presence_on_pause: bool = true,
     /// When a song change shows a desktop notification (default off).
     #[serde(default)]
     same song_change_notification: SongChangeNotification = SongChangeNotification::default(),

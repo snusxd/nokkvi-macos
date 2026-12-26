@@ -120,7 +120,7 @@ pub(super) fn all_builtin_palettes() -> Vec<(String, &'static str, ResolvedTheme
     for stem in nokkvi_data::services::theme_loader::builtin_theme_stems() {
         let tf = nokkvi_data::services::theme_loader::load_builtin_theme(stem)
             .unwrap_or_else(|| panic!("built-in theme {stem} must parse"));
-        let dual = ResolvedDualTheme::from_theme_file(&tf);
+        let dual = ResolvedDualTheme::from_dark_and_light(&tf, &tf);
         out.push((stem.to_string(), "dark", dual.dark));
         out.push((stem.to_string(), "light", dual.light));
     }
@@ -1022,4 +1022,57 @@ fn the_live_quiet_tab_follows_the_palette() {
         assert_eq!(quiet_tab(), solved, "the second ask, light={light}");
     }
     UI_MODE.light_mode.store(saved, Ordering::Relaxed);
+}
+
+/// `ThemeMode::Auto` tracks the OS system theme: setting `system_is_light`
+/// flips the effective light/dark palette and reports whether it changed.
+/// Explicit Dark / Light modes ignore system changes.
+#[test]
+fn auto_theme_mode_follows_system_is_light() {
+    use nokkvi_data::types::player_settings::ThemeMode;
+    let _guard = THEME_MODE_LOCK.lock();
+    let saved_mode = theme_mode();
+    let saved_light = is_light_mode();
+    let saved_system = system_is_light();
+
+    set_system_is_light(false);
+    set_theme_mode(ThemeMode::Auto);
+    assert_eq!(theme_mode(), ThemeMode::Auto);
+    assert!(!is_light_mode(), "Auto with a dark OS must render dark");
+
+    assert!(set_system_is_light(true), "effective mode changed");
+    assert!(is_light_mode(), "Auto must follow a light OS");
+    assert!(
+        !set_system_is_light(true),
+        "no effective change when unchanged"
+    );
+
+    assert!(set_system_is_light(false), "effective mode changed back");
+    assert!(!is_light_mode(), "Auto must follow a dark OS again");
+
+    // Explicit modes ignore OS changes.
+    set_theme_mode(ThemeMode::Light);
+    assert!(!set_system_is_light(true));
+    assert!(is_light_mode(), "explicit Light stays light");
+    set_theme_mode(ThemeMode::Dark);
+    assert!(!set_system_is_light(false));
+    assert!(!is_light_mode(), "explicit Dark stays dark");
+
+    crate::theme::set_theme_mode(saved_mode);
+    crate::theme::set_light_mode(saved_light);
+    UI_MODE
+        .system_is_light
+        .store(saved_system, Ordering::Relaxed);
+}
+
+#[test]
+fn theme_mode_atomic_u8_roundtrip() {
+    use nokkvi_data::types::player_settings::ThemeMode;
+    for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Auto] {
+        assert_eq!(ThemeMode::from_u8(mode.to_u8()), mode);
+    }
+    assert_eq!(ThemeMode::from_u8(99), ThemeMode::Dark);
+    assert_eq!(ThemeMode::LABELS, ["Dark", "Light", "Auto"]);
+    assert_eq!(ThemeMode::from_label("Auto"), ThemeMode::Auto);
+    assert_eq!(ThemeMode::Auto.to_string(), "auto");
 }

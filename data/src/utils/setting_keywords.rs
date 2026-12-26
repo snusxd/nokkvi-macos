@@ -763,6 +763,15 @@ keyword_table! {
             "client id",
             "developer portal",
         ],
+        "general.discord_presence_on_pause" => &[
+            "discord",
+            "rich presence",
+            "rpc",
+            "pause",
+            "paused",
+            "show on pause",
+            "activity",
+        ],
 
         // ── Playback · Scrobbling / Rating ───────────────────────────────────
         "general.scrobbling_enabled" => &["last.fm", "lastfm", "listenbrainz", "play history"],
@@ -818,7 +827,14 @@ keyword_table! {
         "general.queue_show_default_playlist" => &["badge", "pill", "header chip"],
 
         // ── Theme · Mode / Display / Colors ──────────────────────────────────
-        "general.light_mode" => &["dark mode", "light mode", "appearance", "color scheme"],
+        "general.light_mode" => &[
+            "dark mode",
+            "light mode",
+            "auto",
+            "system",
+            "appearance",
+            "color scheme",
+        ],
         "general.rounded_mode" => &["border radius", "square corners", "shape"],
         "general.opacity_gradient" => &["fade", "dim", "transparency"],
         "general.dynamic_accent" => &[
@@ -831,7 +847,7 @@ keyword_table! {
         // Theme COLORS moved out of the GUI into the theme TOML files, so the
         // picker is now the only row a colour search can land on. It inherits
         // the vocabulary the deleted `accent.primary` / `border` rows carried.
-        "__theme_picker" => &[
+        "__dark_theme_picker" | "__light_theme_picker" => &[
             "colors",
             "palette",
             "accent",

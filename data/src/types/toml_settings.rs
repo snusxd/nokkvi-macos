@@ -17,10 +17,11 @@ use crate::{
             LyricsOtherLines, LyricsWordHighlight, NavDisplayMode, NavLayout, NormalizationLevel,
             OverCoverStyle, PlayerBarStyle, RatingReminderTrigger, RoundedMode,
             ScrollbarVisibility, SeekbarStyle, SlotRowHeight, SongChangeNotification, StreamFormat,
-            StreamMaxBitrate, StripClickAction, TheaterControls, ToolbarStyle, TrackArtwork,
-            TrackInfoDisplay, VerboseConfig, VisualizationMode, VolumeNormalizationMode,
-            deserialize_bit_perfect_with_bool_compat, deserialize_rounded_mode_with_bool_compat,
-            deserialize_string_list_lenient, deserialize_verbose_config_with_bool_compat,
+            StreamMaxBitrate, StripClickAction, TheaterControls, ThemeMode, ToolbarStyle,
+            TrackArtwork, TrackInfoDisplay, VerboseConfig, VisualizationMode,
+            VolumeNormalizationMode, deserialize_bit_perfect_with_bool_compat,
+            deserialize_rounded_mode_with_bool_compat, deserialize_string_list_lenient,
+            deserialize_verbose_config_with_bool_compat,
         },
         view_columns::ViewColumns,
     },
@@ -45,6 +46,9 @@ pub struct TomlSettings {
     pub discord_presence: bool,
     /// Discord application id override; empty uses nokkvi's own application.
     pub discord_app_id: String,
+    /// Keep Discord Rich Presence visible while playback is paused.
+    #[serde(default = "default_true")]
+    pub discord_presence_on_pause: bool,
     /// How config.toml is written (full / sparse-with-comments / sparse-clean).
     /// Legacy bool values load via the compat shim (`true` → On, `false` → Off).
     #[serde(deserialize_with = "deserialize_verbose_config_with_bool_compat")]
@@ -129,6 +133,8 @@ pub struct TomlSettings {
 
     // -- Interface --
     pub light_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_mode: Option<ThemeMode>,
     #[serde(deserialize_with = "deserialize_rounded_mode_with_bool_compat")]
     pub rounded_mode: RoundedMode,
     pub nav_layout: NavLayout,
@@ -478,6 +484,7 @@ impl Default for TomlSettings {
             local_music_path: String::new(),
             discord_presence: false,
             discord_app_id: String::new(),
+            discord_presence_on_pause: true,
             verbose_config: VerboseConfig::default(),
             library_page_size: LibraryPageSize::default(),
             artwork_resolution: ArtworkResolution::default(),
@@ -510,6 +517,7 @@ impl Default for TomlSettings {
             auto_follow_playing: true,
             seek_step_secs: default_seek_step_secs(),
             light_mode: false,
+            theme_mode: None,
             rounded_mode: RoundedMode::On,
             nav_layout: NavLayout::default(),
             nav_display_mode: NavDisplayMode::default(),
@@ -625,6 +633,16 @@ impl Default for TomlSettings {
 }
 
 impl TomlSettings {
+    /// Effective theme mode: `theme_mode` when set, else the legacy
+    /// `light_mode` bool (`true` → Light, `false` → Dark).
+    pub fn effective_theme_mode(&self) -> ThemeMode {
+        self.theme_mode.unwrap_or(if self.light_mode {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        })
+    }
+
     /// Build a `TomlSettings` from a `LivePlayerSettings` (for migration from redb).
     ///
     /// Composition: start from default TOML, apply each tab's macro-emitted
@@ -641,11 +659,14 @@ impl TomlSettings {
     /// current on-disk value and threads it through. Tests use
     /// [`from_player_settings_with_existing`] to pin the merge in isolation.
     pub fn from_player_settings(ps: &crate::types::player_settings::LivePlayerSettings) -> Self {
-        let existing_light_mode = crate::services::toml_settings_io::read_toml_settings()
+        let existing = crate::services::toml_settings_io::read_toml_settings()
             .ok()
-            .flatten()
-            .map(|s| s.light_mode);
-        Self::from_player_settings_with_existing(ps, existing_light_mode)
+            .flatten();
+        Self::from_player_settings_with_existing_fields(
+            ps,
+            existing.as_ref().map(|s| s.light_mode),
+            existing.and_then(|s| s.theme_mode),
+        )
     }
 
     /// Same as [`from_player_settings`], but accepts an `existing_light_mode`
@@ -656,6 +677,26 @@ impl TomlSettings {
     pub fn from_player_settings_with_existing(
         ps: &crate::types::player_settings::LivePlayerSettings,
         existing_light_mode: Option<bool>,
+    ) -> Self {
+        let existing_theme_mode = if existing_light_mode.is_some() {
+            crate::services::toml_settings_io::read_toml_settings()
+                .ok()
+                .flatten()
+                .and_then(|s| s.theme_mode)
+        } else {
+            None
+        };
+        Self::from_player_settings_with_existing_fields(
+            ps,
+            existing_light_mode,
+            existing_theme_mode,
+        )
+    }
+
+    fn from_player_settings_with_existing_fields(
+        ps: &crate::types::player_settings::LivePlayerSettings,
+        existing_light_mode: Option<bool>,
+        existing_theme_mode: Option<ThemeMode>,
     ) -> Self {
         let mut ts = Self::default();
 
@@ -669,14 +710,17 @@ impl TomlSettings {
         // rules preview.
         crate::services::settings_tables::write_columns_tab_toml(ps, &mut ts);
 
-        // `light_mode` is owned by the `SetLightModeAtomic` side-effect
-        // handler in the UI crate (targeted `update_config_value` write) and
-        // has no `LivePlayerSettings` field to write from. The value is
-        // threaded in via `existing_light_mode` below so the whole-section
-        // replace doesn't reset it to `false`.
+        // `light_mode` / `theme_mode` are owned by the
+        // `SetThemeModeAtomic` side-effect handler in the UI crate (targeted
+        // `update_config_value` write) and have no `LivePlayerSettings` field
+        // to write from. The values are threaded in below so the whole-section
+        // replace doesn't reset them.
 
         if let Some(v) = existing_light_mode {
             ts.light_mode = v;
+        }
+        if let Some(v) = existing_theme_mode {
+            ts.theme_mode = Some(v);
         }
 
         ts

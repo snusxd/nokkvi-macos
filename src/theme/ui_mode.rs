@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
-use nokkvi_data::types::player_settings::{RoundedMode, TrackInfoDisplay};
+use nokkvi_data::types::player_settings::{RoundedMode, ThemeMode, TrackInfoDisplay};
 use tracing::debug;
 
 use crate::atomic_u8_enum::{AtomicU8Enum, atomic_u8_enum};
@@ -18,6 +18,11 @@ use crate::atomic_u8_enum::{AtomicU8Enum, atomic_u8_enum};
 pub(super) struct UiModeFlags {
     /// Light/dark theme toggle
     pub(super) light_mode: AtomicBool,
+    /// Theme mode (Dark / Light / Auto), backed by `AtomicU8` via
+    /// `atomic_u8_enum!` on `ThemeMode`.
+    pub(super) theme_mode: AtomicU8,
+    /// OS system theme's light/dark state, used when `theme_mode` is Auto.
+    pub(super) system_is_light: AtomicBool,
     /// Rounded corner borders — tri-state (Off / On / PlayerOnly). Backed
     /// by `AtomicU8` via the `atomic_u8_enum!` impl on `RoundedMode`.
     pub(super) rounded_mode: AtomicU8,
@@ -147,6 +152,8 @@ pub(super) struct UiModeFlags {
 
 pub(super) static UI_MODE: UiModeFlags = UiModeFlags {
     light_mode: AtomicBool::new(false),
+    theme_mode: AtomicU8::new(ThemeMode::Dark as u8),
+    system_is_light: AtomicBool::new(false),
     // What a process holds before `apply_settings_look` runs: the launch
     // applies config.toml's look over the shipped one before the window
     // opens, and every settings load applies it again.
@@ -209,6 +216,14 @@ pub(super) static UI_MODE: UiModeFlags = UiModeFlags {
         nokkvi_data::types::player_settings::ARTWORK_VERTICAL_HEIGHT_PCT_DEFAULT.to_bits(),
     ),
 };
+
+atomic_u8_enum! {
+    ThemeMode {
+        Dark,
+        Light,
+        Auto,
+    } default Dark
+}
 
 atomic_u8_enum! {
     TrackInfoDisplay {

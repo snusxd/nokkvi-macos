@@ -1159,7 +1159,10 @@ fn open_theme_picker(
     rows: Vec<crate::views::settings::ThemeRow>,
     center_idx: usize,
 ) {
-    use crate::{views::settings::ThemeSubListState, widgets::SlotListView};
+    use crate::{
+        views::settings::{ThemePickerTarget, ThemeSubListState},
+        widgets::SlotListView,
+    };
 
     let total = rows.len();
     let mut slot_list = SlotListView::new();
@@ -1170,19 +1173,20 @@ fn open_theme_picker(
         search_query: String::new(),
         slot_list,
         parent_offset: 0,
+        target: ThemePickerTarget::Dark,
     });
 }
 
 #[test]
 fn settings_edit_activate_browse_themes_opens_theme_sub_list() {
-    use crate::views::settings::{SettingsAction, SettingsMessage, SettingsTab};
+    use crate::views::settings::{SettingsAction, SettingsMessage, SettingsTab, ThemePickerTarget};
 
     let mut page = crate::views::SettingsPage::new();
     let data = make_settings_view_data();
 
     page.active_category = SettingsTab::Theme;
     page.refresh_entries(&data);
-    focus_settings_key(&mut page, "__theme_picker");
+    focus_settings_key(&mut page, "__dark_theme_picker");
 
     let action = page.update(SettingsMessage::EditActivate, &data);
     assert!(
@@ -1190,8 +1194,10 @@ fn settings_edit_activate_browse_themes_opens_theme_sub_list() {
         "Theme picker activation returns None and mutates state, got {action:?}"
     );
     assert!(
-        page.theme_sub_list.is_some(),
-        "theme picker sub-list should open after activating the Browse Themes row"
+        page.theme_sub_list
+            .as_ref()
+            .is_some_and(|t| t.target == ThemePickerTarget::Dark),
+        "dark theme picker sub-list should open after activating the Dark Theme row"
     );
 }
 
@@ -1210,7 +1216,7 @@ fn theme_sub_list_activate_returns_applypreset_for_centered_row() {
     assert!(
         matches!(
             action,
-            SettingsAction::ApplyPreset { ref stem, ref display_name }
+            SettingsAction::ApplyPreset { ref stem, ref display_name, .. }
                 if stem == "bravo" && display_name == "Bravo"
         ),
         "centered row activate should apply that row's theme by stem, got {action:?}"

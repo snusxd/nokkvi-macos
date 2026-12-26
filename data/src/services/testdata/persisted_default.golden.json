@@ -223,5 +223,6 @@
   "rating_reminder_percent": 75,
   "discord_presence": false,
   "discord_app_id": "",
+  "discord_presence_on_pause": true,
   "song_change_notification": "off"
 }

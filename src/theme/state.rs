@@ -9,7 +9,10 @@ use std::sync::{
 
 use arc_swap::ArcSwap;
 use iced::Color;
-use nokkvi_data::types::theme_file::{ThemeFile, VisualizerColors};
+use nokkvi_data::types::{
+    player_settings::ThemeMode,
+    theme_file::{ThemeFile, VisualizerColors},
+};
 use tracing::debug;
 
 #[cfg(test)]
@@ -18,7 +21,12 @@ use super::{
     UI_MODE, cover_visualizer, cover_visualizer::CoverMilkdrop, dynamic_accent,
     dynamic_accent::CoverPalette,
 };
-use crate::theme_config::{ResolvedDualTheme, ResolvedTheme, load_active_theme_file};
+use crate::{
+    atomic_u8_enum::AtomicU8Enum,
+    theme_config::{
+        ResolvedDualTheme, ResolvedTheme, load_active_dark_theme_file, load_active_light_theme_file,
+    },
+};
 
 // ============================================================================
 // Global theme state (with hot-reload support via lock-free ArcSwap)
@@ -50,10 +58,10 @@ struct DualVisualizer {
 }
 
 impl DualVisualizer {
-    fn of(file: &ThemeFile) -> Self {
+    fn from_dark_and_light(dark_file: &ThemeFile, light_file: &ThemeFile) -> Self {
         Self {
-            dark: file.dark.visualizer.clone(),
-            light: file.light.visualizer.clone(),
+            dark: dark_file.dark.visualizer.clone(),
+            light: light_file.light.visualizer.clone(),
         }
     }
 }
@@ -136,11 +144,15 @@ static DUAL_THEME: LazyLock<ArcSwap<ActiveTheme>> = LazyLock::new(|| {
     if let Err(e) = nokkvi_data::services::theme_loader::seed_builtin_themes() {
         tracing::warn!("Failed to seed built-in themes: {e}");
     }
-    let file = load_active_theme_file();
-    debug!(" Loaded theme '{}'", file.name);
+    let dark_file = load_active_dark_theme_file();
+    let light_file = load_active_light_theme_file();
+    debug!(
+        " Loaded themes: dark='{}', light='{}'",
+        dark_file.name, light_file.name
+    );
     ArcSwap::from(Arc::new(ActiveTheme::compose(
-        ResolvedDualTheme::from_theme_file(&file),
-        DualVisualizer::of(&file),
+        ResolvedDualTheme::from_dark_and_light(&dark_file, &light_file),
+        DualVisualizer::from_dark_and_light(&dark_file, &light_file),
         None,
         CoverFollow::default(),
     )))
@@ -176,9 +188,10 @@ pub(crate) fn bump_theme_generation() {
 /// Call this when the theme file or `theme` key in config.toml changes.
 /// Active cover colors are refitted to the new palette.
 pub(crate) fn reload_theme() {
-    let new_file = load_active_theme_file();
-    let new_resolved = ResolvedDualTheme::from_theme_file(&new_file);
-    let new_visualizer = DualVisualizer::of(&new_file);
+    let dark_file = load_active_dark_theme_file();
+    let light_file = load_active_light_theme_file();
+    let new_resolved = ResolvedDualTheme::from_dark_and_light(&dark_file, &light_file);
+    let new_visualizer = DualVisualizer::from_dark_and_light(&dark_file, &light_file);
 
     DUAL_THEME.rcu(|active| {
         Arc::new(ActiveTheme::compose(
@@ -357,6 +370,48 @@ pub(crate) fn logo_wood() -> Color {
 #[inline]
 pub(crate) fn is_light_mode() -> bool {
     UI_MODE.light_mode.load(Ordering::Relaxed)
+}
+
+/// The configured theme mode (Dark / Light / Auto).
+#[inline]
+pub(crate) fn theme_mode() -> ThemeMode {
+    ThemeMode::from_u8(UI_MODE.theme_mode.load(Ordering::Relaxed))
+}
+
+/// Set the configured theme mode and apply the effective light/dark palette.
+/// In `Auto`, the effective mode follows the OS system theme atom
+/// (`system_is_light`).
+#[inline]
+pub(crate) fn set_theme_mode(mode: ThemeMode) {
+    UI_MODE.theme_mode.store(mode.to_u8(), Ordering::Relaxed);
+    let effective = match mode {
+        ThemeMode::Dark => false,
+        ThemeMode::Light => true,
+        ThemeMode::Auto => system_is_light(),
+    };
+    set_light_mode(effective);
+    debug!(" Theme mode changed: {}", mode.as_label());
+}
+
+/// The OS system theme's light/dark state, tracked from
+/// `iced::system::theme()` / `theme_changes()`.
+#[inline]
+pub(crate) fn system_is_light() -> bool {
+    UI_MODE.system_is_light.load(Ordering::Relaxed)
+}
+
+/// Record the OS system theme's light/dark state. Returns `true` when the
+/// effective `is_light_mode()` changed (which only happens in `Auto` mode).
+#[inline]
+pub(crate) fn set_system_is_light(is_light: bool) -> bool {
+    UI_MODE.system_is_light.store(is_light, Ordering::Relaxed);
+    if theme_mode() == ThemeMode::Auto {
+        let was = is_light_mode();
+        set_light_mode(is_light);
+        was != is_light
+    } else {
+        false
+    }
 }
 
 /// Set light mode state (call to toggle theme at runtime)

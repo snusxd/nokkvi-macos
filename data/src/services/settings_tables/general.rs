@@ -21,7 +21,7 @@ use crate::{
     types::{
         player_settings::{
             ArtworkResolution, EnterBehavior, LibraryPageSize, SEEK_STEP_MAX_SECS,
-            SEEK_STEP_MIN_SECS, TrackArtwork, VerboseConfig,
+            SEEK_STEP_MIN_SECS, ThemeMode, TrackArtwork, VerboseConfig,
         },
         setting_def::Tab,
         settings_data::GeneralSettingsData,
@@ -261,12 +261,14 @@ define_settings! {
             // UI-facing `LivePlayerSettings` (see player_settings/mod.rs). The
             // dump and write are intentionally no-ops; on_dispatch carries
             // the truth, and the on-disk TOML write is owned by the
-            // `SetLightModeAtomic` side-effect handler in the UI crate via a
+            // `SetThemeModeAtomic` side-effect handler in the UI crate via a
             // targeted `update_config_value` call (not via
             // `from_player_settings`).
             read: |_src, _out| {},
             write: |_ps, _ts| {},
-            on_dispatch: |v: String| SettingsSideEffect::SetLightModeAtomic(v == "Light"),
+            on_dispatch: |v: String| {
+                SettingsSideEffect::SetThemeModeAtomic(ThemeMode::from_label(&v))
+            },
         },
         // The setter trims user-typed leading/trailing whitespace before
         // persisting, matching the legacy arm. The UI `local_music_path`
@@ -731,37 +733,30 @@ mod tests {
     // `SettingsSideEffect` variant. Verify the dispatcher emits the right
     // variant *and* that the redb-backed setter still round-trips when one
     // exists. `light_mode` deliberately has no redb path; its truth lives in
-    // the UI handler that consumes `SetLightModeAtomic`.
+    // the UI handler that consumes `SetThemeModeAtomic`.
     // -------------------------------------------------------------------------
 
     #[test]
     fn dispatch_general_light_mode_emits_atomic_side_effect() {
         let (mut mgr, _tmp) = make_test_manager();
 
-        let result = dispatch_general_tab_setting(
-            "general.light_mode",
-            SettingValue::Enum {
-                val: "Light".to_string(),
-                options: vec![],
-            },
-            &mut mgr,
-        );
-        match result {
-            Some(Ok(SettingsSideEffect::SetLightModeAtomic(true))) => {}
-            other => panic!("expected SetLightModeAtomic(true), got {other:?}"),
-        }
-
-        let result = dispatch_general_tab_setting(
-            "general.light_mode",
-            SettingValue::Enum {
-                val: "Dark".to_string(),
-                options: vec![],
-            },
-            &mut mgr,
-        );
-        match result {
-            Some(Ok(SettingsSideEffect::SetLightModeAtomic(false))) => {}
-            other => panic!("expected SetLightModeAtomic(false), got {other:?}"),
+        for (val, expected) in [
+            ("Light", ThemeMode::Light),
+            ("Dark", ThemeMode::Dark),
+            ("Auto", ThemeMode::Auto),
+        ] {
+            let result = dispatch_general_tab_setting(
+                "general.light_mode",
+                SettingValue::Enum {
+                    val: val.to_string(),
+                    options: vec![],
+                },
+                &mut mgr,
+            );
+            match result {
+                Some(Ok(SettingsSideEffect::SetThemeModeAtomic(mode))) if mode == expected => {}
+                other => panic!("expected SetThemeModeAtomic({expected:?}), got {other:?}"),
+            }
         }
     }
 

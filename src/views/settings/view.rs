@@ -572,10 +572,18 @@ impl SettingsPage {
         tsw: &'a super::ThemeSubListState,
         window_height: f32,
     ) -> Element<'a, SettingsMessage> {
-        use super::rendering::{SlotRenderContext, render_theme_slot};
+        use super::{
+            ThemePickerTarget,
+            rendering::{SlotRenderContext, render_theme_slot},
+        };
+
+        let title = match tsw.target {
+            ThemePickerTarget::Dark => "Dark Themes",
+            ThemePickerTarget::Light => "Light Themes",
+        };
 
         render_picker_modal(
-            "Themes",
+            title,
             "Type to filter themes...",
             super::THEME_SEARCH_INPUT_ID,
             &tsw.search_query,

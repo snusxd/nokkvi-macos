@@ -2251,6 +2251,9 @@ pub enum Message {
     StripClicked,
     /// Track info strip right-click context menu action
     StripContextAction(crate::widgets::context_menu::StripContextEntry),
+    /// OS system light/dark theme changed (or initial value at boot); applied
+    /// when Theme Mode is `Auto`.
+    SystemThemeChanged(iced::theme::Mode),
     /// Toggle settings view: open if not in settings, return to Queue if already there
     ToggleSettings,
     /// Show or hide the Now Playing sidebar (the hotkey).

@@ -196,11 +196,12 @@ pub(crate) struct ResolvedDualTheme {
 }
 
 impl ResolvedDualTheme {
-    /// Create from a `ThemeFile`.
-    pub(crate) fn from_theme_file(theme: &ThemeFile) -> Self {
+    /// Create from separate dark and light theme files, taking `dark_file.dark`
+    /// and `light_file.light`.
+    pub(crate) fn from_dark_and_light(dark_file: &ThemeFile, light_file: &ThemeFile) -> Self {
         Self {
-            dark: ResolvedTheme::from_theme_palette(&theme.dark),
-            light: ResolvedTheme::from_theme_palette(&theme.light),
+            dark: ResolvedTheme::from_theme_palette(&dark_file.dark),
+            light: ResolvedTheme::from_theme_palette(&light_file.light),
         }
     }
 }
@@ -227,6 +228,40 @@ pub(crate) fn load_active_theme_file() -> ThemeFile {
         nokkvi_data::services::theme_loader::DEFAULT_THEME,
     )
     .unwrap_or_default()
+}
+
+/// Load the active dark `ThemeFile` via theme_loader.
+#[cfg(not(test))]
+pub(crate) fn load_active_dark_theme_file() -> ThemeFile {
+    let name = nokkvi_data::services::theme_loader::read_dark_theme_name_from_config();
+    nokkvi_data::services::theme_loader::load_theme(&name)
+}
+
+/// Tests always read the shipped default theme (see [`load_active_theme_file`]).
+#[cfg(test)]
+pub(crate) fn load_active_dark_theme_file() -> ThemeFile {
+    load_active_theme_file()
+}
+
+/// Load the active light `ThemeFile` via theme_loader.
+#[cfg(not(test))]
+pub(crate) fn load_active_light_theme_file() -> ThemeFile {
+    let name = nokkvi_data::services::theme_loader::read_light_theme_name_from_config();
+    nokkvi_data::services::theme_loader::load_theme(&name)
+}
+
+/// Tests always read the shipped default theme (see [`load_active_theme_file`]).
+#[cfg(test)]
+pub(crate) fn load_active_light_theme_file() -> ThemeFile {
+    load_active_theme_file()
+}
+
+/// Load theme mode from [settings] in config.toml (for startup + hot-reload).
+pub(crate) fn load_theme_mode_from_config() -> nokkvi_data::types::player_settings::ThemeMode {
+    match nokkvi_data::services::toml_settings_io::read_toml_settings() {
+        Ok(Some(settings)) => settings.effective_theme_mode(),
+        _ => nokkvi_data::types::player_settings::ThemeMode::default(),
+    }
 }
 
 /// Load light_mode from [settings] in config.toml (for hot-reload).

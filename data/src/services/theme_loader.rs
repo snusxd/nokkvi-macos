@@ -326,6 +326,52 @@ fn extract_theme_name_from_toml(content: &str) -> Result<String> {
     }
 }
 
+/// Read the `dark_theme = "..."` key from config.toml, falling back to
+/// legacy `theme`, then [`DEFAULT_THEME`].
+pub fn read_dark_theme_name_from_config() -> String {
+    match try_read_named_theme("dark_theme") {
+        Ok(name) => name,
+        Err(e) => {
+            debug!(error = %e, "Could not read dark_theme from config, using default");
+            DEFAULT_THEME.to_string()
+        }
+    }
+}
+
+/// Read the `light_theme = "..."` key from config.toml, falling back to
+/// legacy `theme`, then [`DEFAULT_THEME`].
+pub fn read_light_theme_name_from_config() -> String {
+    match try_read_named_theme("light_theme") {
+        Ok(name) => name,
+        Err(e) => {
+            debug!(error = %e, "Could not read light_theme from config, using default");
+            DEFAULT_THEME.to_string()
+        }
+    }
+}
+
+fn try_read_named_theme(key: &str) -> Result<String> {
+    let config_path = crate::utils::paths::get_config_path()?;
+    let content = std::fs::read_to_string(&config_path)
+        .with_context(|| format!("Failed to read config.toml: {}", config_path.display()))?;
+
+    extract_named_theme_from_toml(&content, key)
+}
+
+fn extract_named_theme_from_toml(content: &str, key: &str) -> Result<String> {
+    let doc: toml::Table =
+        toml::from_str(content).context("Failed to parse config.toml for theme key")?;
+
+    for candidate in [key, "theme"] {
+        if let Some(name) = doc.get(candidate).and_then(|v| v.as_str())
+            && !name.is_empty()
+        {
+            return Ok(name.to_string());
+        }
+    }
+    Ok(DEFAULT_THEME.to_string())
+}
+
 /// Write the `theme = "..."` key to config.toml using toml_edit (preserves
 /// structure). An unreadable or unparseable config.toml returns `Err` and is
 /// left untouched (see `edit_config_doc`).
@@ -340,6 +386,36 @@ fn write_theme_name_to_config_at(config_path: &std::path::Path, name: &str) -> R
     })?;
 
     info!(theme = name, "Updated theme name in config.toml");
+    Ok(())
+}
+
+/// Write the `dark_theme = "..."` key to config.toml using toml_edit
+/// (preserves structure).
+pub fn write_dark_theme_name_to_config(name: &str) -> Result<()> {
+    write_named_theme_to_config("dark_theme", name)
+}
+
+/// Write the `light_theme = "..."` key to config.toml using toml_edit
+/// (preserves structure).
+pub fn write_light_theme_name_to_config(name: &str) -> Result<()> {
+    write_named_theme_to_config("light_theme", name)
+}
+
+fn write_named_theme_to_config(key: &str, name: &str) -> Result<()> {
+    write_named_theme_to_config_at(&crate::utils::paths::get_config_path()?, key, name)
+}
+
+fn write_named_theme_to_config_at(
+    config_path: &std::path::Path,
+    key: &str,
+    name: &str,
+) -> Result<()> {
+    crate::utils::paths::edit_config_doc(config_path, |doc| {
+        doc[key] = toml_edit::value(name);
+        Ok(())
+    })?;
+
+    info!(theme = name, key, "Updated theme name in config.toml");
     Ok(())
 }
 
@@ -654,5 +730,56 @@ mod tests {
         assert!(on_disk.contains("# notes"));
         assert!(on_disk.contains("theme = \"cryo\""));
         assert!(on_disk.contains("username = \"bob\""));
+    }
+
+    #[test]
+    fn dark_and_light_theme_config_keys_fall_back_to_legacy_theme_then_default() {
+        assert_eq!(
+            extract_named_theme_from_toml("theme = \"gruvbox\"\n", "dark_theme").unwrap(),
+            "gruvbox"
+        );
+        assert_eq!(
+            extract_named_theme_from_toml("theme = \"gruvbox\"\n", "light_theme").unwrap(),
+            "gruvbox"
+        );
+        assert_eq!(
+            extract_named_theme_from_toml("[visualizer]\nbars = 10\n", "dark_theme").unwrap(),
+            DEFAULT_THEME
+        );
+        assert_eq!(
+            extract_named_theme_from_toml("[visualizer]\nbars = 10\n", "light_theme").unwrap(),
+            DEFAULT_THEME
+        );
+        assert!(extract_named_theme_from_toml("this is garbage [[[\0", "dark_theme").is_err());
+    }
+
+    #[test]
+    fn write_dark_and_light_theme_names_preserve_existing_config() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "# notes\ntheme = \"gruvbox\"\nusername = \"bob\"\n").unwrap();
+
+        write_named_theme_to_config_at(&path, "dark_theme", "svalbard").unwrap();
+        write_named_theme_to_config_at(&path, "light_theme", "adwaita").unwrap();
+
+        let on_disk = fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("# notes"));
+        assert!(on_disk.contains("dark_theme = \"svalbard\""));
+        assert!(on_disk.contains("light_theme = \"adwaita\""));
+        assert!(on_disk.contains("username = \"bob\""));
+
+        let parsed: toml::Table = toml::from_str(&on_disk).unwrap();
+        assert_eq!(
+            extract_named_theme_from_toml(&on_disk, "dark_theme").unwrap(),
+            "svalbard"
+        );
+        assert_eq!(
+            extract_named_theme_from_toml(&on_disk, "light_theme").unwrap(),
+            "adwaita"
+        );
+        assert_eq!(
+            parsed.get("theme").and_then(|v| v.as_str()),
+            Some("gruvbox")
+        );
     }
 }

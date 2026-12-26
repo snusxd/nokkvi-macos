@@ -5,6 +5,21 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::define_labeled_enum;
 
 define_labeled_enum! {
+    /// Theme mode — Dark, Light, or Auto (follows the OS system theme via
+    /// `iced::system::theme()` and `iced::system::theme_changes()`).
+    ///
+    /// Serializes to snake_case strings in `config.toml` (`settings.theme_mode`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ThemeMode {
+        #[default]
+        Dark { label: "Dark", wire: "dark" },
+        Light { label: "Light", wire: "light" },
+        Auto { label: "Auto", wire: "auto" },
+    }
+}
+
+define_labeled_enum! {
     /// Rounded corners mode — whether UI elements render with rounded borders.
     ///
     /// `On` rounds every UI surface (nav bar, cards, modals, transport). `Off`

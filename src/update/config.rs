@@ -16,30 +16,37 @@ use crate::{
 };
 
 impl Nokkvi {
-    /// Handle the user-driven light-mode toggle. Writes to config.toml
-    /// (single source of truth); the file watcher then fires
-    /// `ThemeConfigReloaded` to actually apply the value.
+    /// Handle the user-driven light-mode toggle. Switches between Dark and
+    /// Light theme modes (leaving Auto when it was active) and persists both
+    /// `settings.theme_mode` and `settings.light_mode` to config.toml.
     pub(super) fn handle_toggle_light_mode(&mut self) -> Task<Message> {
-        let new_state = !crate::theme::is_light_mode();
-        crate::theme::set_light_mode(new_state);
-        debug!(" Light mode set to: {}", new_state);
-        // Persist to config.toml — the config file watcher will pick this up
-        // and ThemeConfigReloaded will read the correct value.
-        //
-        // This surgical single-key write bypasses the verbose-aware settings
-        // writer, so with verbose_config off a default `light_mode = false` can
-        // briefly linger in the otherwise-sparse [settings] section until the
-        // next full settings save prunes it. Correctness-neutral — an absent
-        // key and an explicit `false` deserialize identically.
-        if let Err(e) =
-            crate::config_writer::ConfigKey::app_scalar("settings.light_mode".to_string()).write(
-                &crate::views::settings::items::SettingValue::Bool(new_state),
-                None,
-            )
-        {
-            tracing::warn!(" Failed to write light_mode to config.toml: {e}");
+        use nokkvi_data::types::player_settings::ThemeMode;
+
+        let mode = if crate::theme::is_light_mode() {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        crate::theme::set_theme_mode(mode);
+        debug!(" Theme mode set to: {}", mode.as_label());
+        let light = mode == ThemeMode::Light;
+        for (key, value) in [
+            (
+                "settings.theme_mode",
+                crate::views::settings::items::SettingValue::Text(mode.to_string()),
+            ),
+            (
+                "settings.light_mode",
+                crate::views::settings::items::SettingValue::Bool(light),
+            ),
+        ] {
+            if let Err(e) =
+                crate::config_writer::ConfigKey::app_scalar(key.to_string()).write(&value, None)
+            {
+                tracing::warn!(" Failed to write {key} to config.toml: {e}");
+            }
         }
-        // The Theme tab's Mode row mirrors the light-mode atomic — this
+        // The Theme tab's Mode row mirrors the theme-mode atomic — this
         // toggle is reachable from the chrome menus while Settings is open,
         // so refresh the cached entries (no-op off-Settings; the dirty flag
         // then covers the next entry).
@@ -49,18 +56,35 @@ impl Nokkvi {
         Task::done(Message::Playback(PlaybackMessage::Tick))
     }
 
-    /// React to a theme TOML hot-reload: pull new colors + light-mode flag,
+    /// React to the OS system theme changing (or the boot-time probe). Only
+    /// affects the effective palette when Theme Mode is `Auto`.
+    pub(super) fn handle_system_theme_changed(&mut self, mode: iced::theme::Mode) -> Task<Message> {
+        let is_light = matches!(mode, iced::theme::Mode::Light);
+        if crate::theme::set_system_is_light(is_light) {
+            debug!(
+                " System theme changed to {}; applied Auto mode",
+                if is_light { "Light" } else { "Dark" }
+            );
+            self.settings_page.config_dirty = true;
+            self.refresh_settings_entries_if_dirty();
+            Task::done(Message::Playback(PlaybackMessage::Tick))
+        } else {
+            Task::none()
+        }
+    }
+
+    /// React to a theme TOML hot-reload: pull new colors + theme mode,
     /// rebuild settings entries if visible, and push a Tick to repaint.
     pub(super) fn handle_theme_config_reloaded(&mut self) -> Task<Message> {
         // Reload theme colors from config.toml
         crate::theme::reload_theme();
-        // Also apply light_mode from config — this is for script-driven
+        // Also apply theme mode from config — this is for script-driven
         // demos (visualizer_showcase.py --both-modes), not user-facing config.
         // The in-app toggle + redb is the intended user mechanism.
-        let config_light_mode = crate::theme_config::load_light_mode_from_config();
-        if config_light_mode != crate::theme::is_light_mode() {
-            crate::theme::set_light_mode(config_light_mode);
-            debug!(" Light mode set to {} from config.toml", config_light_mode);
+        let mode = crate::theme_config::load_theme_mode_from_config();
+        if mode != crate::theme::theme_mode() {
+            crate::theme::set_theme_mode(mode);
+            debug!(" Theme mode set to {} from config.toml", mode.as_label());
         }
         // Force UI refresh so all widgets pick up new colors
         self.settings_page.config_dirty = true;

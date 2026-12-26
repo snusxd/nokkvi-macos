@@ -27,17 +27,26 @@ pub(crate) fn all_theme_files() -> Vec<(ThemeInfo, nokkvi_data::types::theme_fil
 // Theme Application
 // ============================================================================
 
-/// Apply a theme by writing `theme = "{stem}"` to config.toml.
-///
-/// The watcher ignores this write (it is ours), so the caller reloads the
-/// theme itself with `theme::reload_theme()`.
-pub(crate) fn apply_theme(stem: &str) -> Result<()> {
-    theme_loader::write_theme_name_to_config(stem)?;
-    debug!(" [PRESETS] Applied theme: {stem}");
+/// Apply a dark theme by writing `dark_theme = "{stem}"` to config.toml.
+pub(crate) fn apply_dark_theme(stem: &str) -> Result<()> {
+    theme_loader::write_dark_theme_name_to_config(stem)?;
+    debug!(" [PRESETS] Applied dark theme: {stem}");
     Ok(())
 }
 
-/// Get the currently active theme stem name.
-pub(crate) fn active_theme_stem() -> String {
-    theme_loader::read_theme_name_from_config()
+/// Apply a light theme by writing `light_theme = "{stem}"` to config.toml.
+pub(crate) fn apply_light_theme(stem: &str) -> Result<()> {
+    theme_loader::write_light_theme_name_to_config(stem)?;
+    debug!(" [PRESETS] Applied light theme: {stem}");
+    Ok(())
+}
+
+/// Get the currently active dark theme stem name.
+pub(crate) fn active_dark_theme_stem() -> String {
+    theme_loader::read_dark_theme_name_from_config()
+}
+
+/// Get the currently active light theme stem name.
+pub(crate) fn active_light_theme_stem() -> String {
+    theme_loader::read_light_theme_name_from_config()
 }

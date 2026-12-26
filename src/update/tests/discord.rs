@@ -158,3 +158,54 @@ fn a_stale_tick_waits_for_the_next_one() {
         "a stale tick must not even start the worker"
     );
 }
+
+#[test]
+fn paused_shows_when_show_on_pause_is_on() {
+    let mut app = test_app();
+    app.settings.discord_presence = true;
+    app.settings.discord_presence_on_pause = true;
+    let _ = app.sync_discord_presence(Some("s1"), "Album", 200, Some(10), true, false, true);
+    assert!(
+        app.discord.has_sent_presence(),
+        "paused with show-on-pause on sends a visible presence"
+    );
+}
+
+#[test]
+fn paused_clears_when_show_on_pause_is_off() {
+    let mut app = test_app();
+    app.settings.discord_presence = true;
+    app.settings.discord_presence_on_pause = false;
+    let _ = app.sync_discord_presence(Some("s1"), "Album", 200, Some(10), true, false, true);
+    assert!(
+        app.discord.is_running(),
+        "worker stays connected while Discord presence is enabled"
+    );
+    assert!(
+        !app.discord.has_sent_presence(),
+        "paused with show-on-pause off clears the activity"
+    );
+}
+
+#[test]
+fn toggling_show_on_pause_off_while_paused_clears_on_next_sync() {
+    let mut app = test_app();
+    app.settings.discord_presence = true;
+    app.settings.discord_presence_on_pause = true;
+    let _ = app.sync_discord_presence(Some("s1"), "Album", 200, Some(10), true, false, true);
+    assert!(
+        app.discord.has_sent_presence(),
+        "starts with visible paused presence"
+    );
+
+    app.settings.discord_presence_on_pause = false;
+    let _ = app.sync_discord_presence(Some("s1"), "Album", 200, Some(11), true, false, true);
+    assert!(
+        app.discord.is_running(),
+        "worker stays alive when clearing on pause"
+    );
+    assert!(
+        !app.discord.has_sent_presence(),
+        "toggling show-on-pause off while paused clears on the next sync"
+    );
+}

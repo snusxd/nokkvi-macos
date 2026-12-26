@@ -43,7 +43,9 @@ use items::{ActivateKind, SettingValue, SettingsEntry};
 // `ThemeRow::preview` fields without naming the type.
 #[cfg(test)]
 pub(crate) use sub_lists::ThemePreviewColors;
-pub(crate) use sub_lists::{FontRow, FontSubListState, SubListState, ThemeRow, ThemeSubListState};
+pub(crate) use sub_lists::{
+    FontRow, FontSubListState, SubListState, ThemePickerTarget, ThemeRow, ThemeSubListState,
+};
 
 /// The Interface and Playback tabs' rows as the Settings view builds them,
 /// for a surface outside Settings that lists a setting under the row's own
@@ -518,12 +520,14 @@ pub(crate) enum SettingsAction {
         index: usize,
         hex_color: String,
     },
-    /// Apply a preset theme. Carries the theme's stem (apply key) and display
-    /// name (for the confirmation toast) so the root handler applies by stem
-    /// directly — there is no positional index into the theme list to drift.
+    /// Apply a preset theme. Carries the theme's stem (apply key), display
+    /// name (for the confirmation toast), and the target palette (Dark/Light)
+    /// so the root handler applies by stem directly — there is no positional
+    /// index into the theme list to drift.
     ApplyPreset {
         stem: String,
         display_name: String,
+        target: ThemePickerTarget,
     },
     /// Focus the hex editor text input
     FocusHexInput,
@@ -600,11 +604,13 @@ pub(crate) struct SettingsViewData {
     pub visualizer_config: VisualizerConfig,
     pub theme_file: ThemeFile,
     pub active_theme_stem: String,
+    pub dark_theme_name: String,
+    pub light_theme_name: String,
+    pub theme_mode: nokkvi_data::types::player_settings::ThemeMode,
     pub hotkey_config: nokkvi_data::types::hotkey_config::HotkeyConfig,
     /// The tabs the number keys count (the tabs on screen, in order), `None`
     /// while they keep their views.
     pub tab_numbers: Option<crate::widgets::nav_bar::ShownTabs>,
-    pub is_light_mode: bool,
     pub rounded_mode: nokkvi_data::types::player_settings::RoundedMode,
     pub opacity_gradient: bool,
     pub dynamic_accent: bool,
@@ -1142,9 +1148,16 @@ impl SettingsPage {
                                                     self.slot_list.viewport_offset,
                                                 ));
                                             }
-                                            Some(ActivateKind::ThemePicker) => {
+                                            Some(ActivateKind::DarkThemePicker) => {
                                                 self.theme_sub_list = Some(ThemeSubListState::new(
                                                     self.slot_list.viewport_offset,
+                                                    ThemePickerTarget::Dark,
+                                                ));
+                                            }
+                                            Some(ActivateKind::LightThemePicker) => {
+                                                self.theme_sub_list = Some(ThemeSubListState::new(
+                                                    self.slot_list.viewport_offset,
+                                                    ThemePickerTarget::Light,
                                                 ));
                                             }
                                             Some(ActivateKind::TextInputDialog) => {

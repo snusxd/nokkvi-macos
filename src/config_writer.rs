@@ -127,7 +127,7 @@ pub(crate) fn update_config_value(
 /// Reads `theme = "name"` from config.toml, resolves the path
 /// `~/.config/nokkvi/themes/{name}.toml`, and edits in-place.
 pub(crate) fn update_theme_value(toml_key: &str, value: &SettingValue) -> Result<()> {
-    let theme_path = get_active_theme_path()?;
+    let theme_path = get_active_theme_path(toml_key)?;
     edit_existing_config_doc(&theme_path, |doc| {
         set_dotted_value(doc, toml_key, value, None)?;
         debug!(" [CONFIG WRITER] Updated {toml_key} in theme file");
@@ -141,7 +141,7 @@ pub(crate) fn update_theme_color_array_entry(
     index: usize,
     hex_color: &str,
 ) -> Result<()> {
-    let theme_path = get_active_theme_path()?;
+    let theme_path = get_active_theme_path(toml_key)?;
     edit_existing_config_doc(&theme_path, |doc| {
         let parts: Vec<&str> = toml_key.split('.').collect();
         let item = navigate_to_item_mut(doc, &parts)?;
@@ -161,9 +161,17 @@ pub(crate) fn update_theme_color_array_entry(
     })
 }
 
-/// Resolve the filesystem path to the active theme file.
-fn get_active_theme_path() -> Result<std::path::PathBuf> {
-    let name = nokkvi_data::services::theme_loader::read_theme_name_from_config();
+/// Resolve the filesystem path to the theme file owning `toml_key`:
+/// `dark_theme` for `dark.*` keys, `light_theme` for `light.*` keys, and the
+/// legacy `theme` key for anything else.
+fn get_active_theme_path(toml_key: &str) -> Result<std::path::PathBuf> {
+    let name = if toml_key.starts_with("dark.") {
+        nokkvi_data::services::theme_loader::read_dark_theme_name_from_config()
+    } else if toml_key.starts_with("light.") {
+        nokkvi_data::services::theme_loader::read_light_theme_name_from_config()
+    } else {
+        nokkvi_data::services::theme_loader::read_theme_name_from_config()
+    };
     let themes_dir =
         nokkvi_data::utils::paths::get_themes_dir().context("Failed to get themes dir")?;
     Ok(themes_dir.join(format!("{name}.toml")))

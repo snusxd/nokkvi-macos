@@ -145,6 +145,14 @@ impl DiscordState {
         self.worker.is_some()
     }
 
+    /// Whether the last payload handed to the worker carried a visible
+    /// activity (`Some(Some(_))`), as opposed to cleared (`Some(None)`) or
+    /// never sent (`None`).
+    #[cfg(test)]
+    pub(crate) fn has_sent_presence(&self) -> bool {
+        matches!(self.sent, Some(Some(_)))
+    }
+
     /// Stop the worker (logout): the activity clears as its thread ends, and
     /// the cover links go with the session.
     pub(crate) fn stop(&mut self) {

@@ -1042,6 +1042,7 @@ impl Nokkvi {
             ipc_sub,
             frames,
             roulette_tick,
+            iced::system::theme_changes().map(Message::SystemThemeChanged),
         ])
     }
 }
@@ -1692,6 +1693,9 @@ pub fn main() -> iced::Result {
     let startup = nokkvi_data::services::settings::startup_live_settings(config.as_ref());
     update::seed_startup_ui_scale(startup.ui_scale);
     theme::apply_settings_look(&startup);
+    // Apply the configured Theme Mode (Dark / Light / Auto) before the window
+    // opens, so Auto follows the OS theme on the very first frame.
+    crate::theme::set_theme_mode(crate::theme_config::load_theme_mode_from_config());
 
     // `.settings()` replaces the whole struct, so it comes before the
     // builders below that fill in fonts and antialiasing.
@@ -2096,15 +2100,22 @@ fn boot() -> (Nokkvi, Task<Message>) {
             Task::none()
         }
     };
+    let system_theme_task = iced::system::theme().map(Message::SystemThemeChanged);
     let task = if auto_login {
         Task::batch([
             open_task.discard(),
             sweep_task,
             lyrics_index_task,
+            system_theme_task,
             Task::done(Message::ResumeSession),
         ])
     } else {
-        Task::batch([open_task.discard(), sweep_task, lyrics_index_task])
+        Task::batch([
+            open_task.discard(),
+            sweep_task,
+            lyrics_index_task,
+            system_theme_task,
+        ])
     };
     (state, task)
 }

@@ -24,6 +24,10 @@ pub(crate) fn unix_now() -> i64 {
 /// What Discord should show for a tick, or `None` when nothing plays (which
 /// clears the activity). `duration_secs` is `None` for a radio stream, which
 /// has no length and so no progress bar.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the playback tick's fields, passed as the MPRIS push takes them"
+)]
 pub(crate) fn presence_for(
     title: &str,
     artist: &str,
@@ -32,8 +36,12 @@ pub(crate) fn presence_for(
     position_secs: u32,
     playing: bool,
     paused: bool,
+    show_on_pause: bool,
 ) -> Option<Presence> {
     if !(playing || paused) || title.trim().is_empty() {
+        return None;
+    }
+    if paused && !show_on_pause {
         return None;
     }
     Some(Presence {
@@ -87,6 +95,7 @@ impl Nokkvi {
             position,
             playing,
             paused,
+            self.settings.discord_presence_on_pause,
         );
 
         let now = unix_now();
@@ -172,22 +181,33 @@ mod tests {
 
     #[test]
     fn nothing_playing_clears_the_presence() {
-        assert!(presence_for("Song", "A", "B", Some(200), 0, false, false).is_none());
-        assert!(presence_for("", "A", "B", Some(200), 0, true, false).is_none());
+        assert!(presence_for("Song", "A", "B", Some(200), 0, false, false, true).is_none());
+        assert!(presence_for("", "A", "B", Some(200), 0, true, false, true).is_none());
     }
 
     #[test]
     fn a_song_carries_its_duration_and_a_station_does_not() {
-        let song = presence_for("Song", "A", "B", Some(200), 12, true, false).unwrap();
+        let song = presence_for("Song", "A", "B", Some(200), 12, true, false, true).unwrap();
         assert_eq!(song.duration_secs, Some(200));
         assert!(song.playing);
-        let radio = presence_for("Song", "A", "B", None, 12, true, false).unwrap();
+        let radio = presence_for("Song", "A", "B", None, 12, true, false, true).unwrap();
         assert_eq!(radio.duration_secs, None);
     }
 
     #[test]
     fn paused_still_shows_but_not_as_playing() {
-        let p = presence_for("Song", "A", "B", Some(200), 12, false, true).unwrap();
+        let p = presence_for("Song", "A", "B", Some(200), 12, false, true, true).unwrap();
+        assert!(!p.playing);
+    }
+
+    #[test]
+    fn paused_hides_when_show_on_pause_is_off() {
+        assert!(presence_for("Song", "A", "B", Some(200), 12, false, true, false).is_none());
+    }
+
+    #[test]
+    fn paused_shows_when_show_on_pause_is_on() {
+        let p = presence_for("Song", "A", "B", Some(200), 12, false, true, true).unwrap();
         assert!(!p.playing);
     }
 }

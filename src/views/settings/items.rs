@@ -497,19 +497,21 @@ mod tests {
 
     #[test]
     fn theme_items_structure() {
-        let theme = nokkvi_data::types::theme_file::ThemeFile::default();
+        use nokkvi_data::types::player_settings::ThemeMode;
+
         let entries = build_theme_items(
-            &theme,
+            "svalbard",
+            "adwaita",
+            ThemeMode::Auto,
             nokkvi_data::types::player_settings::RoundedMode::Off,
             true,
-            false,
             false,
             false,
         );
 
         // The inline per-color editors were stripped (theme colors are edited
         // in the theme TOML file now), so the Theme tab is just the mode/display
-        // toggles plus the theme-picker opener.
+        // toggles plus the two theme-picker openers.
         assert_eq!(
             header_labels(&entries),
             vec!["Mode", "Display", "Select Theme"],
@@ -528,13 +530,33 @@ mod tests {
             ],
         );
 
-        // Select Theme is a single row: the "Browse Themes…" opener that
-        // launches the modal picker (no restore sentinel, no inline list).
-        assert_section_keys(&entries, "Select Theme", &["__theme_picker"]);
+        // Select Theme has two rows: separate dark/light pickers.
+        assert_section_keys(
+            &entries,
+            "Select Theme",
+            &["__dark_theme_picker", "__light_theme_picker"],
+        );
         assert_eq!(
-            entry_on_activate(&entries, "__theme_picker"),
-            Some(ActivateKind::ThemePicker),
-            "the Browse Themes opener must carry ActivateKind::ThemePicker",
+            entry_on_activate(&entries, "__dark_theme_picker"),
+            Some(ActivateKind::DarkThemePicker),
+            "the Dark Theme opener must carry ActivateKind::DarkThemePicker",
+        );
+        assert_eq!(
+            entry_on_activate(&entries, "__light_theme_picker"),
+            Some(ActivateKind::LightThemePicker),
+            "the Light Theme opener must carry ActivateKind::LightThemePicker",
+        );
+        let mode = entries
+            .iter()
+            .find_map(|e| match e {
+                SettingsEntry::Item(i) if i.key == "general.light_mode" => Some(i),
+                _ => None,
+            })
+            .expect("Theme Mode row");
+        assert_eq!(mode.value.display(), "Auto");
+        assert_eq!(
+            mode.subtitle.as_deref(),
+            Some("Switch between dark, light, or follow system")
         );
     }
 
@@ -774,6 +796,7 @@ mod tests {
                 "general.default_playlist_name",
                 "general.queue_show_default_playlist",
                 "general.discord_presence",
+                "general.discord_presence_on_pause",
                 "general.discord_app_id",
             ],
             "Playback tab Off-mode item keys diverge (order matters)",
@@ -1276,10 +1299,11 @@ mod tests {
             &hotkeys, None,
         ));
         all_entries.extend(crate::views::settings::items_theme::build_theme_items(
-            &theme,
+            "svalbard",
+            "adwaita",
+            nokkvi_data::types::player_settings::ThemeMode::default(),
             nokkvi_data::types::player_settings::RoundedMode::Off,
             true,
-            false,
             false,
             false,
         ));

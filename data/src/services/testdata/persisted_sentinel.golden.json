@@ -294,5 +294,6 @@
   "rating_reminder_percent": 85,
   "discord_presence": true,
   "discord_app_id": "1234567890",
+  "discord_presence_on_pause": false,
   "song_change_notification": "when_unfocused"
 }

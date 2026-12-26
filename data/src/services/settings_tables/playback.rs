@@ -713,6 +713,22 @@ define_settings! {
                 read_field: |d| d.discord_app_id.as_ref(),
             },
         },
+        DiscordPresenceOnPause {
+            key: "general.discord_presence_on_pause",
+            value_type: Bool,
+            setter: |mgr, v: bool| mgr.set_discord_presence_on_pause(v),
+            toml_apply: |ts, p| p.discord_presence_on_pause = ts.discord_presence_on_pause,
+            read: |src, out| out.discord_presence_on_pause = src.discord_presence_on_pause,
+            write: |ps, ts| ts.discord_presence_on_pause = ps.discord_presence_on_pause,
+            ui_meta: {
+                label: "Show on Pause",
+                category: "Discord",
+                subtitle: Some(
+                    "Keep Discord Rich Presence visible while playback is paused",
+                ),
+                read_field: |d| d.discord_presence_on_pause,
+            },
+        },
 
         // -- Scrobbling -------------------------------------------------------
         ScrobblingEnabled {
@@ -1176,6 +1192,7 @@ mod tests {
             radio_now_playing_enabled: true,
             discord_presence: false,
             discord_app_id: "".into(),
+            discord_presence_on_pause: true,
             listenbrainz_source: crate::services::radio_scrobble::source::CredSource::Unset,
             lastfm_credentials_source: crate::services::radio_scrobble::source::CredSource::Unset,
             lastfm_username: "".into(),
@@ -1217,7 +1234,7 @@ mod tests {
     fn build_playback_tab_settings_items_emits_the_pinned_row_count() {
         let data = default_playback_data();
         let entries = build_playback_tab_settings_items(&data);
-        assert_eq!(entries.len(), 44);
+        assert_eq!(entries.len(), 45);
         for e in &entries {
             assert!(matches!(e, SettingsEntry::Item(_)));
         }
@@ -2261,6 +2278,7 @@ mod tests {
             radio_now_playing_enabled: live.radio_now_playing_enabled,
             discord_presence: live.discord_presence,
             discord_app_id: live.discord_app_id.clone().into(),
+            discord_presence_on_pause: live.discord_presence_on_pause,
             // Connection status is sourced from redb in build_settings_view_data,
             // not from LivePlayerSettings — not part of this macro round-trip.
             listenbrainz_source: crate::services::radio_scrobble::source::CredSource::Unset,

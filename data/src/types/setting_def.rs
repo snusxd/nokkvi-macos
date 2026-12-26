@@ -108,12 +108,14 @@ pub struct SettingDef {
 ///             toml_apply: |ts, p| p.light_mode = ts.light_mode,
 ///             // UI-PS has no light_mode field — write is a no-op. The
 ///             // on-disk truth is maintained separately by the
-///             // `SetLightModeAtomic` side-effect handler in the UI crate
+///             // `SetThemeModeAtomic` side-effect handler in the UI crate
 ///             // via a targeted toml_edit write that does not go through
 ///             // `from_player_settings`.
 ///             read: |_src, _out| {},
 ///             write: |_ps, _ts| {},
-///             on_dispatch: |v: String| SettingsSideEffect::SetLightModeAtomic(v == "Light"),
+///             on_dispatch: |v: String| {
+///                 SettingsSideEffect::SetThemeModeAtomic(ThemeMode::from_label(&v))
+///             },
 ///         },
 ///     ]
 /// }

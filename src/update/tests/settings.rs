@@ -109,27 +109,35 @@ fn side_effect_load_artists_does_not_push_a_toast() {
 }
 
 #[test]
-fn side_effect_set_light_mode_atomic_does_not_push_a_toast() {
+fn side_effect_set_theme_mode_atomic_does_not_push_a_toast() {
     let _guard = crate::theme::THEME_MODE_LOCK.lock();
+    use nokkvi_data::types::player_settings::ThemeMode;
+
     // The legacy `general.light_mode` arm only flipped the theme atomic and
     // wrote `config.toml`; it never surfaced a toast. The audit warns
     // against asserting on the process-global theme atomic in tests, so we
     // verify the silent contract: no toast surfaces on a side-effect run.
     let mut app = test_app();
-    let prior_state = crate::theme::is_light_mode();
+    let prior_mode = crate::theme::theme_mode();
+    let prior_atomic = crate::theme::is_light_mode();
+    let target = if prior_atomic {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
 
-    let _task =
-        app.dispatch_settings_side_effect(SettingsSideEffect::SetLightModeAtomic(!prior_state));
+    let _task = app.dispatch_settings_side_effect(SettingsSideEffect::SetThemeModeAtomic(target));
 
     assert!(
         app.toast.toasts.is_empty(),
-        "SetLightModeAtomic must not push a toast; it only flips the atomic + config.toml"
+        "SetThemeModeAtomic must not push a toast; it only flips the atomic + config.toml"
     );
 
     // Restore via the same side effect so BOTH the global atomic and the
-    // `settings.light_mode` key it wrote to config.toml return to their
+    // `settings.theme_mode` key it wrote to config.toml return to their
     // prior values — a bare set_light_mode would leave the file inverted.
-    let _ = app.dispatch_settings_side_effect(SettingsSideEffect::SetLightModeAtomic(prior_state));
+    let _ = app.dispatch_settings_side_effect(SettingsSideEffect::SetThemeModeAtomic(prior_mode));
+    crate::theme::set_light_mode(prior_atomic);
 }
 
 /// A change of `verbose_config` rewrites config.toml and says how it went:
@@ -1214,6 +1222,7 @@ fn hot_reload_visualizer_via_unified_path() {
 fn toggle_light_mode_marks_settings_dirty_when_not_on_settings() {
     let _guard = crate::theme::THEME_MODE_LOCK.lock();
     let prior = crate::theme::is_light_mode();
+    let prior_mode = crate::theme::theme_mode();
     let mut app = test_app();
     assert_ne!(
         app.current_view,
@@ -1233,13 +1242,17 @@ fn toggle_light_mode_marks_settings_dirty_when_not_on_settings() {
     // return to their prior state.
     let _ = app.update(crate::app_message::Message::ToggleLightMode);
     assert_eq!(crate::theme::is_light_mode(), prior);
+    crate::theme::set_theme_mode(prior_mode);
 }
 
 #[test]
 fn light_mode_write_rebuilds_cached_entries_against_new_atomic() {
+    use nokkvi_data::types::player_settings::ThemeMode;
+
     let _guard = crate::theme::THEME_MODE_LOCK.lock();
     let prior_atomic = crate::theme::is_light_mode();
-    let prior_config = crate::theme_config::load_light_mode_from_config();
+    let prior_mode = crate::theme::theme_mode();
+    let prior_config = crate::theme_config::load_theme_mode_from_config();
 
     // Baseline: Dark in both the atomic and config.toml so the Theme-tab
     // entries are built (and later re-read) from a known mode. The start
@@ -1248,7 +1261,8 @@ fn light_mode_write_rebuilds_cached_entries_against_new_atomic() {
     // to the start view mid-test.
     let mut app = test_app();
     app.start_view_applied = true;
-    let _ = app.dispatch_settings_side_effect(SettingsSideEffect::SetLightModeAtomic(false));
+    let _ =
+        app.dispatch_settings_side_effect(SettingsSideEffect::SetThemeModeAtomic(ThemeMode::Dark));
     app.settings_page.active_category = crate::views::settings::SettingsTab::Theme;
     let _ = app.handle_switch_view(crate::View::Settings);
     match cached_setting_value(&app, "general.light_mode") {
@@ -1266,7 +1280,8 @@ fn light_mode_write_rebuilds_cached_entries_against_new_atomic() {
     // effect flip the atomic + persist config.toml.
     let p = app.settings.clone();
     let _ = app.handle_player_settings_loaded(p);
-    let _ = app.dispatch_settings_side_effect(SettingsSideEffect::SetLightModeAtomic(true));
+    let _ =
+        app.dispatch_settings_side_effect(SettingsSideEffect::SetThemeModeAtomic(ThemeMode::Light));
 
     match cached_setting_value(&app, "general.light_mode") {
         crate::views::settings::items::SettingValue::Enum { val, .. } => {
@@ -1279,7 +1294,8 @@ fn light_mode_write_rebuilds_cached_entries_against_new_atomic() {
     }
 
     // Restore both the persisted config value and the global atomic.
-    let _ = app.dispatch_settings_side_effect(SettingsSideEffect::SetLightModeAtomic(prior_config));
+    let _ = app.dispatch_settings_side_effect(SettingsSideEffect::SetThemeModeAtomic(prior_config));
+    crate::theme::set_theme_mode(prior_mode);
     crate::theme::set_light_mode(prior_atomic);
 }
 

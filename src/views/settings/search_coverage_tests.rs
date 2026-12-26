@@ -33,9 +33,11 @@ fn view_data(interface: InterfaceSettingsData, playback: PlaybackSettingsData) -
         visualizer_config: crate::visualizer_config::VisualizerConfig::default(),
         theme_file: ThemeFile::default(),
         active_theme_stem: "svalbard".to_string(),
+        dark_theme_name: "svalbard".to_string(),
+        light_theme_name: "svalbard".to_string(),
+        theme_mode: nokkvi_data::types::player_settings::ThemeMode::default(),
         hotkey_config: HotkeyConfig::default(),
         tab_numbers: None,
-        is_light_mode: false,
         rounded_mode: nokkvi_data::types::player_settings::RoundedMode::default(),
         opacity_gradient: false,
         dynamic_accent: false,
@@ -220,11 +222,11 @@ fn midword_tab_name_does_not_pull_in_the_tab() {
     // A tab-name match seeds a baseline for EVERY row in that tab, so a mid-word
     // hit is the costliest false positive in the scorer: "lay" inside "Playback"
     // used to return 88 rows.
-    // The Theme tab has four rows, two of which carry "heme" in their own label
-    // ("Theme Mode", "Browse Themes…"). The other two may only appear if the
-    // mid-word hit on the tab name "Theme" seeded them.
+    // The Theme tab has five rows, three of which carry "heme" in their own
+    // label ("Theme Mode", "Dark Theme", "Light Theme"). The other two may
+    // only appear if the mid-word hit on the tab name "Theme" seeded them.
     let heme = search("heme");
-    for own_label in ["Theme Mode", "Browse Themes…"] {
+    for own_label in ["Theme Mode", "Dark Theme", "Light Theme"] {
         assert!(heme.iter().any(|l| l == own_label), "got {heme:?}");
     }
     for seeded_only in ["Rounded Corners", "Opacity Gradient"] {
@@ -253,7 +255,7 @@ fn synonyms_reach_rows_whose_text_lacks_the_word() {
         ("listenbrainz", "Scrobble Radio"),
         ("phosphor", "Icon Set"),
         ("oscilloscope", "Line Thickness"),
-        ("palette", "Browse Themes…"),
+        ("palette", "Dark Theme"),
         ("shortcut", "Play / Pause"),
         ("transcode", "Stream Format"),
         ("bandwidth", "Max Bitrate"),
