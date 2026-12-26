@@ -445,7 +445,24 @@ fn theater_and_the_layout_editor_have_no_line() {
     let _look = LineLook::set();
     for spec in ["", OWNER_WIDE] {
         let mut app = line_app(View::Queue, spec);
+        // While the Theater enter reveal animation is still in flight, the home
+        // layout stays drawn beneath the DissolveLuma overlay and keeps One Strip.
         app.theater.active = true;
+        app.theater.reveal = Some(crate::state::Reveal {
+            kind: crate::state::RevealKind::Enter,
+            since: None,
+            rect: None,
+            from: 0.0,
+            elapsed_s: 0.0,
+        });
+        let _ = app.settle_pane_layout();
+        expect_line(
+            &app,
+            NavLine::Shared(View::Queue),
+            "during Theater enter reveal",
+        );
+
+        app.theater.reveal = None;
         let _ = app.settle_pane_layout();
         assert_eq!(app.nav_line(), NavLine::TwoStrips);
         app.theater.active = false;

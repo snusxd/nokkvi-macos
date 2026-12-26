@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- One Strip no longer flashes back to two strips during the Theater Mode enter transition.
+
 ## v0.36.1-macos.5 — 2026-12-25
 
 ### Added

@@ -189,7 +189,7 @@ impl Nokkvi {
     /// What the top navigation is drawn as right now.
     pub(crate) fn nav_line(&self) -> NavLine {
         if self.screen != crate::Screen::Home
-            || self.theater.active
+            || (self.theater.active && self.theater.reveal.is_none())
             || self.layout.editing
             || !self.one_strip_set()
         {
