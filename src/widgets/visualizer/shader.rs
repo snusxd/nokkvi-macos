@@ -376,6 +376,12 @@ pub(crate) struct VisualizerPrimitive {
     pub state: VisualizerState,
     /// Whether perspective lean is active (triggers MSAA render path)
     pub has_perspective: bool,
+    /// What the finished scene is multiplied by, once, before the trails and
+    /// the display. `global_opacity` dims each coat (fill, stroke, a 3D bar's
+    /// faces) on its own, and coats that lie over each other add up past it;
+    /// this holds the whole picture to one share, for a visualizer behind
+    /// text. 1.0 = as drawn.
+    pub scene_strength: f32,
     /// Whether bloom post-processing is active (routes through the render()
     /// offscreen path so the scene can be blurred + additively composited)
     pub bloom_enabled: bool,
@@ -487,6 +493,9 @@ pub(crate) struct ShaderParams {
     pub gradient_orientation: u32,
     /// Overall visualizer opacity (0.0 = invisible, 1.0 = fully opaque)
     pub global_opacity: f32,
+    /// The share of itself the finished scene is drawn at
+    /// ([`VisualizerPrimitive::scene_strength`]).
+    pub scene_strength: f32,
     /// Lines mode: outline thickness in pixels (0.0 = disabled)
     pub lines_outline_thickness: f32,
     /// Lines mode: outline opacity (0.0 = invisible, 1.0 = fully opaque)
@@ -540,6 +549,9 @@ pub(crate) struct ShaderParams {
     /// water may hang down to below the widget (`Visualizer::spill_floor`).
     /// `None` keeps the water inside the band.
     pub spill_floor: Option<f32>,
+    /// How many times its laid-out size the canvas is drawn
+    /// (`Visualizer::drawn_at`).
+    pub drawn_scale: f32,
 }
 
 impl VisualizerPrimitive {
@@ -739,6 +751,7 @@ impl VisualizerPrimitive {
             bloom_enabled,
             bloom_intensity,
             bloom_blur_iterations,
+            scene_strength: params.scene_strength,
             bloom_threshold,
             beat_reactivity: params.beat_reactivity,
             trails_enabled,
@@ -800,8 +813,8 @@ pub(crate) struct VisualizerPipeline {
     pub(super) blit_bind_group_layout: wgpu::BindGroupLayout,
     pub(super) sampler: wgpu::Sampler,
     pub(super) msaa_size: (u32, u32),
-    /// When a scene was last prepared: targets left undrawn are released
-    /// ([`Self::trim`]).
+    /// When a scene was last prepared: the pipeline's `trim` releases the
+    /// targets left undrawn ([`targets_idle`]).
     pub(super) last_prepared: Option<Instant>,
     /// The last prepared primitive's band within its canvas (`prepare`).
     pub(super) band: BandLayout,
@@ -838,6 +851,9 @@ pub(crate) struct VisualizerPipeline {
     /// In-place fade pass (trail *= decay via a Zero/Constant blend; the
     /// decay is the per-frame blend constant). Reuses the blit bind group.
     pub(super) trail_fade_pipeline: wgpu::RenderPipeline,
+    /// The same multiply over the scene itself (`dim_scene`), in the
+    /// surface's format. It binds nothing: the scene is its target.
+    pub(super) scene_dim_pipeline: wgpu::RenderPipeline,
     /// In-place max-blend pass (trail = max(scene, faded trail)) so bright
     /// motion leaves a fading ghost without saturating. Samples resolve.
     pub(super) trail_max_pipeline: wgpu::RenderPipeline,
@@ -999,14 +1015,55 @@ unsafe impl bytemuck::Zeroable for Uniforms {}
 impl VisualizerPrimitive {
     /// Whether the scene draws into the offscreen targets (`render`) rather
     /// than straight into iced's pass (`draw`): perspective/3D (MSAA), bloom,
-    /// trails, echo, CRT and the Reflection all sample or accumulate it.
+    /// trails, echo, CRT and the Reflection all sample or accumulate it, and
+    /// a dimmed scene is finished before it is dimmed.
     fn draws_offscreen(&self) -> bool {
         self.has_perspective
+            || self.dims_scene()
             || self.bloom_enabled
             || self.trails_enabled
             || self.echo_enabled
             || self.crt_enabled
             || self.reflection
+    }
+
+    fn dims_scene(&self) -> bool {
+        self.scene_strength < 1.0
+    }
+
+    /// Multiply the finished scene in `view` by [`Self::scene_strength`]. It
+    /// is premultiplied, so all four channels take the same share.
+    fn dim_scene(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        pipeline: &VisualizerPipeline,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("visualizer scene dim pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let share = f64::from(self.scene_strength.clamp(0.0, 1.0));
+        pass.set_blend_constant(wgpu::Color {
+            r: share,
+            g: share,
+            b: share,
+            a: share,
+        });
+        pass.set_pipeline(&pipeline.scene_dim_pipeline);
+        pass.draw(0..3, 0..1);
     }
 
     /// The fullscreen backdrop drawn behind the bars / line / ring: the Scope
@@ -2037,6 +2094,15 @@ impl VisualizerPrimitive {
             );
         }
 
+        if self.dims_scene() {
+            self.dim_scene(encoder, resolve_view, pipeline);
+            if self.echo_enabled
+                && let Some((_, ring_only_view)) = &pipeline.ring_only_texture
+            {
+                self.dim_scene(encoder, ring_only_view, pipeline);
+            }
+        }
+
         // Bloom blur passes (BP1: resolve -> bloom_a with bright/H, BP2: bloom_a
         // -> bloom_b with V). The match result is Copy (all refs), so the same
         // handles drive the additive composite after the scene blit below.
@@ -2544,9 +2610,12 @@ impl<Message> shader::Program<Message> for ShaderVisualizer {
         // Convert thickness ratios to pixels and create adjusted params
         let mut adjusted_params = self.params.clone();
         // Sized off the band, not the canvas the Horizon's headroom adds to.
-        adjusted_params.headroom = self.params.headroom.clamp(0.0, bounds.height);
+        // `prepare` gets the drawn bounds, so both are in drawn px.
+        let scale = self.params.drawn_scale;
+        let height = bounds.height * scale;
+        adjusted_params.headroom = (self.params.headroom * scale).clamp(0.0, height);
         adjusted_params.line_thickness =
-            self.params.line_thickness * (bounds.height - adjusted_params.headroom);
+            self.params.line_thickness * (height - adjusted_params.headroom);
         // peak_thickness is a ratio (e.g., 0.66 = 66% of bar_width).
         // The WGSL shader multiplies by bar_width to get pixel height,
         // so we pass the ratio through directly (no bounds.height scaling).

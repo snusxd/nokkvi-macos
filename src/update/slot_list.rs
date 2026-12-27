@@ -6,10 +6,22 @@ use tracing::debug;
 
 use crate::{
     Nokkvi, View,
-    app_message::{Message, RouletteMessage, SlotListMessage},
-    update::modals::ActiveModal,
+    app_message::{EditorMessage, Message, RouletteMessage, SlotListMessage},
+    update::{editor::EditorTarget, list_target::ListTarget, modals::ActiveModal},
     views,
 };
+
+/// `message` with `generation` once a scrollbar drag has rested: the timer of
+/// an earlier move no longer matches the list's scroll and does nothing.
+pub(super) fn seek_settled_after(
+    generation: u64,
+    message: impl FnOnce(u64) -> SlotListMessage + Send + 'static,
+) -> Task<Message> {
+    Task::perform(
+        async { tokio::time::sleep(std::time::Duration::from_millis(150)).await },
+        move |()| Message::SlotList(message(generation)),
+    )
+}
 
 impl Nokkvi {
     /// Top-level slot list message dispatcher
@@ -25,7 +37,9 @@ impl Nokkvi {
             | SlotListMessage::ActivateCenter
             | SlotListMessage::ActivateCenterShuffled
             | SlotListMessage::ToggleSortOrder => true,
-            SlotListMessage::ScrollbarFadeComplete(..) | SlotListMessage::SeekSettled(..) => false,
+            SlotListMessage::ScrollbarFadeComplete(..)
+            | SlotListMessage::SeekSettled(..)
+            | SlotListMessage::ListRests(..) => false,
         };
         if is_key && let Some(modal) = self.top_modal() {
             return self.handle_modal_list_key(modal, msg);
@@ -70,6 +84,10 @@ impl Nokkvi {
                 self.handle_scrollbar_fade_complete(view, gen_id)
             }
             SlotListMessage::SeekSettled(view, gen_id) => self.handle_seek_settled(view, gen_id),
+            SlotListMessage::ListRests(view, gen_id) => {
+                self.list_rests(view, gen_id);
+                Task::none()
+            }
         }
     }
 
@@ -215,14 +233,7 @@ impl Nokkvi {
         let gen_id = self
             .view_page(view)
             .map_or(0, |p| p.common().slot_list.scroll_generation_id);
-
-        Task::perform(
-            async move {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                gen_id
-            },
-            move |id| Message::SlotList(SlotListMessage::SeekSettled(view, id)),
-        )
+        seek_settled_after(gen_id, move |id| SlotListMessage::SeekSettled(view, id))
     }
 
     fn handle_scrollbar_fade_complete(&mut self, view: View, gen_id: u64) -> Task<Message> {
@@ -256,7 +267,10 @@ impl Nokkvi {
         // through `EditorMessage::SlotList` and never arms a seek timer —
         // both no-op.
         match view {
-            View::Queue => self.load_queue_viewport_artwork(),
+            View::Queue => {
+                self.queue_page.common.slot_list.seek_settled();
+                self.load_queue_viewport_artwork()
+            }
             View::Settings | View::PlaylistEditor => Task::none(),
             View::Harbour => {
                 // Same crisp single-cover + 300px collage warm the keyboard /
@@ -318,6 +332,29 @@ impl Nokkvi {
         }
     }
 
+    /// A step key for the list the keyboard steers: the focused browser tab's
+    /// (Similar's too), else the view's. The playlist editor has no page and
+    /// its slots never took these keys, since the wheel moves their cursor; it
+    /// leaves a list's where it is, so there the keys do, unless a name is
+    /// being typed: Tab and the arrows come out of a text field, and only the
+    /// widgets know which has the caret.
+    fn step_steered_list(&self, down: bool) -> Task<Message> {
+        if self.current_target_view() == Some(View::PlaylistEditor) {
+            let list = EditorTarget::common(self).and_then(|common| common.slot_list.list());
+            return list.map_or_else(Task::none, |_| {
+                crate::widgets::focused_widget_id()
+                    .map(move |field| Message::Editor(EditorMessage::StepKey { down, field }))
+            });
+        }
+        let step = if down {
+            crate::widgets::SlotListPageMessage::NavigateDown
+        } else {
+            crate::widgets::SlotListPageMessage::NavigateUp
+        };
+        self.current_view_page()
+            .map_or_else(Task::none, |p| Task::done(p.slot_list_message(step)))
+    }
+
     fn handle_slot_list_navigate_up(&self) -> Task<Message> {
         debug!(
             " [SLOT_LIST] SlotListNavigateUp triggered on {:?}",
@@ -330,11 +367,7 @@ impl Nokkvi {
         if self.current_target_view() == Some(View::Settings) {
             return Task::done(Message::Settings(views::SettingsMessage::SlotListUp));
         }
-        // Dispatch through the pane-aware accessor so the focused browser tab
-        // (incl. Similar) receives the nav, not the host pane.
-        self.current_view_page().map_or_else(Task::none, |p| {
-            Task::done(p.slot_list_message(crate::widgets::SlotListPageMessage::NavigateUp))
-        })
+        self.step_steered_list(false)
     }
 
     pub(crate) fn handle_slot_list_navigate_down(&mut self) -> Task<Message> {
@@ -370,9 +403,7 @@ impl Nokkvi {
         let nav_task = if target_view == Some(View::Settings) {
             Task::done(Message::Settings(views::SettingsMessage::SlotListDown))
         } else {
-            self.current_view_page().map_or_else(Task::none, |p| {
-                Task::done(p.slot_list_message(crate::widgets::SlotListPageMessage::NavigateDown))
-            })
+            self.step_steered_list(true)
         };
         Task::batch([unfocus_task, nav_task])
     }

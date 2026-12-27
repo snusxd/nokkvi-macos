@@ -13,7 +13,7 @@ use crate::{
     services::queue::QueueManager,
     types::{
         NextTrackResetEffect,
-        queue_sort_mode::QueueSortFields,
+        queue_sort_mode::{AlbumPlace, QueueSortFields},
         song::{Song, SongCover},
         stream_quality::{SharedStreamQuality, StreamQuality},
     },
@@ -37,6 +37,13 @@ pub struct QueueSongUIViewData {
     pub artist_id: String,
     pub album: String,
     pub album_id: String,
+    /// The album's artist, when the server names one: what an album header
+    /// says, since a track's own `artist` may add guests.
+    pub album_artist: Option<String>,
+    /// The song's disc in its album.
+    pub disc: Option<u32>,
+    /// The song's number on that disc (`track_number` is its queue position).
+    pub track: Option<u32>,
     /// The `mf-<id>` key of the art in the song's own file
     /// ([`SongCover::own_cover`]); `None` when it has none. Not persisted.
     pub own_cover: Option<String>,
@@ -120,7 +127,7 @@ impl crate::utils::search::Searchable for QueueSongUIViewData {
 ///
 /// Shared by the live-queue projection ([`QueueService::transform_songs_from_pool`])
 /// and the playlist editor's buffer load
-/// ([`crate::backend::AppService::resolve_playlist_for_editor`]) so both produce
+/// ([`crate::backend::app_service::AppService::resolve_playlist_for_editor`]) so both produce
 /// identical rows. The caller supplies `entry_id`: the queue uses
 /// manager-assigned ids; the editor uses the row's buffer index. `autoplay`
 /// marks a queue row Autoplay added (false for the editor).
@@ -148,6 +155,9 @@ pub fn build_queue_song_ui_view_data(
         artist_id: song.artist_id.clone().unwrap_or_default(),
         album: song.album.clone(),
         album_id: song.album_id.clone().unwrap_or_default(),
+        album_artist: song.album_artist.clone(),
+        disc: song.disc,
+        track: song.track,
         own_cover: song.own_cover().map(str::to_string),
         artwork_url: artwork_url::build_song_artwork_url(song, server_url, subsonic_credential),
         updated_at: song.updated_at.clone(),
@@ -189,6 +199,10 @@ impl QueueSortFields for Song {
     fn sort_play_count(&self) -> u32 {
         self.play_count.unwrap_or(0)
     }
+    fn sort_album_place(&self) -> AlbumPlace {
+        let album_id = self.album_id.as_deref().unwrap_or_default();
+        AlbumPlace::new(album_id, self.disc, self.track)
+    }
 }
 
 impl QueueSortFields for QueueSongUIViewData {
@@ -212,6 +226,9 @@ impl QueueSortFields for QueueSongUIViewData {
     }
     fn sort_play_count(&self) -> u32 {
         self.play_count.unwrap_or(0)
+    }
+    fn sort_album_place(&self) -> AlbumPlace {
+        AlbumPlace::new(&self.album_id, self.disc, self.track)
     }
 }
 
@@ -430,12 +447,6 @@ impl QueueService {
         self.queue_manager.clone()
     }
 
-    /// Move a queue item from one position to another (drag-and-drop reorder).
-    /// Returns a [`NextTrackResetEffect`] obligation — see [`Self::add_songs`].
-    pub async fn move_item(&self, from: usize, to: usize) -> NextTrackResetEffect {
-        self.queue_manager.lock().await.move_item(from, to)
-    }
-
     /// Multi-row reorder addressed by per-row `entry_id`s. Drift-immune
     /// across the UI's optimistic-mutation window — see
     /// [`crate::services::queue::QueueManager::move_batch_by_entry_ids`]
@@ -464,8 +475,8 @@ impl QueueService {
     /// `entry_id`s, so right-click "Remove from queue" can target a single
     /// duplicate without taking the other with it.
     ///
-    /// The "drop every row matching this song_id" variant lives on the
-    /// inner [`QueueManager::remove_songs_by_ids`] primitive; no async
+    /// The "drop every row matching this song_id" variant survives only as
+    /// the test helper `QueueManager::remove_songs_by_ids`; no async
     /// wrapper is exposed because the UI layer never wants that contract.
     ///
     /// Returns a [`NextTrackResetEffect`] obligation — see [`Self::add_songs`].
@@ -751,9 +762,9 @@ mod tests {
     }
 
     /// When the playing song itself is moved, `current_index` follows it to
-    /// the new position, per `QueueManager::move_item`'s contract.
+    /// the new position.
     #[tokio::test(flavor = "current_thread")]
-    async fn move_item_keeps_the_rows_and_follows_the_playhead() {
+    async fn a_move_keeps_the_rows_and_follows_the_playhead() {
         let (service, _temp) = make_service();
         let _ = service
             .set_queue(make_songs(&["a", "b", "c", "d"]), Some(0))
@@ -761,10 +772,10 @@ mod tests {
         assert_eq!(service.rows().await.len(), 4);
         assert_eq!(service.current_index().await, Some(0));
 
-        // Move the playing song (at index 0) to the back. `move_item`
-        // computes `insert_at = to - 1` when moving forward, so the playing
-        // song lands at index 2 (in a 4-song queue, `to = 3` → `insert_at = 2`).
-        let _ = service.move_item(0, 3).await;
+        // Move the playing song (at index 0) above the last one.
+        let ids = service.queue_manager().lock().await.entry_ids();
+        let above_last = crate::types::queue::MoveBatchTarget::AboveEntry(ids[3]);
+        let _ = service.move_batch_by_entry_ids(&ids[..1], above_last).await;
 
         assert_eq!(service.rows().await.len(), 4, "a move keeps every row");
         assert_eq!(

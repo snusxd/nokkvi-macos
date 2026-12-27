@@ -19,16 +19,22 @@ use std::collections::{HashMap, HashSet};
 use iced::widget::image;
 use nokkvi_data::{
     backend::{albums::AlbumUIViewData, artists::ArtistUIViewData},
-    types::{ItemKind, discography::DiscographyGroup},
+    types::{
+        ItemKind,
+        discography::DiscographyGroup,
+        list_columns::{ArtistsListColumn, LibraryListColumn as _},
+        name_set::NameSet,
+    },
 };
 
-use super::expansion::ExpansionState;
+use super::{expansion::ExpansionState, list_menu::ListMenuMessage};
 use crate::{
     app_message::Message,
     widgets::{SlotListPageState, view_header::SortMode},
 };
 
 pub(crate) mod discography;
+mod list;
 mod update;
 mod view;
 
@@ -43,6 +49,8 @@ pub struct ArtistsPage {
     pub expansion: ExpansionState<DiscographyRow>,
     /// Per-column visibility toggles surfaced via the columns-cog dropdown.
     pub column_visibility: ArtistsColumnVisibility,
+    /// The columns of the view drawn as a list, which are its own.
+    pub list_columns: NameSet,
     /// Sort an expanded artist's albums into release-type sections (General →
     /// Group Artist Albums by Release Type). Off keeps the server's flat
     /// list. The root hands the setting in on every settings load
@@ -59,24 +67,30 @@ pub struct ArtistsPage {
 // Toggleable artists columns. The artist name is always shown; everything
 // else is user-toggleable through the columns-cog dropdown.
 //
-// All-on matches today's permanent layout (after the Plays-column commit) —
-// no surprise visual change on first launch. Select defaults off — opt-in
-// discovery affordance for multi-selection.
+// The shipped list is ~500 px wide beside its cover, where all of them cut the
+// names short: the album count and the heart are on, and Stars and Plays show
+// under their own sort (`auto_show_on_sort`). Select defaults off, an opt-in
+// for multi-selection.
 super::define_view_columns! {
     ArtistsColumn => ArtistsColumnVisibility {
         Select("Select"): select = false => set_artists_show_select @ artists_show_select,
-        Index("Index"): index = true => set_artists_show_index @ artists_show_index,
+        Index("Index"): index = false => set_artists_show_index @ artists_show_index,
         Thumbnail("Thumbnail"): thumbnail = true => set_artists_show_thumbnail @ artists_show_thumbnail,
-        Stars("Stars"): stars = true => set_artists_show_stars @ artists_show_stars,
+        Stars("Stars"): stars = false => set_artists_show_stars @ artists_show_stars,
         AlbumCount("Album Count"): albumcount = true => set_artists_show_albumcount @ artists_show_albumcount,
-        SongCount("Song Count"): songcount = true => set_artists_show_songcount @ artists_show_songcount,
-        Plays("Plays"): plays = true => set_artists_show_plays @ artists_show_plays,
+        SongCount("Song Count"): songcount = false => set_artists_show_songcount @ artists_show_songcount,
+        Plays("Plays"): plays = false => set_artists_show_plays @ artists_show_plays,
         Love("Love"): love = true => set_artists_show_love @ artists_show_love,
     }
 }
 
 /// View data passed from root (read-only, borrows from app state to avoid allocations)
 pub struct ArtistsViewData<'a> {
+    /// The columns its rows show now as a list, `None` while the view is in
+    /// slots (`Nokkvi::list_ticks`).
+    pub(crate) columns: Option<super::library_row::RowTicks>,
+    /// Those of the albums under an open artist (`Nokkvi::child_album_ticks`).
+    pub(crate) album_columns: super::library_row::RowTicks,
     pub artists: &'a [ArtistUIViewData],
     pub artist_art: &'a HashMap<String, image::Handle>,
     /// Album artwork cache, keyed by album_id. Used by nested child album
@@ -147,6 +161,9 @@ pub enum ArtistsMessage {
     SearchQueryChanged(String),
     SearchFocused(bool),
     ToggleColumnVisible(ArtistsColumn),
+    /// The layout button, or a pick in the list's menu: run at the root
+    /// (`Nokkvi::handle_list_menu`), the page never sees it.
+    List(ListMenuMessage<ArtistsListColumn>),
     /// Sort dropdown's "Roulette" entry was selected — intercepted at the
     /// root handler before the page's `update` runs.
     Roulette,
@@ -213,6 +230,7 @@ impl Default for ArtistsPage {
             ),
             expansion: ExpansionState::default(),
             column_visibility: ArtistsColumnVisibility::default(),
+            list_columns: ArtistsListColumn::starting(),
             group_by_release_type: true,
             collapsed_sections: HashSet::new(),
             server_order: Vec::new(),
@@ -281,7 +299,7 @@ impl ArtistsPage {
         };
         albums.sort_by_key(place);
         self.expansion.children =
-            discography::build_rows(albums, &artist_id, grouped, &self.collapsed_sections);
+            discography::build_rows(albums, &artist_id, grouped, &self.collapsed_sections).into();
         // Every child row moved: positions held by the selection, the focus
         // marker and (past the new end) the viewport no longer name them.
         self.common
@@ -368,23 +386,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn artists_column_visibility_default_all_on() {
+    fn artists_column_visibility_default_leaves_the_name_its_room() {
         let v = ArtistsColumnVisibility::default();
-        assert!(v.stars);
+        assert!(!v.stars);
         assert!(v.albumcount);
-        assert!(v.songcount);
-        assert!(v.plays);
+        assert!(!v.songcount);
+        assert!(!v.plays);
         assert!(v.love);
     }
 
     #[test]
     fn artists_column_visibility_get_set_round_trip() {
         let mut v = ArtistsColumnVisibility::default();
-        v.set(ArtistsColumn::Stars, false);
-        v.set(ArtistsColumn::Plays, false);
-        assert!(!v.get(ArtistsColumn::Stars));
-        assert!(v.get(ArtistsColumn::AlbumCount));
-        assert!(v.get(ArtistsColumn::SongCount));
+        v.set(ArtistsColumn::Stars, true);
+        v.set(ArtistsColumn::AlbumCount, false);
+        assert!(v.get(ArtistsColumn::Stars));
+        assert!(!v.get(ArtistsColumn::AlbumCount));
+        assert!(!v.get(ArtistsColumn::SongCount));
         assert!(!v.get(ArtistsColumn::Plays));
         assert!(v.get(ArtistsColumn::Love));
     }

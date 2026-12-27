@@ -14,7 +14,7 @@ use crate::{
             ArtworkColumnMode, ArtworkCover, ArtworkResolution, ArtworkStretchFit, BitPerfectMode,
             CoverBeatStrength, CoverPaneFit, EnterBehavior, LyricsAlignment, LyricsBackdropBlur,
             LyricsMode, LyricsOtherLines, LyricsWordHighlight, NavDisplayMode, NavLayout,
-            NormalizationLevel, RatingReminderTrigger, RoundedMode, SlotRowHeight,
+            NormalizationLevel, RatingReminderTrigger, RoundedMode, SkipLowRated, SlotRowHeight,
             SongChangeNotification, StreamFormat, StreamMaxBitrate, StripClickAction,
             TheaterControls, TrackArtwork, TrackInfoDisplay, VolumeNormalizationMode,
         },
@@ -26,6 +26,12 @@ use crate::{
         toml_views::TomlViewPreferences,
     },
 };
+
+/// The saved settings didn't read whole ([`SettingsManager::read_saved`]).
+struct Unread {
+    /// What the user is told: with nothing left of them, what that costs.
+    notice: Option<String>,
+}
 
 /// Manages user settings persistence with hybrid storage:
 ///
@@ -59,6 +65,9 @@ pub struct SettingsManager {
     /// The file the sections are written to: `None` is the app's
     /// config.toml; a test points it at a file of its own.
     toml_path: Option<std::path::PathBuf>,
+    /// What this launch couldn't load from config.toml, for the user
+    /// ([`Self::take_load_notice`]).
+    load_notice: Option<String>,
 }
 
 impl std::fmt::Debug for SettingsManager {
@@ -81,29 +90,51 @@ fn needs_migration(sections: &Result<crate::services::toml_settings_io::TomlSect
 
 impl SettingsManager {
     pub fn new(storage: StateStorage) -> Result<Self> {
+        Ok(Self::open(storage, None))
+    }
+
+    /// [`Self::new`] on the config.toml at `toml_path` (a test's own).
+    fn open(storage: StateStorage, toml_path: Option<std::path::PathBuf>) -> Self {
         // Phase 1: redb (always needed for volume, playlist IDs, etc.)
-        let redb_settings = Self::load_saved(&storage);
-        let mut redb_settings = redb_settings;
-        // Saved state from before the mini player was the bar's own style.
-        redb_settings.player.settle_player_bar_style();
+        let saved = Self::load_saved(&storage);
+        let first_run = saved.is_none();
         let mut manager = Self {
-            settings: redb_settings,
+            settings: saved.unwrap_or_default(),
             visualizer: crate::types::visualizer_config::VisualizerConfig::default(),
             storage,
             skip_toml_writes: false,
             loaded: parking_lot::Mutex::default(),
-            toml_path: None,
+            toml_path,
+            load_notice: None,
         };
 
         // Phase 2: config.toml, the source of truth for user-facing settings
         // (redb retains volume, playlist IDs and other runtime state). One file
         // read + one parse for all four sections (review #10).
-        let sections = manager.read_sections();
+        // With nothing in redb, the settings in effect are a new install's: a
+        // `[settings]` value that can't be read then means what leaving it out
+        // does, as whoever wrote the file has used nokkvi before.
+        let sections = if first_run {
+            manager.read_sections_over(TomlSettings::default())
+        } else {
+            manager.read_sections()
+        };
         if let Err(e) = &sections {
             tracing::warn!("Error reading config.toml: {e}");
         }
+        let unreadable = sections.as_ref().map_or(true, |read| {
+            read.malformed
+                .contains(&crate::services::toml_settings_io::TomlSection::Settings)
+        });
+        if first_run && unreadable {
+            apply_toml_settings_to_internal(&TomlSettings::default(), &mut manager.settings.player);
+        }
         let migrate = needs_migration(&sections);
         let sections = sections.unwrap_or_default();
+        // Neither file says nokkvi ran here before, so the visualizer is a new
+        // install's too, written out below like the rest of its look.
+        let new_visualizer = first_run && migrate && sections.visualizer.is_none();
+        manager.load_notice = sections.load_notice();
         tracing::debug!(
             "⚙️ [SETTINGS] TOML sections: [settings]={}, [hotkeys]={}, [views]={}",
             sections.settings.is_some(),
@@ -126,7 +157,11 @@ impl SettingsManager {
         if let Some(tv) = sections.views {
             manager.settings.views = tv.to_all_view_prefs().into();
         }
-        manager.visualizer = sections.visualizer.unwrap_or_default();
+        manager.visualizer = if new_visualizer {
+            crate::types::visualizer_config::VisualizerConfig::default()
+        } else {
+            sections.visualizer.unwrap_or_default()
+        };
 
         // Phase 3a: the `[hotkeys]` table still names a default that has moved
         // (every `verbose_config = "on"` file written before the move does).
@@ -144,28 +179,63 @@ impl SettingsManager {
         // Phase 3b: Migration — if config.toml had no [settings], export redb values
         if migrate {
             tracing::info!("No [settings] section in config.toml — migrating from redb");
-            if let Err(e) = manager.write_all_toml(false) {
+            if let Err(e) = manager.write_all_toml(new_visualizer) {
                 tracing::error!("Failed to migrate settings to config.toml: {e}");
             }
         }
 
         manager.note_loaded();
-        Ok(manager)
+        manager
     }
 
-    /// The settings redb holds, value by value when the blob doesn't read
-    /// whole: one written by a newer nokkvi can name a mode, a sort or a
-    /// hotkey this build lacks, and the volume and the default playlist are
-    /// stored nowhere else. The original is kept before what could be read
-    /// replaces it ([`unreadable`](crate::services::unreadable)).
-    fn load_saved(storage: &StateStorage) -> UserSettings {
+    /// What couldn't be loaded from config.toml, a sentence for the user.
+    /// Handed out once, to the login that stands.
+    pub fn take_load_notice(&mut self) -> Option<String> {
+        self.load_notice.take()
+    }
+
+    /// The settings redb holds ([`Self::read_saved`]). Of a blob that doesn't
+    /// read whole the original is kept before what could be read replaces it
+    /// ([`unreadable`](crate::services::unreadable)).
+    fn load_saved(storage: &StateStorage) -> Option<UserSettings> {
         use crate::services::{
             storage_keys::{USER_SETTINGS, USER_SETTINGS_UNREADABLE},
             unreadable,
         };
 
+        let (settings, unread) = Self::read_saved(storage)?;
+        if let Some(Unread { notice }) = unread {
+            let replaced = unreadable::set_aside(
+                storage,
+                &[(USER_SETTINGS, USER_SETTINGS_UNREADABLE)],
+                notice,
+            )
+            .and_then(|()| storage.save(USER_SETTINGS, &settings));
+            if let Err(e) = replaced {
+                tracing::warn!("Could not keep a copy of the unreadable settings: {e:#}");
+            }
+        }
+        Some(settings)
+    }
+
+    /// The settings redb holds, and what of them did not read. Value by value
+    /// when the blob doesn't read whole: one written by a newer nokkvi can name
+    /// a mode, a sort or a hotkey this build lacks, and the volume and the
+    /// default playlist are stored nowhere else. `None` when it holds none: a
+    /// first run, or a deleted app.redb. Every number comes clamped to its
+    /// setting's range, as config.toml's do: the load may find no `[settings]`
+    /// there to clamp them by. Only reads, for the first frame too
+    /// ([`startup_settings`]), which must show what the load then brings.
+    fn read_saved(storage: &StateStorage) -> Option<(UserSettings, Option<Unread>)> {
+        use crate::services::{storage_keys::USER_SETTINGS, unreadable};
+
         let whole = match storage.load::<UserSettings>(USER_SETTINGS) {
-            Ok(saved) => return saved.unwrap_or_default(),
+            Ok(saved) => {
+                return saved.map(|mut settings| {
+                    settings.player.validate();
+                    (settings, None)
+                });
+            }
             Err(e) => e,
         };
         tracing::warn!("The saved settings don't read whole, trying value by value: {whole:#}");
@@ -198,30 +268,38 @@ impl SettingsManager {
                     .to_owned(),
             ),
         };
-        let settings = read.unwrap_or_default();
-
-        let replaced = unreadable::set_aside(
-            storage,
-            &[(USER_SETTINGS, USER_SETTINGS_UNREADABLE)],
-            notice,
-        )
-        .and_then(|()| storage.save(USER_SETTINGS, &settings));
-        if let Err(e) = replaced {
-            tracing::warn!("Could not keep a copy of the unreadable settings: {e:#}");
+        // Whoever saved them has used nokkvi, so what is lost of their look
+        // means what leaving it out of config.toml does, not a new install's.
+        let look_lost = read.is_none() || rejected.iter().any(|path| path == "player");
+        let mut settings = read.unwrap_or_default();
+        if look_lost {
+            apply_toml_settings_to_internal(&TomlSettings::default(), &mut settings.player);
         }
-        settings
+        settings.player.validate();
+        Some((settings, Some(Unread { notice })))
     }
 
     /// Read config.toml over the settings now in effect.
     fn read_sections(&self) -> Result<crate::services::toml_settings_io::TomlSections> {
+        self.read_sections_over(TomlSettings::from_player_settings_with_existing(
+            &self.get_player_settings(),
+            None,
+        ))
+    }
+
+    /// [`Self::read_sections`] with `settings` for the `[settings]` values
+    /// that can't be read.
+    fn read_sections_over(
+        &self,
+        settings: TomlSettings,
+    ) -> Result<crate::services::toml_settings_io::TomlSections> {
         crate::services::toml_settings_io::read_all_toml_sections(
+            &self.toml_path()?,
             &crate::services::toml_settings_io::CurrentSections {
-                settings: TomlSettings::from_player_settings_with_existing(
-                    &self.get_player_settings(),
-                    None,
-                ),
+                settings,
                 hotkeys: self.settings.hotkeys.to_toml_map(true),
                 views: TomlViewPreferences::from_all_view_prefs(&self.get_view_preferences()),
+                visualizer: self.visualizer.clone(),
             },
         )
     }
@@ -238,6 +316,7 @@ impl SettingsManager {
             skip_toml_writes: true,
             loaded: parking_lot::Mutex::default(),
             toml_path: None,
+            load_notice: None,
         }
     }
 
@@ -259,6 +338,7 @@ impl SettingsManager {
             skip_toml_writes: true,
             loaded: parking_lot::Mutex::default(),
             toml_path: None,
+            load_notice: None,
         }
     }
 
@@ -290,6 +370,13 @@ impl SettingsManager {
         }
     }
 
+    /// Point the config.toml writes at `path`, for a test in another crate
+    /// that needs a file of its own (every test in a process shares one).
+    #[cfg(any(test, feature = "hermetic-test-dirs"))]
+    pub fn write_toml_to(&mut self, path: std::path::PathBuf) {
+        self.toml_path = Some(path);
+    }
+
     /// The four sections as memory holds them now.
     fn section_images(&self) -> SectionImages {
         SectionImages::of(
@@ -306,7 +393,7 @@ impl SettingsManager {
         *self.loaded.lock() = self.section_images();
     }
 
-    /// Write [settings] section to config.toml from current internal state.
+    /// Write `[settings]` section to config.toml from current internal state.
     fn write_settings_toml(&self) -> Result<()> {
         let ts = TomlSettings::from_player_settings(&self.get_player_settings());
         let mut loaded = self.loaded.lock();
@@ -319,7 +406,7 @@ impl SettingsManager {
         Ok(())
     }
 
-    /// Write [hotkeys] section to config.toml from current internal state.
+    /// Write `[hotkeys]` section to config.toml from current internal state.
     fn write_hotkeys_toml(&self) -> Result<()> {
         let mut loaded = self.loaded.lock();
         loaded.hotkeys = Some(write_toml_hotkeys(
@@ -331,7 +418,7 @@ impl SettingsManager {
         Ok(())
     }
 
-    /// Write [views] section to config.toml from current internal state.
+    /// Write `[views]` section to config.toml from current internal state.
     fn write_views_toml(&self) -> Result<()> {
         let tv = TomlViewPreferences::from_all_view_prefs(&self.get_view_preferences());
         let mut loaded = self.loaded.lock();
@@ -363,7 +450,7 @@ impl SettingsManager {
     }
 
     /// Restore Defaults on the Visualizer tab: every visualizer setting back
-    /// to its default, in memory and in config.toml. What nokkvi doesn't model
+    /// to what a new install has, in memory and in config.toml. What nokkvi doesn't model
     /// in `[visualizer]` (the old color palettes) and the comments stay.
     /// A write that fails changes nothing, memory included, so a reload
     /// can't put the old values back behind a reset the user saw land.
@@ -378,7 +465,7 @@ impl SettingsManager {
 
     /// Write `[settings]`, `[hotkeys]` and `[views]` at once, and
     /// `[visualizer]` too when `visualizer` (the startup migration leaves it
-    /// as the file has it). Under `Clean` a written `[visualizer]` loses its
+    /// as the file has it, unless this is a new install). Under `Clean` a written `[visualizer]` loses its
     /// comments.
     fn write_all_toml(&self, visualizer: bool) -> Result<()> {
         let ts = TomlSettings::from_player_settings(&self.get_player_settings());
@@ -855,6 +942,17 @@ impl SettingsManager {
         self.settings.player.autoplay_enabled
     }
 
+    pub fn set_skip_low_rated(&mut self, skip: SkipLowRated) -> Result<()> {
+        self.settings.player.skip_low_rated = skip;
+        self.save()
+    }
+
+    /// The Skip Low-Rated Songs cutoff Autoplay and Instant Mix filter by,
+    /// without projecting the whole live settings.
+    pub fn skip_low_rated(&self) -> SkipLowRated {
+        self.settings.player.skip_low_rated
+    }
+
     pub fn set_rewind_on_previous(&mut self, enabled: bool) -> Result<()> {
         self.settings.player.rewind_on_previous = enabled;
         self.save()
@@ -928,6 +1026,35 @@ impl SettingsManager {
         mode: crate::types::player_settings::ScrollbarVisibility,
     ) -> Result<()> {
         self.settings.player.scrollbar_visibility = mode;
+        self.save()
+    }
+
+    pub fn set_queue_layout(
+        &mut self,
+        layout: crate::types::player_settings::QueueLayout,
+    ) -> Result<()> {
+        self.settings.player.queue_layout = layout;
+        self.save()
+    }
+
+    pub fn set_list_row_height(
+        &mut self,
+        height: crate::types::player_settings::ListRowHeight,
+    ) -> Result<()> {
+        self.settings.player.list_row_height = height;
+        self.save()
+    }
+
+    pub fn set_list_spacing(
+        &mut self,
+        spacing: crate::types::player_settings::ListSpacing,
+    ) -> Result<()> {
+        self.settings.player.list_spacing = spacing;
+        self.save()
+    }
+
+    pub fn set_library_lists(&mut self, lists: crate::types::name_set::NameSet) -> Result<()> {
+        self.settings.player.library_lists = lists;
         self.save()
     }
 
@@ -1016,6 +1143,14 @@ impl SettingsManager {
         self.save()
     }
 
+    pub fn set_player_bar_style(
+        &mut self,
+        style: crate::types::player_settings::PlayerBarStyle,
+    ) -> Result<()> {
+        self.settings.player.player_bar_style = style;
+        self.save()
+    }
+
     pub fn set_player_bar_card_position(
         &mut self,
         position: crate::types::player_settings::CoverCardPosition,
@@ -1039,6 +1174,11 @@ impl SettingsManager {
         self.save()
     }
 
+    pub fn set_nav_view_button(&mut self, enabled: bool) -> Result<()> {
+        self.settings.player.nav_view_button = enabled;
+        self.save()
+    }
+
     pub fn set_nav_menu_at_end(&mut self, at_end: bool) -> Result<()> {
         self.settings.player.nav_menu_at_end = at_end;
         self.save()
@@ -1056,14 +1196,6 @@ impl SettingsManager {
 
     pub fn set_mini_player_show_artwork(&mut self, enabled: bool) -> Result<()> {
         self.settings.player.mini_player_show_artwork = enabled;
-        self.save()
-    }
-
-    pub fn set_player_bar_style(
-        &mut self,
-        style: crate::types::player_settings::PlayerBarStyle,
-    ) -> Result<()> {
-        self.settings.player.player_bar_style = style;
         self.save()
     }
 
@@ -1760,7 +1892,7 @@ impl SettingsManager {
         self.save_with_views()
     }
 
-    /// Save redb + [views] section in config.toml.
+    /// Save redb + `[views]` section in config.toml.
     fn save_with_views(&self) -> Result<()> {
         self.storage
             .save(crate::services::storage_keys::USER_SETTINGS, &self.settings)?;
@@ -1800,7 +1932,7 @@ impl SettingsManager {
         self.save_with_hotkeys()
     }
 
-    /// Save redb + [hotkeys] section in config.toml.
+    /// Save redb + `[hotkeys]` section in config.toml.
     fn save_with_hotkeys(&self) -> Result<()> {
         self.storage
             .save(crate::services::storage_keys::USER_SETTINGS, &self.settings)?;
@@ -1839,6 +1971,83 @@ impl SettingsManager {
 // Helpers
 // =============================================================================
 
+/// The settings a launch knows before any session, which the UI draws its
+/// first frames and the login screen with: those the settings load will bring
+/// ([`SettingsManager::open`]), so nothing jumps when it does.
+///
+/// config.toml's `[settings]` says it all when it reads whole. Where it doesn't
+/// (no section, a value that can't be read), what app.redb saved stands, and
+/// only with nothing there either is this a new install. app.redb is opened for
+/// that alone, and closed again: redb locks the file, and the run's own handle
+/// comes later (`credentials::open_session_storage`).
+pub fn startup_settings() -> crate::types::player_settings::LivePlayerSettings {
+    let paths = crate::utils::paths::get_config_path()
+        .and_then(|config| Ok((config, crate::utils::paths::get_app_db_path()?)));
+    match paths {
+        Ok((config, db)) => startup_settings_at(&config, &db),
+        Err(_) => startup_live_settings(None),
+    }
+}
+
+/// [`startup_settings`] from the files at `config_path` and `db_path`.
+fn startup_settings_at(
+    config_path: &std::path::Path,
+    db_path: &std::path::Path,
+) -> crate::types::player_settings::LivePlayerSettings {
+    use crate::services::toml_settings_io::read_toml_settings_over;
+
+    let absent = TomlSettings::default();
+    if let Ok(Some((settings, rejected))) = read_toml_settings_over(config_path, &absent)
+        && rejected.is_empty()
+    {
+        return startup_live_settings(Some(&settings));
+    }
+    let saved = saved_at(db_path);
+    let current = saved.as_ref().unwrap_or(&absent);
+    match read_toml_settings_over(config_path, current) {
+        Ok(Some((settings, _))) => startup_live_settings(Some(&settings)),
+        Ok(None) => startup_live_settings(saved.as_ref()),
+        Err(_) => startup_live_settings(Some(current)),
+    }
+}
+
+/// The settings saved in the app.redb at `db_path`, without making one.
+fn saved_at(db_path: &std::path::Path) -> Option<TomlSettings> {
+    if !db_path.exists() {
+        return None;
+    }
+    let storage = StateStorage::new(db_path.to_path_buf())
+        .inspect_err(|e| {
+            tracing::warn!("Could not open the saved settings for the first frame: {e:#}");
+        })
+        .ok()?;
+    let (saved, _) = SettingsManager::read_saved(&storage)?;
+    Some(TomlSettings::from_player_settings_with_existing(
+        &crate::services::settings_tables::live_from_persisted(
+            &saved.player,
+            &crate::types::visualizer_config::VisualizerConfig::default(),
+        ),
+        None,
+    ))
+}
+
+/// config.toml's `[settings]` (`config`) over what a fresh install has, clamped
+/// as a load clamps them; a fresh install's own with `None`. The visualizer is
+/// what no `[visualizer]` means: the file's own comes with the settings load.
+pub fn startup_live_settings(
+    config: Option<&TomlSettings>,
+) -> crate::types::player_settings::LivePlayerSettings {
+    let Some(ts) = config else {
+        return crate::services::settings_tables::shipped_live_settings();
+    };
+    let mut p = crate::types::settings::PersistedPlayerSettings::default();
+    apply_toml_settings_to_internal(ts, &mut p);
+    crate::services::settings_tables::live_from_persisted(
+        &p,
+        &crate::types::visualizer_config::VisualizerConfig::default(),
+    )
+}
+
 /// Apply TOML settings values onto the redb-backed
 /// `PersistedPlayerSettings` struct.
 ///
@@ -1850,23 +2059,6 @@ impl SettingsManager {
 /// consolidated `apply_toml_columns_tab` covers every column-toggle bool —
 /// including `queue_show_genre` and `songs_show_genre` that the pre-macro
 /// hand-written body silently dropped.
-/// The settings a launch knows before any session: config.toml's
-/// `[settings]` (`config`, when it read) over what a fresh install has,
-/// clamped as a load clamps them. The UI draws its first frames, and the login
-/// screen, with the look these name; redb's copy waits for the login.
-pub fn startup_live_settings(
-    config: Option<&TomlSettings>,
-) -> crate::types::player_settings::LivePlayerSettings {
-    let mut p = crate::types::settings::PersistedPlayerSettings::default();
-    if let Some(ts) = config {
-        apply_toml_settings_to_internal(ts, &mut p);
-    }
-    crate::services::settings_tables::live_from_persisted(
-        &p,
-        &crate::types::visualizer_config::VisualizerConfig::default(),
-    )
-}
-
 fn apply_toml_settings_to_internal(
     ts: &TomlSettings,
     p: &mut crate::types::settings::PersistedPlayerSettings,
@@ -1910,6 +2102,15 @@ pub trait ColumnPersist: Copy + Send + 'static {
     fn apply_to_settings(self, sm: &mut SettingsManager, value: bool) -> Result<()>;
 }
 
+/// A tick in a view's list. The set it changes is the store's, so the Queue's
+/// first one copies what the store says Slots shows.
+impl<C: crate::types::list_columns::ListColumn> ColumnPersist for C {
+    fn apply_to_settings(self, sm: &mut SettingsManager, value: bool) -> Result<()> {
+        self.tick_in(&mut sm.settings.player, value);
+        sm.save()
+    }
+}
+
 // =============================================================================
 // Sentinel round-trip tests (Group G Phase 2 — PersistedPlayerSettings TOML compat)
 // =============================================================================
@@ -1951,6 +2152,11 @@ mod sentinel_roundtrip_tests {
         let path = tmp.path().join("test_settings.redb");
         let storage = StateStorage::new(path).expect("StateStorage::new");
         (SettingsManager::for_test_with_player(storage, player), tmp)
+    }
+
+    /// A list's set of columns that no longer follows Slots.
+    fn own_columns(names: &[&str]) -> crate::types::name_set::NameSet {
+        crate::types::name_set::NameSet(names.iter().map(ToString::to_string).collect())
     }
 
     /// The sentinel's Parametric band list.
@@ -2015,10 +2221,23 @@ mod sentinel_roundtrip_tests {
             track_info_display: TrackInfoDisplay::TopBar, // default Player Bar Above
             slot_row_height: SlotRowHeight::Spacious, // default Default
             opacity_gradient: false,               // default true
-            dynamic_accent: true,                  // default false
-            dynamic_visualizer: true,              // default false
+            dynamic_accent: false,                 // default true
+            dynamic_visualizer: false,             // default true
             slot_text_links: true,                 // default false
             scrollbar_visibility: crate::types::player_settings::ScrollbarVisibility::Hidden, // default Always
+            queue_layout: crate::types::player_settings::QueueLayout::Albums, // default Slots
+            list_row_height: crate::types::player_settings::ListRowHeight::OneLine, // default Two Lines
+            list_spacing: crate::types::player_settings::ListSpacing::Roomy,        // default Tight
+            library_lists: own_columns(&["songs", "radios"]),                       // default empty
+            queue_list_columns: crate::types::list_columns::QueueListColumns::Own(own_columns(&[
+                "stars", "artist",
+            ])), // default Same as Slots
+            songs_list_columns: own_columns(&["artist", "plays"]),
+            albums_list_columns: own_columns(&["songcount"]),
+            artists_list_columns: own_columns(&["stars", "albumcount"]),
+            genres_list_columns: own_columns(&["index"]),
+            playlists_list_columns: own_columns(&["updatedat"]),
+            similar_list_columns: own_columns(&["artist"]),
             icon_set: crate::types::player_settings::IconSet::Lucide, // default Phosphor
             font_size_px: 18,                                         // default 14
             font_weight: crate::types::player_settings::FontWeight::Bold, // default Regular
@@ -2038,6 +2257,7 @@ mod sentinel_roundtrip_tests {
             layout_rules: vec!["w<=900: Desk".to_string()], // default empty
             lock_pane_sizes: true,                  // default false
             nav_one_strip: false,                   // default true
+            nav_view_button: true,                  // default false
             nav_menu_at_end: true,                  // default false
 
             // Playback / crossfade
@@ -2068,6 +2288,7 @@ mod sentinel_roundtrip_tests {
             crossfade_bar_snap: true,                         // default false
             rewind_on_previous: true,                         // default false
             autoplay_enabled: true,                           // default false
+            skip_low_rated: SkipLowRated::ThreeStars,         // default OneStar
             stream_format: StreamFormat::Mp3,                 // default Original
             stream_max_bitrate: StreamMaxBitrate::Kbps320,    // default Kbps128
 
@@ -2325,6 +2546,9 @@ mod sentinel_roundtrip_tests {
             ui_ps2.number_keys_follow_tab_order
         );
         assert_eq!(ui_ps1.scrollbar_visibility, ui_ps2.scrollbar_visibility);
+        assert_eq!(ui_ps1.queue_layout, ui_ps2.queue_layout);
+        assert_eq!(ui_ps1.list_row_height, ui_ps2.list_row_height);
+        assert_eq!(ui_ps1.list_spacing, ui_ps2.list_spacing);
         assert_eq!(ui_ps1.icon_set, ui_ps2.icon_set);
 
         // Playback / crossfade
@@ -2359,6 +2583,7 @@ mod sentinel_roundtrip_tests {
         assert_eq!(ui_ps1.crossfade_bar_snap, ui_ps2.crossfade_bar_snap);
         assert!(ui_ps1.autoplay_enabled);
         assert_eq!(ui_ps1.autoplay_enabled, ui_ps2.autoplay_enabled);
+        assert_eq!(ui_ps1.skip_low_rated, ui_ps2.skip_low_rated);
 
         // Streaming quality: the sentinel's values reach the live settings
         // and survive config.toml.
@@ -3082,7 +3307,7 @@ name = "sentinel preset"
                 json["hotkeys"]["bindings"]["ToggleRandom"].clone();
         });
 
-        let loaded = SettingsManager::load_saved(&storage);
+        let loaded = SettingsManager::load_saved(&storage).expect("saved settings");
 
         let defaults = UserSettings::default();
         assert_eq!(loaded.player.volume, 0.31);
@@ -3114,7 +3339,7 @@ name = "sentinel preset"
     fn a_settings_blob_that_is_no_settings_is_kept_and_the_user_is_told() {
         let (storage, raw, _temp) = saved_settings_with(|json| *json = "gibberish".into());
 
-        let loaded = SettingsManager::load_saved(&storage);
+        let loaded = SettingsManager::load_saved(&storage).expect("saved settings");
 
         assert_eq!(loaded.player.volume, UserSettings::default().player.volume);
         assert_eq!(kept_settings(&storage), Some(raw));
@@ -3130,7 +3355,7 @@ name = "sentinel preset"
         save.retire();
 
         // A retired view reads and refuses to write, like a full disk.
-        let _ = SettingsManager::load_saved(&save);
+        let _ = SettingsManager::load_saved(&save).expect("saved settings");
 
         assert_eq!(
             storage
@@ -3144,7 +3369,13 @@ name = "sentinel preset"
     fn readable_settings_are_not_copied() {
         let (storage, _raw, _temp) = saved_settings_with(|_| {});
 
-        assert_eq!(SettingsManager::load_saved(&storage).player.volume, 0.31);
+        assert_eq!(
+            SettingsManager::load_saved(&storage)
+                .expect("saved settings")
+                .player
+                .volume,
+            0.31
+        );
 
         assert_eq!(kept_settings(&storage), None);
     }
@@ -3661,13 +3892,20 @@ q = 2
             "interface.artwork_column_width_pct",
             "interface.nav_tab_order",
             "interface.nav_hidden_items",
+            "interface.library_lists",
+            "interface.queue_list_columns",
+            "interface.songs_list_columns",
+            "interface.albums_list_columns",
+            "interface.artists_list_columns",
+            "interface.genres_list_columns",
+            "interface.playlists_list_columns",
+            "interface.similar_list_columns",
             "interface.player_bar_menu_modes",
             "interface.pane_layout",
             "interface.saved_layouts",
             "interface.layout_rules",
             "playback.visualization_mode",
             "playback.sound_effects_enabled",
-            "playback.sfx_volume",
             "playback.eq_enabled",
             "playback.eq_gains",
             "playback.custom_eq_presets",
@@ -3747,6 +3985,39 @@ q = 2
         assert_eq!(
             out.nav_hidden_items, src.nav_hidden_items,
             "nav_hidden_items residual"
+        );
+        assert_eq!(
+            out.library_lists, src.library_lists,
+            "library_lists residual"
+        );
+        // The *_list_columns (Interface).
+        assert_eq!(
+            out.queue_list_columns, src.queue_list_columns,
+            "queue_list_columns residual"
+        );
+        assert_eq!(
+            out.songs_list_columns, src.songs_list_columns,
+            "songs_list_columns residual"
+        );
+        assert_eq!(
+            out.albums_list_columns, src.albums_list_columns,
+            "albums_list_columns residual"
+        );
+        assert_eq!(
+            out.artists_list_columns, src.artists_list_columns,
+            "artists_list_columns residual"
+        );
+        assert_eq!(
+            out.genres_list_columns, src.genres_list_columns,
+            "genres_list_columns residual"
+        );
+        assert_eq!(
+            out.playlists_list_columns, src.playlists_list_columns,
+            "playlists_list_columns residual"
+        );
+        assert_eq!(
+            out.similar_list_columns, src.similar_list_columns,
+            "similar_list_columns residual"
         );
         // player_bar_menu_modes (Vec<String>, Interface).
         assert_eq!(
@@ -4458,12 +4729,546 @@ mod eq_setter_tests {
 #[cfg(test)]
 mod reload_tests {
     use super::SettingsManager;
-    use crate::services::{state_storage::StateStorage, toml_settings_io::TomlSections};
+    use crate::{
+        services::{state_storage::StateStorage, toml_settings_io::TomlSections},
+        types::{
+            player_settings::RoundedMode, settings::UserSettings, toml_settings::TomlSettings,
+        },
+    };
 
     fn manager() -> (SettingsManager, tempfile::TempDir) {
         let tmp = tempfile::tempdir().expect("tempdir");
         let storage = StateStorage::new(tmp.path().join("test_settings.redb")).expect("storage");
         (SettingsManager::for_test(storage), tmp)
+    }
+
+    /// The value a launch could not read is told once, and a file it could
+    /// read says nothing.
+    #[test]
+    fn a_launch_tells_once_which_values_it_could_not_read() {
+        for (radius, told) in [("\"big\"", true), ("0.4", false)] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().join("config.toml");
+            std::fs::write(
+                &path,
+                format!("[settings]\n\n[visualizer.scope]\nradius = {radius}\n"),
+            )
+            .expect("seed");
+            let storage = StateStorage::new(tmp.path().join("test.redb")).expect("storage");
+            let mut manager = SettingsManager::open(storage, Some(path));
+            let notice = manager.take_load_notice();
+            assert_eq!(notice.is_some(), told, "{radius}: {notice:?}");
+            assert!(notice.is_none_or(|text| text.contains("scope.radius")));
+            assert_eq!(manager.take_load_notice(), None, "once");
+        }
+    }
+
+    fn opened(redb: &std::path::Path, toml: &std::path::Path) -> SettingsManager {
+        let storage = StateStorage::new(redb.to_path_buf()).expect("storage");
+        SettingsManager::open(storage, Some(toml.to_path_buf()))
+    }
+
+    /// Restore Defaults gives an old user the bars a new install has, and they
+    /// hold through a restart.
+    #[test]
+    fn restore_defaults_gives_the_bars_a_new_install_has() {
+        use crate::types::visualizer_config::VisualizerConfig;
+
+        let _guard = crate::utils::paths::INTERNAL_WRITE_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (redb, path) = (tmp.path().join("a.redb"), tmp.path().join("config.toml"));
+        std::fs::write(
+            &path,
+            "[settings]\nlight_mode = true\n\n[visualizer]\nopacity = 0.4\n",
+        )
+        .expect("seed");
+        let mut mgr = opened(&redb, &path);
+        mgr.reset_visualizer().expect("reset");
+        assert_eq!(*mgr.visualizer(), VisualizerConfig::default());
+        drop(mgr);
+        assert_eq!(
+            *opened(&redb, &path).visualizer(),
+            VisualizerConfig::default()
+        );
+    }
+
+    /// Someone who used nokkvi before the look moved keeps theirs, whichever
+    /// of their two files is left and whatever in config.toml can't be read.
+    #[test]
+    fn whoever_used_nokkvi_before_keeps_the_look_they_had() {
+        let _guard = crate::utils::paths::INTERNAL_WRITE_TEST_LOCK.lock();
+        let look = |manager: &SettingsManager| {
+            let live = manager.get_player_settings();
+            (
+                live.pane_layout,
+                live.rounded_mode,
+                live.view_columns.queue_show_index,
+                live.library_lists,
+            )
+        };
+        let theirs = (
+            String::new(),
+            RoundedMode::On,
+            true,
+            crate::types::name_set::NameSet::default(),
+        );
+        for config in [
+            "[settings]\nlight_mode = true\n",
+            "config_format = 1\n\n[settings]\nlight_mode = true\n",
+            "[settings]\nrounded_mode = 3\npane_layout = 7\nqueue_show_index = \"x\"\n",
+            "[settings\nlight_mode = true\n",
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().join("config.toml");
+            std::fs::write(&path, config).expect("seed");
+            assert_eq!(
+                look(&opened(&tmp.path().join("a.redb"), &path)),
+                theirs,
+                "{config}"
+            );
+        }
+
+        // app.redb alone, from a nokkvi that had none of these settings.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let redb = tmp.path().join("a.redb");
+        {
+            let storage = StateStorage::new(redb.clone()).expect("storage");
+            let mut saved = serde_json::to_value(UserSettings::default()).expect("serialize");
+            let player = saved["player"].as_object_mut().expect("player");
+            for key in [
+                "pane_layout",
+                "rounded_mode",
+                "queue_show_index",
+                "library_lists",
+            ] {
+                assert!(player.remove(key).is_some(), "{key}");
+            }
+            storage
+                .save(crate::services::storage_keys::USER_SETTINGS, &saved)
+                .expect("save");
+        }
+        assert_eq!(
+            look(&opened(&redb, &tmp.path().join("config.toml"))),
+            theirs
+        );
+
+        // app.redb alone, and nothing of the look in it can be read.
+        for saved in [
+            serde_json::json!("not settings"),
+            serde_json::json!({ "player": 3 }),
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let redb = tmp.path().join("a.redb");
+            StateStorage::new(redb.clone())
+                .and_then(|to| to.save(crate::services::storage_keys::USER_SETTINGS, &saved))
+                .expect("save");
+            let manager = opened(&redb, &tmp.path().join("config.toml"));
+            assert_eq!(look(&manager), theirs, "{saved}");
+        }
+    }
+
+    /// The Queue's list columns through both files and a restart: they follow
+    /// Slots until a tick made in the list, which stores the whole set, an
+    /// empty one too.
+    #[test]
+    fn the_queues_list_columns_hold_through_a_restart() {
+        use super::ColumnPersist as _;
+        use crate::types::{
+            list_columns::{QueueListColumn, QueueListColumns},
+            name_set::Named as _,
+        };
+
+        let _guard = crate::utils::paths::INTERNAL_WRITE_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (redb, path) = (tmp.path().join("a.redb"), tmp.path().join("config.toml"));
+        std::fs::write(&path, "[settings]\nqueue_show_plays = true\n").expect("seed");
+        let shown = |mgr: &SettingsManager| {
+            let live = mgr.get_player_settings();
+            QueueListColumn::ALL
+                .iter()
+                .copied()
+                .filter(|&column| {
+                    live.queue_list_columns
+                        .shows(column, |each| each.in_slots(&live.view_columns))
+                })
+                .map(QueueListColumn::key)
+                .collect::<Vec<_>>()
+        };
+        let line = || {
+            std::fs::read_to_string(&path)
+                .expect("read")
+                .lines()
+                .find(|line| line.starts_with("queue_list_columns"))
+                .map(str::to_string)
+        };
+
+        let mut mgr = opened(&redb, &path);
+        let slots = [
+            "index",
+            "thumbnail",
+            "stars",
+            "artist",
+            "album",
+            "duration",
+            "love",
+        ];
+        assert_eq!(shown(&mgr), [&slots[..], &["plays"]].concat());
+        // A tick in Slots: the list follows it, and says so nowhere.
+        mgr.set_queue_show_plays(false).expect("save");
+        assert_eq!(shown(&mgr), slots);
+        assert_eq!(line(), None);
+
+        // The first tick in the list stores the set as it stands, artist off.
+        QueueListColumn::Artist
+            .apply_to_settings(&mut mgr, false)
+            .expect("save");
+        mgr.set_queue_show_plays(true).expect("save");
+        drop(mgr);
+        let mut mgr = opened(&redb, &path);
+        let own: Vec<_> = slots.into_iter().filter(|name| *name != "artist").collect();
+        assert_eq!(shown(&mgr), own);
+        assert!(mgr.get_player_settings().view_columns.queue_show_plays);
+
+        // Every tick off is a choice of its own, never "nothing chosen yet".
+        for &column in QueueListColumn::ALL {
+            column.apply_to_settings(&mut mgr, false).expect("save");
+        }
+        drop(mgr);
+        assert_eq!(line().as_deref(), Some("queue_list_columns = []"));
+        let mut mgr = opened(&redb, &path);
+        assert!(shown(&mgr).is_empty());
+
+        // Verbose writes a set left alone by its word, and reads it back so.
+        mgr.settings.player.queue_list_columns = QueueListColumns::SameAsSlots;
+        mgr.set_verbose_config(crate::types::player_settings::VerboseConfig::On)
+            .expect("save");
+        mgr.write_all_toml_public().expect("write");
+        assert_eq!(
+            line().as_deref(),
+            Some("queue_list_columns = \"same_as_slots\"")
+        );
+        drop(mgr);
+        assert_eq!(
+            opened(&redb, &path)
+                .get_player_settings()
+                .queue_list_columns,
+            QueueListColumns::SameAsSlots
+        );
+    }
+
+    /// Each view's list has a set of its own: a tick made there is stored under
+    /// the view's own key, holds through a restart, and changes neither what its
+    /// Slots shows nor any other list. A library view's list starts with its own
+    /// set and not with what Slots shows, which here is everything.
+    #[test]
+    fn a_tick_in_one_views_list_is_that_lists_alone() {
+        use super::ColumnPersist as _;
+        use crate::types::{
+            list_columns::{
+                AlbumsListColumn, ArtistsListColumn, GenresListColumn, LibraryListColumn,
+                ListColumn, PlaylistsListColumn, QueueListColumn, SimilarListColumn,
+                SongsListColumn,
+            },
+            name_set::Named as _,
+        };
+
+        /// Every list's set, by its key.
+        fn sets(mgr: &SettingsManager) -> std::collections::BTreeMap<String, serde_json::Value> {
+            let player = serde_json::to_value(&mgr.settings.player).expect("serialize");
+            let player = player.as_object().expect("a map").clone();
+            player
+                .into_iter()
+                .filter(|(key, _)| key.ends_with("_list_columns"))
+                .collect()
+        }
+
+        /// Untick Thumbnail or, off from the start in Genres, tick it.
+        fn flip<C: ListColumn>(starts_with: &[&str]) {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let (redb, path) = (tmp.path().join("a.redb"), tmp.path().join("config.toml"));
+            let flags = serde_json::to_value(crate::types::view_columns::ViewColumns::default());
+            let flags = flags.expect("serialize");
+            let flags = flags.as_object().expect("flat flags").keys();
+            let slots: String = flags.map(|flag| format!("{flag} = true\n")).collect();
+            std::fs::write(&path, format!("[settings]\n{slots}")).expect("seed");
+            let mut mgr = opened(&redb, &path);
+            let (before, slots) = (sets(&mgr), mgr.settings.player.view_columns.clone());
+            assert_eq!(before.len(), 7);
+
+            let column = *C::ALL
+                .iter()
+                .find(|column| column.key() == "thumbnail")
+                .expect("a thumbnail column");
+            let shown = !starts_with.contains(&"thumbnail");
+            let now: Vec<_> = C::ALL
+                .iter()
+                .map(|each| each.key())
+                .filter(|key| match *key {
+                    "thumbnail" => shown,
+                    key => starts_with.contains(&key),
+                })
+                .collect();
+            column.apply_to_settings(&mut mgr, shown).expect("save");
+            drop(mgr);
+
+            let mut mgr = opened(&redb, &path);
+            assert_eq!(sets(&mgr)[C::SETTING], serde_json::json!(now));
+            assert_eq!(mgr.settings.player.view_columns, slots, "{}", C::SETTING);
+            let changed = |mgr: &SettingsManager| -> Vec<String> {
+                sets(mgr)
+                    .into_iter()
+                    .filter(|(key, set)| before[key] != *set)
+                    .map(|(key, _)| key)
+                    .collect()
+            };
+            assert_eq!(changed(&mgr), [C::SETTING]);
+
+            // Back to what a library list starts with, through a restart.
+            if C::SETTING != QueueListColumn::SETTING {
+                column.apply_to_settings(&mut mgr, !shown).expect("save");
+                drop(mgr);
+                assert!(changed(&opened(&redb, &path)).is_empty());
+            }
+        }
+
+        fn flip_library<C: LibraryListColumn>() {
+            let starting = C::starting();
+            let names: Vec<&str> = starting.0.iter().map(String::as_str).collect();
+            flip::<C>(&names);
+        }
+
+        let _guard = crate::utils::paths::INTERNAL_WRITE_TEST_LOCK.lock();
+        let every: Vec<_> = QueueListColumn::ALL
+            .iter()
+            .map(|column| column.key())
+            .collect();
+        flip::<QueueListColumn>(&every);
+        flip_library::<SongsListColumn>();
+        flip_library::<AlbumsListColumn>();
+        flip_library::<ArtistsListColumn>();
+        flip_library::<GenresListColumn>();
+        flip_library::<PlaylistsListColumn>();
+        flip_library::<SimilarListColumn>();
+    }
+
+    /// Both of the Queue's list settings from an app.redb or a config.toml that
+    /// is older than they are, and One Line through a restart and back.
+    #[test]
+    fn an_older_store_opens_the_queue_as_it_was() {
+        use crate::types::{list_columns::QueueListColumns, player_settings::ListRowHeight};
+
+        let _guard = crate::utils::paths::INTERNAL_WRITE_TEST_LOCK.lock();
+        let look = |mgr: &SettingsManager| {
+            let live = mgr.get_player_settings();
+            (live.list_row_height, live.queue_list_columns)
+        };
+        let as_before = (ListRowHeight::TwoLines, QueueListColumns::SameAsSlots);
+        for (redb_too, config) in [
+            (true, None),
+            (false, Some("[settings]\nqueue_layout = \"albums\"\n")),
+            (true, Some("[settings]\nqueue_layout = \"albums\"\n")),
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let (redb, path) = (tmp.path().join("a.redb"), tmp.path().join("config.toml"));
+            if redb_too {
+                let mut saved = serde_json::to_value(UserSettings::default()).expect("serialize");
+                let player = saved["player"].as_object_mut().expect("player");
+                for key in ["list_row_height", "queue_list_columns"] {
+                    assert!(player.remove(key).is_some(), "{key}");
+                }
+                StateStorage::new(redb.clone())
+                    .and_then(|storage| {
+                        storage.save(crate::services::storage_keys::USER_SETTINGS, &saved)
+                    })
+                    .expect("save");
+            }
+            if let Some(config) = config {
+                std::fs::write(&path, config).expect("seed");
+            }
+            let mut mgr = opened(&redb, &path);
+            assert_eq!(look(&mgr), as_before, "{redb_too} {config:?}");
+
+            mgr.set_list_row_height(ListRowHeight::OneLine)
+                .expect("save");
+            drop(mgr);
+            let mut mgr = opened(&redb, &path);
+            assert_eq!(look(&mgr).0, ListRowHeight::OneLine);
+            mgr.set_list_row_height(ListRowHeight::TwoLines)
+                .expect("save");
+            drop(mgr);
+            assert_eq!(look(&opened(&redb, &path)), as_before);
+        }
+    }
+
+    /// The row height was the Queue's own key before it was every list's, in
+    /// both stores: what stands under it still counts, and a save writes the new
+    /// key alone.
+    #[test]
+    fn the_queues_old_row_height_is_every_lists_now() {
+        use crate::types::player_settings::ListRowHeight;
+
+        let _guard = crate::utils::paths::INTERNAL_WRITE_TEST_LOCK.lock();
+        for (redb_too, config, height) in [
+            (true, None, ListRowHeight::OneLine),
+            (
+                false,
+                Some("config_format = 1\n[settings]\nqueue_row_height = \"one_line\"\n"),
+                ListRowHeight::OneLine,
+            ),
+            (
+                false,
+                Some(
+                    "config_format = 1\n[settings]\nqueue_row_height = \"one_line\"\n\
+                     list_row_height = \"two_lines\"\n",
+                ),
+                ListRowHeight::TwoLines,
+            ),
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let (redb, path) = (tmp.path().join("a.redb"), tmp.path().join("config.toml"));
+            if redb_too {
+                let mut saved = serde_json::to_value(UserSettings::default()).expect("serialize");
+                let player = saved["player"].as_object_mut().expect("player");
+                player.remove("list_row_height").expect("the new key");
+                player.insert("queue_row_height".to_string(), "one_line".into());
+                StateStorage::new(redb.clone())
+                    .and_then(|storage| {
+                        storage.save(crate::services::storage_keys::USER_SETTINGS, &saved)
+                    })
+                    .expect("save");
+            }
+            if let Some(config) = config {
+                std::fs::write(&path, config).expect("seed");
+            }
+            let mut mgr = opened(&redb, &path);
+            assert_eq!(
+                mgr.get_player_settings().list_row_height,
+                height,
+                "{config:?}"
+            );
+            mgr.set_slot_text_links(true).expect("save");
+            drop(mgr);
+            let written = std::fs::read_to_string(&path).expect("read");
+            assert!(!written.contains("queue_row_height"), "{written}");
+            assert_eq!(
+                opened(&redb, &path).get_player_settings().list_row_height,
+                height
+            );
+        }
+    }
+
+    /// A value typed wrong costs that key alone: the ticks in effect stay and
+    /// the reload names it.
+    #[test]
+    fn a_mistyped_list_of_columns_keeps_the_ones_in_effect() {
+        use crate::types::{list_columns::QueueListColumns, name_set::NameSet};
+
+        let _guard = crate::utils::paths::INTERNAL_WRITE_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (redb, path) = (tmp.path().join("a.redb"), tmp.path().join("config.toml"));
+        let write = |columns: &str| {
+            std::fs::write(
+                &path,
+                format!("[settings]\nqueue_list_columns = {columns}\nqueue_layout = \"list\"\n"),
+            )
+            .expect("write");
+        };
+        write("[\"stars\", \"bpm\"]");
+        let mut mgr = opened(&redb, &path);
+        let own = QueueListColumns::Own(NameSet(vec!["stars".to_string(), "bpm".to_string()]));
+        assert_eq!(mgr.get_player_settings().queue_list_columns, own);
+
+        write("\"stars, artist\"");
+        let problems = mgr.reload_from_toml().expect("reload");
+        assert!(
+            problems
+                .iter()
+                .any(|text| text.contains("queue_list_columns")),
+            "{problems:?}"
+        );
+        assert_eq!(mgr.get_player_settings().queue_list_columns, own);
+        assert_eq!(
+            mgr.get_player_settings().queue_layout,
+            crate::types::player_settings::QueueLayout::List
+        );
+    }
+
+    /// The first frame is drawn with the settings the load brings a moment
+    /// later, whatever config.toml says, whether nokkvi ran here before and
+    /// however much of what it saved then still reads.
+    #[test]
+    fn a_launch_starts_on_the_settings_its_load_brings() {
+        let _guard = crate::utils::paths::INTERNAL_WRITE_TEST_LOCK.lock();
+        let as_toml = |live: &crate::types::player_settings::LivePlayerSettings| {
+            let settings = TomlSettings::from_player_settings_with_existing(live, None);
+            toml::Value::try_from(settings).expect("serialize")
+        };
+        let json = |saved: &UserSettings| serde_json::to_value(saved).expect("json");
+        let before = {
+            let mut saved = UserSettings::default();
+            super::apply_toml_settings_to_internal(&TomlSettings::default(), &mut saved.player);
+            saved.player.pane_layout = "row(60, main, queue)".to_string();
+            saved.player.nav_view_button = false;
+            json(&saved)
+        };
+        let with = |path: &str, value: serde_json::Value| {
+            let mut saved = before.clone();
+            *saved.pointer_mut(path).expect("a saved key") = value;
+            saved
+        };
+        for (who, saved) in [
+            ("nobody", None),
+            ("an old look", Some(before.clone())),
+            ("the new look", Some(json(&UserSettings::default()))),
+            ("nothing that reads", Some("not settings".into())),
+            ("no player that reads", Some(with("/player", 3.into()))),
+            (
+                "a newer nokkvi's mode",
+                Some(with("/player/visualization_mode", "kaleidoscope".into())),
+            ),
+            (
+                "a number past its range",
+                Some(with("/player/fade_pause_ms", 99_999.into())),
+            ),
+        ] {
+            for config in [
+                None,
+                Some("theme = \"svalbard\"\n"),
+                Some("[settings]\nlight_mode = true\n"),
+                Some(
+                    "[settings]\npane_layout = 7\nqueue_show_index = \"x\"\nseek_step_secs = 12\n",
+                ),
+                Some("settings = 5\n"),
+                Some("[settings\nlight_mode = true\n"),
+            ] {
+                let tmp = tempfile::tempdir().expect("tempdir");
+                let (redb, path) = (tmp.path().join("a.redb"), tmp.path().join("config.toml"));
+                if let Some(saved) = &saved {
+                    StateStorage::new(redb.clone())
+                        .and_then(|storage| {
+                            storage.save(crate::services::storage_keys::USER_SETTINGS, saved)
+                        })
+                        .expect("save");
+                }
+                if let Some(config) = config {
+                    std::fs::write(&path, config).expect("seed");
+                }
+                let first = super::startup_settings_at(&path, &redb);
+                assert_eq!(redb.exists(), saved.is_some(), "no app.redb is made for it");
+                if saved.is_some() {
+                    let kept = StateStorage::new(redb.clone())
+                        .and_then(|storage| {
+                            storage.load::<serde_json::Value>(
+                                crate::services::storage_keys::USER_SETTINGS,
+                            )
+                        })
+                        .expect("load");
+                    assert_eq!(kept, saved, "{who}: the first frame only reads");
+                }
+                let loaded = opened(&redb, &path).get_player_settings();
+                assert_eq!(as_toml(&first), as_toml(&loaded), "{who}, {config:?}");
+            }
+        }
     }
 
     /// A config.toml saved mid-edit with a syntax error must leave the live

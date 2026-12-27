@@ -18,6 +18,9 @@
 //!
 //! Root-widget stability: every branch returns a `Column` (via
 //! `base_slot_list_*`) so the edit-bar `text_input` focus survives re-renders.
+//!
+//! [`SplitViewMessage::ExitEditMode`]: crate::app_message::SplitViewMessage::ExitEditMode
+//! [`Message`]: crate::app_message::Message
 
 use iced::{
     Alignment, Element, Length, Widget as _,
@@ -49,6 +52,10 @@ const EDIT_BAR_H: f32 = 60.0;
 /// `text_input` id for the Tracks edit-bar name field — focused when the
 /// drop-into-editor create flow mounts, so the user types the name at once.
 pub(crate) const EDITOR_NAME_INPUT_ID: &str = "editor_edit_bar_name";
+
+/// The comment field's: a step key asks which field has the caret
+/// (`EditorMessage::StepKey`).
+pub(crate) const EDITOR_COMMENT_INPUT_ID: &str = "editor_edit_bar_comment";
 
 /// Total slot-list chrome for the editor view.
 ///
@@ -209,6 +216,7 @@ impl PlaylistEditorState {
                 list_config: &config,
                 drop_indicator_slot: data.drop_indicator_slot,
                 columns,
+                artist: true,
                 sort_mode: None,
                 album_art,
                 placeholders,
@@ -286,6 +294,8 @@ impl PlaylistEditorState {
                 )
                 .boxed()
             },
+            // No album headers, in slots or as a list.
+            None,
         );
         let slot_list_content = slot_list_background_container(slot_list_content);
 
@@ -371,6 +381,7 @@ impl PlaylistEditorState {
             crate::theme::ui_font(),
             |input| {
                 input
+                    .id(EDITOR_COMMENT_INPUT_ID)
                     .on_input(EditorMessage::CommentChanged)
                     .size(crate::theme::fs(11))
                     .width(Length::Fill)

@@ -3,9 +3,15 @@
 use iced::Task;
 use nokkvi_data::{audio, types::song::SongCover};
 
-use super::components::{
-    ArtworkGate, prefetch_album_artwork_tasks, prefetch_song_artwork_tasks,
-    queue_row_artwork_tasks, song_cover_entry,
+use super::{
+    GenresTarget, PlaylistsTarget,
+    components::{
+        ArtworkGate, prefetch_album_artwork_tasks, prefetch_song_artwork_tasks,
+        queue_row_artwork_tasks, song_cover_entry,
+    },
+    editor::EditorTarget,
+    list_target::ListTarget,
+    queue::QueueTarget,
 };
 use crate::{
     Nokkvi, View,
@@ -20,7 +26,12 @@ impl Nokkvi {
         self.window.width = width;
         self.window.height = height;
         // The panes are read below: fit them to their minimums at this size.
+        // What the player is drawn as follows the window's height, and the
+        // lists keep their cursors' rows clear of it: settled after the fit,
+        // which its hosts are read through (a cover pane kept at its width
+        // read as too small for the lifted card, and brought it up).
         self.fit_panes();
+        self.sync_pane_hosts();
         // Anchored overlays (context menus, checkbox dropdowns) point at
         // pixel positions captured pre-resize; close them so they don't end
         // up in the wrong spot.
@@ -37,13 +48,36 @@ impl Nokkvi {
         // Recompute dynamic slot count for the new window size and sync it
         // to every view's SlotListView. Without this, prefetch_indices() uses
         // a stale slot_count (default 9) and under-fetches artwork for tall windows.
-        self.resync_slot_counts();
+        self.resync_slot_counts_on_the_cursors();
 
         // Re-prefetch mini artwork for the views on screen since more slots
         // may now be visible.
         // The layout rules read the new size once it has stopped changing.
         let ruled = self.auto_layout_timer();
         Task::batch([self.prefetch_on_screen_artwork(), ruled])
+    }
+
+    /// [`Self::resync_slot_counts`] where the lists may have got shorter: one
+    /// that did keeps its cursor's row in view, as the slots do. One scrolled
+    /// away from it, or that lost no height, stays where it is.
+    pub(crate) fn resync_slot_counts_on_the_cursors(&mut self) {
+        let cursors = self
+            .all_slot_list_commons_mut()
+            .map(|common| common.slot_list.cursor_and_height());
+        let editor = self.playlist_editor.as_ref();
+        let edited = editor.and_then(|editor| editor.common.slot_list.cursor_and_height());
+        self.resync_slot_counts();
+        if cursors.iter().any(Option::is_some) || edited.is_some() {
+            for (common, cursor) in self.all_slot_list_commons_mut().into_iter().zip(cursors) {
+                if let Some(cursor) = cursor {
+                    common.slot_list.keep_on_show(cursor);
+                }
+            }
+            if let (Some(editor), Some(cursor)) = (self.playlist_editor.as_mut(), edited) {
+                editor.common.slot_list.keep_on_show(cursor);
+            }
+            self.resync_slot_counts();
+        }
     }
 
     /// Recompute every page's stored `slot_count` so it equals the count the
@@ -59,6 +93,9 @@ impl Nokkvi {
     /// mappers (queue, editor), find-and-expand landing (`idx + slot_count /
     /// 2`), the scrollbar thumb, `get_center_item_index`, and the prefetch
     /// radius; a drift lands drags and found rows off by one or two.
+    ///
+    /// The lists some views show instead of slots are kept current here too
+    /// ([`Self::sync_list`]).
     pub(crate) fn resync_slot_counts(&mut self) {
         use crate::widgets::slot_list::SlotListConfig;
 
@@ -70,8 +107,10 @@ impl Nokkvi {
         // `all_slot_list_commons_mut` (pinned by
         // `library_pages_and_the_queue_cover_every_pooled_page`).
         for page in crate::app_view::LibraryPage::ALL {
-            let count = self.library_page_chrome_on(page, line).slot_count();
-            self.library_page_common_mut(page).slot_list.slot_count = count;
+            let chrome = self.library_page_chrome_on(page, line);
+            self.library_page_common_mut(page).slot_list.slot_count = chrome.slot_count();
+            // As tall as the pane it is in, the browsing panel's or its own.
+            self.sync_view_list(page.view(), chrome.pane_height - chrome.effective());
         }
 
         // The queue stacks its own bars above the list (the playing playlist's
@@ -84,8 +123,10 @@ impl Nokkvi {
         // the cursor (two above near the end of the list).
         let queue_chrome =
             crate::views::queue::view::queue_effective_chrome(&self.queue_chrome_inputs_on(line));
+        let queue_height = self.queue_pane_height();
         self.queue_page.common.slot_list.slot_count =
-            SlotListConfig::with_dynamic_slots(self.queue_pane_height(), queue_chrome).slot_count;
+            SlotListConfig::with_dynamic_slots(queue_height, queue_chrome).slot_count;
+        self.sync_list::<QueueTarget>(queue_height - queue_chrome);
 
         // The playlist editor is NOT one of the pooled pages: it renders in
         // place of the view header (its edit bar instead) at the narrower
@@ -110,6 +151,7 @@ impl Nokkvi {
                 );
                 editor.common.slot_list.slot_count =
                     SlotListConfig::with_dynamic_slots(window_height, chrome).slot_count;
+                self.sync_list::<EditorTarget>(window_height - chrome);
             }
         }
     }
@@ -204,6 +246,13 @@ impl Nokkvi {
                     tasks.push(task);
                 }
                 Task::batch(tasks)
+            }
+            // A list asks for its covers without a click, which would select.
+            View::Genres if self.genres_page.common.slot_list.list().is_some() => {
+                GenresTarget::on_show(self)
+            }
+            View::Playlists if self.playlists_page.common.slot_list.list().is_some() => {
+                PlaylistsTarget::on_show(self)
             }
             View::Genres if !self.library.genres.is_empty() => {
                 // Re-dispatch a SetOffset to trigger collage artwork loading

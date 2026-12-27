@@ -1,6 +1,7 @@
-//! Pill-segmented option chip group used by Settings Bool / Enum / ToggleSet widgets.
+//! Pill-segmented option chip group used by Settings Bool / Enum / ToggleSet widgets,
+//! the EQ and Trawl switches and a dropdown menu's choice row.
 //!
-//! Renders a horizontal row of option chips with the design's flat chip vocabulary:
+//! Renders a horizontal row of option chips, wrapped where it is too narrow, with the design's flat chip vocabulary:
 //! - **Flat mode**: 1 px [`theme::border()`] outline, `theme::bg0()` fill,
 //!   `theme::fg2()` label text, mono 11 px UPPERCASE with 0.1 em-equivalent
 //!   letter-spacing approximation.
@@ -10,13 +11,13 @@
 //! - **Cursored (ToggleSet keyboard cursor)**: same fill as idle but the border
 //!   switches to `theme::accent_bright()` and the label switches to
 //!   `theme::accent_bright()` — signals which chip Enter will toggle.
-//! - **Non-center row** (slot-list rows that aren't the keyboard cursor row):
-//!   chips render but stay non-interactive; alpha is scaled by `opacity` so the
-//!   row matches the SM-style fade applied to other slot widgets.
+//! - **Row without the focus**: alpha is scaled by `opacity`, so the chips
+//!   match the fade of the row's text. They take clicks all the same: a chip
+//!   that only answers on the focused row costs a click that seems to do nothing.
 //!
 //! The renderer is generic over the message type so the settings widget
-//! callbacks (`EditSetValue(String)` for single-select, `ToggleSetToggle(String)`
-//! for multi-select) plug in directly without an intermediate Message enum.
+//! callbacks (`EditSetValue` for single-select, `ToggleSetToggle` for
+//! multi-select, each with its row) plug in directly without an intermediate Message enum.
 //!
 //! See `views/settings/rendering.rs` for the call sites and
 //! `IMPLEMENTATION_PLAN.md` §5 (L5) for design rationale.
@@ -59,13 +60,33 @@ pub(crate) enum PillVariant {
 pub(crate) struct PillRowParams {
     /// Base chip text size in logical px.
     pub font_size: f32,
-    /// Whether this row is the keyboard-cursored slot-list row. Non-center
-    /// chips render as fully visible but are non-interactive — the callback
-    /// passed via `on_click` is only attached when `is_center == true`.
-    pub is_center: bool,
-    /// Opacity scale applied to chip colors for off-cursor rows (matches the
-    /// SM-style fade applied to row label text).
+    /// Opacity scale applied to the chip colors: 1.0, or the fade of the row's
+    /// text on a row without the focus.
     pub opacity: f32,
+}
+
+/// Gap between neighbouring chips: they touch in flat mode, and stand apart as
+/// pills in rounded mode.
+fn chip_gap() -> f32 {
+    if theme::is_rounded_mode() { 4.0 } else { 0.0 }
+}
+
+/// Space beside a chip's label.
+fn chip_side_padding() -> f32 {
+    if theme::is_rounded_mode() { 14.0 } else { 12.0 }
+}
+
+/// Width that holds a chip per label on one line, for a caller that sizes
+/// itself to them.
+pub(crate) fn pill_row_width(labels: &[&str], font_size: f32) -> f32 {
+    use super::text_measure::{TextFace, text_width};
+    // The heavier of a chip's two faces, whichever chip is on.
+    let face = TextFace::new(font_size, theme::weighted_ui_font(Weight::Medium));
+    let chips: f32 = labels
+        .iter()
+        .map(|label| text_width(&label.to_uppercase(), face).ceil() + 2.0 * chip_side_padding())
+        .sum();
+    chips + chip_gap() * labels.len().saturating_sub(1) as f32
 }
 
 /// Build a pill-segmented option group.
@@ -81,12 +102,11 @@ pub(crate) fn pill_segmented_button<'a, Message, F>(
 ) -> Element<'a, Message>
 where
     Message: Clone + 'a,
-    F: Fn(String) -> Message + Copy + 'a,
+    F: Fn(String) -> Message,
 {
-    // Chip group: tight gap between chips matches the design's
-    // adjacent-cell look in flat mode + rounded-mode 4 px pill gap.
-    let chip_gap: f32 = if theme::is_rounded_mode() { 4.0 } else { 0.0 };
-    let mut chip_row = row![].spacing(chip_gap).align_y(Alignment::Center);
+    let mut chip_row = row![].spacing(chip_gap()).align_y(Alignment::Center);
+    // Chips that don't fit wrap onto the next line, against the row's end.
+    const LINE_GAP: f32 = 4.0;
 
     let cursor_index = match variant {
         PillVariant::Multi { cursor_index } => cursor_index,
@@ -94,14 +114,19 @@ where
     };
 
     for (i, option) in options.iter().enumerate() {
-        let chip = build_chip(option, i, cursor_index, &params, on_click);
+        let chip = build_chip(option, i, cursor_index, &params, &on_click);
         chip_row = chip_row.push(chip);
     }
 
-    container(chip_row)
-        .height(Length::Shrink)
-        .align_y(Alignment::Center)
-        .boxed()
+    container(
+        chip_row
+            .wrap()
+            .vertical_spacing(LINE_GAP)
+            .align_x(Alignment::End),
+    )
+    .height(Length::Shrink)
+    .align_y(Alignment::Center)
+    .boxed()
 }
 
 /// Single chip — sized for ~11 px label text, 5 px vertical / 14 px horizontal
@@ -113,19 +138,15 @@ fn build_chip<'a, Message, F>(
     index: usize,
     cursor_index: Option<usize>,
     params: &PillRowParams,
-    on_click: F,
+    on_click: &F,
 ) -> Element<'a, Message>
 where
     Message: Clone + 'a,
-    F: Fn(String) -> Message + Copy + 'a,
+    F: Fn(String) -> Message,
 {
     let is_on = option.on;
     let is_cursored = cursor_index == Some(index);
-    let effective_opacity = if params.is_center {
-        1.0
-    } else {
-        params.opacity
-    };
+    let opacity = params.opacity;
 
     // Color resolution — selected wins over cursored on label color (cursored
     // border still signals which chip Enter targets, but the green fill is the
@@ -145,11 +166,10 @@ where
         (theme::bg0(), theme::border(), theme::fg2())
     };
 
-    // Apply the slot-list opacity fade to non-center rows so the chip's visual
-    // weight matches the label/value text around it.
-    let bg_color = scale_alpha(bg_color, effective_opacity);
-    let border_color = scale_alpha(border_color, effective_opacity);
-    let label_color = scale_alpha(label_color, effective_opacity);
+    // The row's fade, so the chip's visual weight matches the text around it.
+    let bg_color = scale_alpha(bg_color, opacity);
+    let border_color = scale_alpha(border_color, opacity);
+    let label_color = scale_alpha(label_color, opacity);
 
     // Chip label — uppercased manually since iced has no text-transform.
     // Mono comes from `ui_font()`; weight bumps to Medium when on so the chip
@@ -165,89 +185,62 @@ where
         .color(label_color)
         .wrapping(Wrapping::None);
 
-    let chip_padding = if theme::is_rounded_mode() {
-        Padding::new(6.0).left(14.0).right(14.0)
-    } else {
-        Padding::new(5.0).left(12.0).right(12.0)
-    };
+    let chip_padding = Padding::new(if theme::is_rounded_mode() { 6.0 } else { 5.0 })
+        .left(chip_side_padding())
+        .right(chip_side_padding());
 
-    // Interactive only on the center row; non-center rows render the same chip
-    // shape but ignore clicks (the surrounding slot list row handles
-    // up/down/select navigation when a non-center chip's row is clicked).
-    if params.is_center {
-        // Center row: paint the chip via the wrapping button's `Style` so
-        // `button::Status::Hovered` / `::Pressed` can adjust the fill +
-        // border in lockstep. The label is the only child; the body's
-        // bg/border come from the button. Active variant (`is_on`) keeps
-        // dimming its own bright fill on press so the user sees feedback;
-        // idle variant brightens its bg toward `bg1` on hover so the chip
-        // reads as targetable.
-        let chip_body = container(label)
-            .padding(chip_padding)
-            .align_y(Alignment::Center)
-            .align_x(Alignment::Center);
-        let radius = theme::ui_radius_pill();
-        let click_key = option.key.clone();
-        button(chip_body)
-            .on_press(on_click(click_key))
-            .padding(0)
-            .style(move |_theme: &iced::Theme, status| {
-                let (fill, outline) = match status {
-                    button::Status::Hovered => {
-                        if is_on {
-                            (
-                                scale_alpha(theme::accent_fill_calm(), effective_opacity),
-                                border_color,
-                            )
-                        } else {
-                            (
-                                scale_alpha(theme::bg1(), effective_opacity),
-                                theme::accent(),
-                            )
-                        }
-                    }
-                    button::Status::Pressed => {
-                        let press_bg = if is_on {
-                            theme::accent_fill_calm()
-                        } else {
-                            theme::bg2()
-                        };
+    // Paint the chip via the wrapping button's `Style` so
+    // `button::Status::Hovered` / `::Pressed` can adjust the fill +
+    // border in lockstep. The label is the only child; the body's
+    // bg/border come from the button. Active variant (`is_on`) keeps
+    // dimming its own bright fill on press so the user sees feedback;
+    // idle variant brightens its bg toward `bg1` on hover so the chip
+    // reads as targetable.
+    let chip_body = container(label)
+        .padding(chip_padding)
+        .align_y(Alignment::Center)
+        .align_x(Alignment::Center);
+    let radius = theme::ui_radius_pill();
+    let click_key = option.key.clone();
+    button(chip_body)
+        .on_press(on_click(click_key))
+        .padding(0)
+        .style(move |_theme: &iced::Theme, status| {
+            let (fill, outline) = match status {
+                button::Status::Hovered => {
+                    if is_on {
                         (
-                            scale_alpha(press_bg, effective_opacity),
-                            scale_alpha(theme::accent_bright(), effective_opacity),
+                            scale_alpha(theme::accent_fill_calm(), opacity),
+                            border_color,
                         )
+                    } else {
+                        (scale_alpha(theme::bg1(), opacity), theme::accent())
                     }
-                    button::Status::Active | button::Status::Disabled => (bg_color, border_color),
-                };
-                button::Style {
-                    background: Some(fill.into()),
-                    border: Border {
-                        color: outline,
-                        width: 1.0,
-                        radius,
-                    },
-                    ..Default::default()
                 }
-            })
-            .boxed()
-    } else {
-        // Non-center rows: static chip painted by a styled container —
-        // no hover/press feedback (clicks bubble to the slot-list row).
-        container(label)
-            .padding(chip_padding)
-            .align_y(Alignment::Center)
-            .align_x(Alignment::Center)
-            .style(move |_: &iced::Theme| container::Style {
-                background: Some(bg_color.into()),
+                button::Status::Pressed => {
+                    let press_bg = if is_on {
+                        theme::accent_fill_calm()
+                    } else {
+                        theme::bg2()
+                    };
+                    (
+                        scale_alpha(press_bg, opacity),
+                        scale_alpha(theme::accent_bright(), opacity),
+                    )
+                }
+                button::Status::Active | button::Status::Disabled => (bg_color, border_color),
+            };
+            button::Style {
+                background: Some(fill.into()),
                 border: Border {
-                    color: border_color,
+                    color: outline,
                     width: 1.0,
-                    radius: theme::ui_radius_pill(),
+                    radius,
                 },
                 ..Default::default()
-            })
-            .boxed()
-    }
+            }
+        })
+        .boxed()
 }
 
 /// Scale a color's alpha by the given factor.

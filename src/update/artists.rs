@@ -7,6 +7,7 @@ use nokkvi_data::{
         ItemKind,
         artist_recs::{ARTIST_RECS_SHOWN, ArtistRec, RecSources},
         batch::BatchItem,
+        library_lists::LibraryList,
         paged_buffer::PageSlot,
     },
 };
@@ -16,10 +17,83 @@ use crate::{
     Nokkvi, View,
     app_message::{ArtworkMessage, Message, NavigationMessage},
     state::CENTRE_SETTLE,
-    update::{ArtistsTarget, PagedLoad, Reload, components::RowItems},
-    views::{self, ArtistsAction, ArtistsMessage},
-    widgets,
+    update::{
+        ArtistsTarget, PagedLoad, Reload,
+        components::RowItems,
+        list_loading::missing_rows,
+        list_target::{ListTarget, tree_items},
+        loader_target::LoaderTarget,
+    },
+    views::{self, ArtistsAction, ArtistsMessage, artists::discography::DiscographyRow},
+    widgets::{
+        self, SlotListPageState,
+        list_layout::{ListItem, ListShape, RowKind},
+    },
 };
+
+impl ListTarget for ArtistsTarget {
+    const VIEW: Option<View> = Some(View::Artists);
+
+    fn common(app: &Nokkvi) -> Option<&SlotListPageState> {
+        Some(&app.artists_page.common)
+    }
+
+    fn common_mut(app: &mut Nokkvi) -> Option<&mut SlotListPageState> {
+        Some(&mut app.artists_page.common)
+    }
+
+    fn shape(app: &Nokkvi) -> Option<ListShape> {
+        app.list_shape(LibraryList::Artists, false)
+    }
+
+    fn revision(app: &Nokkvi) -> (u64, u64) {
+        (
+            app.library.artists.generation(),
+            app.artists_page.expansion.children.revision(),
+        )
+    }
+
+    fn missing(app: &Nokkvi) -> usize {
+        missing_rows::<Self>(app)
+    }
+
+    fn items(app: &Nokkvi) -> Vec<ListItem<'_>> {
+        tree_items(
+            &app.library.artists,
+            &app.artists_page.expansion,
+            |artist| &artist.id,
+            |artist| ListItem {
+                plays: artist.play_count.unwrap_or(0),
+                songs: artist.song_count,
+                albums: artist.album_count,
+                ..ListItem::default()
+            },
+            |row| match row {
+                DiscographyRow::Section(section) => {
+                    let heading = ListItem {
+                        kind: RowKind::Section,
+                        ..ListItem::default()
+                    };
+                    (section.group.label(), heading)
+                }
+                DiscographyRow::Album(album) => {
+                    let row = ListItem {
+                        kind: RowKind::Nested,
+                        seconds: album.duration.unwrap_or(0.0) as u32,
+                        plays: album.play_count.unwrap_or(0),
+                        songs: album.song_count,
+                        ..ListItem::default()
+                    };
+                    (&album.id, row)
+                }
+            },
+        )
+    }
+
+    fn on_show(app: &mut Nokkvi) -> Task<Message> {
+        Task::batch(Self::prefetch_artwork_tasks(app))
+    }
+}
 
 impl Nokkvi {
     /// Sort UI artists in-place by rating (Some > None, then desc by value).
@@ -98,12 +172,17 @@ impl Nokkvi {
 
     /// Load a subsequent page of artists (triggered by scroll near edge of loaded data)
     pub(crate) fn handle_artists_load_page(&mut self, offset: usize) -> Task<Message> {
+        self.load_artists_rows(PagedLoad::Page(offset))
+    }
+
+    /// Fetch rows that follow the loaded ones.
+    pub(crate) fn load_artists_rows(&mut self, load: PagedLoad) -> Task<Message> {
         let is_rating_sort =
             self.artists_page.common.current_sort_mode == widgets::view_header::SortMode::Rating;
         let album_artists_only = self.settings.show_album_artists_only;
-        let slot = self.library.artists.page_slot(offset);
+        let slot = self.library.artists.page_slot(load.offset());
         self.load_paged::<ArtistsTarget, _, _, _>(
-            PagedLoad::Page(offset),
+            load,
             move |outcome| {
                 Message::ArtistsLoader(crate::app_message::ArtistsLoaderMessage::PageLoaded {
                     slot,
@@ -120,23 +199,7 @@ impl Nokkvi {
     /// Force-load an artists page regardless of the scroll-edge gate. Used
     /// by `try_resolve_pending_expand_artist` to walk the full library.
     pub(crate) fn force_load_artists_page(&mut self, offset: usize) -> Task<Message> {
-        let is_rating_sort =
-            self.artists_page.common.current_sort_mode == widgets::view_header::SortMode::Rating;
-        let album_artists_only = self.settings.show_album_artists_only;
-        let slot = self.library.artists.page_slot(offset);
-        self.load_paged::<ArtistsTarget, _, _, _>(
-            PagedLoad::ForcedPage(offset),
-            move |outcome| {
-                Message::ArtistsLoader(crate::app_message::ArtistsLoaderMessage::PageLoaded {
-                    slot,
-                    result: outcome.result,
-                    total_count: outcome.total_count,
-                })
-            },
-            move |shell, params| {
-                Self::fetch_artists_page(shell, params, is_rating_sort, album_artists_only)
-            },
-        )
+        self.load_artists_rows(PagedLoad::ForcedPage(offset))
     }
 
     /// Fetch the 500 px artist artwork and stash it in `large_artwork`.
@@ -702,18 +765,27 @@ impl Nokkvi {
         anchor_id: Option<String>,
         replace: Option<nokkvi_data::types::paged_buffer::ReplaceTicket>,
     ) -> Task<Message> {
-        self.handle_loaded_with::<ArtistsTarget>(
+        let task = self.handle_loaded_with::<ArtistsTarget>(
             result,
             total_count,
             background,
             anchor_id,
             replace,
-        )
+        );
+        self.artists_page.expansion.close_if_gone(
+            &self.library.artists,
+            |a| &a.id,
+            &mut self.artists_page.common,
+        );
+        task
     }
 
     pub(crate) fn handle_artists(&mut self, msg: views::ArtistsMessage) -> Task<Message> {
         if let Some(task) = crate::update::dispatch_view_chrome(self, &msg, crate::View::Artists) {
             return task;
+        }
+        if let views::ArtistsMessage::List(pick) = msg {
+            return self.handle_list_menu(pick);
         }
         if let ArtistsMessage::OpenExternalUrl(url) = msg {
             super::components::open_external_url(&url);

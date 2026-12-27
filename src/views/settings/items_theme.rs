@@ -50,14 +50,14 @@ pub(crate) fn build_theme_items(
             SettingMeta::new("general.rounded_mode", "Rounded Corners", "Display")
                 .with_subtitle("Apply rounded borders to UI elements"),
             rounded_mode.as_label(),
-            RoundedMode::default().as_label(),
+            RoundedMode::PlayerOnly.as_label(),
             RoundedMode::LABELS.to_vec(),
         ),
         SettingItem::bool_val(
             SettingMeta::new("general.opacity_gradient", "Opacity Gradient", "Display")
                 .with_subtitle("Fade non-center slots in list views"),
             opacity_gradient,
-            true,
+            false,
         ),
         SettingItem::bool_val(
             SettingMeta::new("general.dynamic_accent", "Accent From Album Art", "Display")
@@ -66,7 +66,7 @@ pub(crate) fn build_theme_items(
                      cover, adjusted to stay readable · Off: the theme's own accent",
                 ),
             dynamic_accent,
-            false,
+            true,
         ),
         SettingItem::bool_val(
             SettingMeta::new(
@@ -79,7 +79,7 @@ pub(crate) fn build_theme_items(
                  the playing cover's colors · Off: the theme's visualizer gradient",
             ),
             dynamic_visualizer,
-            false,
+            true,
         ),
         SettingsEntry::Header {
             label: "Select Theme",

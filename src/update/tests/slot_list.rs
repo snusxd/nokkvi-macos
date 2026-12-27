@@ -107,7 +107,7 @@ fn genres_loaded_error_clears_loading() {
     app.library.genres.set_loading(true);
     assert!(app.library.genres.is_loading());
 
-    let _ = app.handle_genres_loaded(Err("network error".to_string()), 0, None);
+    let _ = app.handle_genres_loaded(Err("network error".to_string()), 0, None, false);
     assert!(
         !app.library.genres.is_loading(),
         "loading flag should be cleared on error"
@@ -278,7 +278,8 @@ fn radios_search_clears_selection_left_by_a_click() {
         radio_station("r2", "FIP"),
         radio_station("r3", "KEXP"),
         radio_station("r4", "SomaFM"),
-    ];
+    ]
+    .into();
 
     let _ = app.handle_radios(RadiosMessage::SlotList(SlotListPageMessage::SetOffset(
         2,
@@ -356,7 +357,8 @@ fn radios_sort_order_flip_clears_selection_left_by_a_click() {
         radio_station("r2", "FIP"),
         radio_station("r3", "KEXP"),
         radio_station("r4", "SomaFM"),
-    ];
+    ]
+    .into();
 
     let _ = app.handle_radios(RadiosMessage::SlotList(SlotListPageMessage::SetOffset(
         2,
@@ -460,7 +462,8 @@ fn enter_reads_a_server_searched_list_as_the_server_returned_it() {
     app.library.albums.set_from_vec(Vec::new());
     assert!(app.focused_list_is_empty(Some(View::Albums)));
 
-    app.library.queue_songs = vec![make_queue_song("s1", "Formation", "Beyoncé", "Lemonade")];
+    app.library.queue_songs =
+        vec![make_queue_song("s1", "Formation", "Beyoncé", "Lemonade")].into();
     app.queue_page.common.search_query = "zzz".into();
     assert!(app.focused_list_is_empty(Some(View::Queue)));
 }

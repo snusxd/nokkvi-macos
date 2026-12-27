@@ -492,6 +492,22 @@ fn toast_insets_follow_the_lowered_player_bar() {
 }
 
 #[test]
+fn theaters_bar_is_laid_out_across_the_window() {
+    // The bar crosses the window there, over no list: laid out at the list's
+    // width it folded its keys away with the room for them beside it.
+    let _guard = THEME_MODE_LOCK.lock();
+    let _restore = UiModeGuard::snapshot();
+    let mut app = lowered_queue_app();
+    set_artwork_column_mode(ArtworkColumnMode::Auto);
+    set_nav_layout(NavLayout::Top);
+    assert!(app.lowered_player_bar_width().is_some(), "setup: lowered");
+    let _ = app.enter_theater();
+    assert_eq!(app.lowered_player_bar_width(), None);
+    let _ = app.exit_theater();
+    assert!(app.lowered_player_bar_width().is_some());
+}
+
+#[test]
 fn bottom_band_spans_the_lowered_player_bar() {
     // The bottom-band visualizer rides on the player bar. Lowered, the bar
     // spans the list only and the artwork column runs down beside it to the

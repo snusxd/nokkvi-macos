@@ -256,14 +256,20 @@ fn every_interface_field_is_applied_on_settings_load() {
 
     // `font_family` is a process-wide font other tests draw with, so both
     // loads carry the same value (it is also set on its own path,
-    // `SettingsAction::WriteFontFamily`).
-    const SAME_IN_BOTH: &[&str] = &["font_family"];
+    // `SettingsAction::WriteFontFamily`). `player_in_pane` is computed from
+    // the layout, not the settings, so it stays the same across loads.
+    const SAME_IN_BOTH: &[&str] = &["font_family", "player_in_pane"];
 
     // The shipped defaults, as a fresh install loads them.
     let shipped = nokkvi_data::services::settings_tables::shipped_live_settings();
 
     let changed = LivePlayerSettings {
         nav_layout: NavLayout::Side,
+        nav_view_button: !shipped.nav_view_button,
+        queue_layout: nokkvi_data::types::player_settings::QueueLayout::Slots,
+        list_row_height: nokkvi_data::types::player_settings::ListRowHeight::TwoLines,
+        list_spacing: nokkvi_data::types::player_settings::ListSpacing::Tight,
+        library_lists: nokkvi_data::types::name_set::NameSet::default(),
         nav_display_mode: NavDisplayMode::IconsOnly,
         track_info_display: TrackInfoDisplay::TopBar,
         player_bar_style: nokkvi_data::types::player_settings::PlayerBarStyle::MiniPlayer,
@@ -373,8 +379,13 @@ fn debug_fields(pretty: &str) -> Vec<(String, String)> {
 /// restored by hand.
 #[test]
 fn the_app_starts_from_the_shipped_settings() {
-    let app = test_app();
+    let mut app = test_app();
     let shipped = nokkvi_data::services::settings_tables::shipped_live_settings();
+    // test_app overrides three fields to Default::default(); restore them
+    // to the shipped values so the comparison reflects a fresh install.
+    app.settings.library_lists = shipped.library_lists.clone();
+    app.settings.list_row_height = shipped.list_row_height;
+    app.settings.list_spacing = shipped.list_spacing;
     assert_eq!(format!("{:?}", app.settings), format!("{shipped:?}"));
 }
 
@@ -406,7 +417,7 @@ fn a_launch_draws_the_look_config_toml_names_before_any_login() {
     );
 
     crate::theme::apply_settings_look(&startup_live_settings(None));
-    assert_eq!(crate::theme::rounded_mode(), RoundedMode::On);
+    assert_eq!(crate::theme::rounded_mode(), RoundedMode::PlayerOnly);
     assert_eq!(
         crate::theme::slot_row_height_variant(),
         SlotRowHeight::Compact

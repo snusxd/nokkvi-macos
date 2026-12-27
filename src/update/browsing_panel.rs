@@ -53,6 +53,7 @@ impl Nokkvi {
             SplitViewMessage::ExitEditMode => self.handle_exit_playlist_edit_mode(),
             SplitViewMessage::ToggleBrowsingPanel => self.handle_toggle_browsing_panel(),
             SplitViewMessage::SwitchPaneFocus => self.handle_switch_pane_focus(),
+            SplitViewMessage::PanePressed(pane) => self.handle_split_pane_pressed(pane),
             SplitViewMessage::SavePlaylistEdits => self.handle_save_playlist_edits(),
             SplitViewMessage::PlaylistEditsSaved(updated_at) => {
                 self.handle_playlist_edits_saved(updated_at)
@@ -484,6 +485,16 @@ impl Nokkvi {
         Task::none()
     }
 
+    /// A press in one half of the split view moves the keyboard there, before
+    /// the pressed row or button acts (`PressFirst`): Ctrl+D after a click in
+    /// the library half must not remove a queue song.
+    pub(crate) fn handle_split_pane_pressed(&mut self, pane: PaneFocus) -> Task<Message> {
+        if self.browsing_panel.is_some() {
+            self.pane_focus = pane;
+        }
+        Task::none()
+    }
+
     /// Save the current queue as the edited playlist's tracks.
     /// Also renames the playlist if the name was changed.
     pub(crate) fn handle_save_playlist_edits(&mut self) -> Task<Message> {
@@ -779,6 +790,6 @@ impl Nokkvi {
 
         // Reload playlists so the Playlists view reflects any rename immediately
         // and the banner's count / duration / updated fields reconcile to server.
-        Task::done(Message::LoadPlaylists)
+        self.reload_playlists_after_edit()
     }
 }

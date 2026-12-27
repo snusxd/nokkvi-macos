@@ -37,7 +37,7 @@ use crate::{
         menu_constants::{
             MENU_ITEM_HEIGHT, MENU_PADDING, MENU_PLAYER_MODES_WIDTH as MENU_WIDTH,
             MENU_SEPARATOR_HEIGHT, MENU_SEPARATOR_ROW_HEIGHT, MENU_SEPARATOR_VPAD, MENU_SHADOW,
-            MENU_TEXT_SIZE, menu_layer_bounds,
+            MENU_TEXT_SIZE, menu_layer_bounds, row_gives_up,
         },
         menu_dismiss,
         sizes::TOOLBAR_BUTTON_SIZE as TRIGGER_BUTTON_SIZE,
@@ -55,6 +55,17 @@ const TRIGGER_BORDER_WIDTH: f32 = 1.0;
 // library-filter trigger render identical "something is on" dots. Use
 // `super::badge_pip::draw_badge_pip()` to emit one in the top-right corner
 // of any trigger.
+
+/// The dot's size on a trigger the caller draws ([`PlayerModesMenu::bare`]).
+const BARE_BADGE: f32 = 7.0;
+/// How far that dot reaches right of the glyph's middle.
+const BARE_BADGE_REACH: f32 = 9.0;
+
+/// The menu keeps this far inside the window.
+const WINDOW_INSET: f32 = 4.0;
+/// The lowest an item gets in a window lower than the menu: its text and a
+/// hair of air. The ten of the Now Playing card then fit a window 225 px high.
+const LEAST_ITEM_HEIGHT: f32 = 20.0;
 
 const MENU_ROW_INSET: f32 = 6.0;
 const MENU_CHECK_GAP: f32 = 8.0;
@@ -164,6 +175,9 @@ pub(crate) struct PlayerModesMenu<Message> {
     /// Open below the trigger, above only where below has no room
     /// ([`Self::prefer_below`]).
     below: bool,
+    /// Draw the badge dot on a trigger that draws nothing else
+    /// ([`Self::bare_badge`]).
+    bare_badge: bool,
 }
 
 impl<Message: Clone + 'static> PlayerModesMenu<Message> {
@@ -182,6 +196,7 @@ impl<Message: Clone + 'static> PlayerModesMenu<Message> {
             on_open_change: Box::new(on_open_change),
             bare: None,
             below: false,
+            bare_badge: false,
         }
     }
 
@@ -196,10 +211,8 @@ impl<Message: Clone + 'static> PlayerModesMenu<Message> {
     }
 
     /// Draw nothing for the trigger, `size` big: the caller draws its own
-    /// face under it (the Now Playing card's ellipsis, which carries no
-    /// badge: the card shows no mode buttons, so some mode in its menu is
-    /// nearly always on and a dot would say nothing), and this widget is the
-    /// press target and the menu's anchor over it.
+    /// face under it (the Now Playing card's ellipsis), and this widget is
+    /// the press target and the menu's anchor over it.
     pub(crate) fn bare(mut self, size: Size) -> Self {
         self.bare = Some(size);
         self
@@ -218,15 +231,21 @@ impl<Message: Clone + 'static> PlayerModesMenu<Message> {
         })
     }
 
-    fn menu_inner_height(&self) -> f32 {
-        let mut h = 0.0;
-        for row in &self.rows {
-            h += match row {
-                ModeMenuRow::Item(_) => MENU_ITEM_HEIGHT,
-                ModeMenuRow::Separator => MENU_SEPARATOR_ROW_HEIGHT,
-            };
-        }
-        h
+    fn menu_inner_height(&self, item: f32) -> f32 {
+        self.rows.iter().map(|row| row_height(row, item)).sum()
+    }
+
+    /// The height of an item in a menu for `window`: the menus' own, or as
+    /// much less as it takes a window lower than the menu to hold every row.
+    fn item_height(&self, window: Size) -> f32 {
+        let items = self
+            .rows
+            .iter()
+            .filter(|row| matches!(row, ModeMenuRow::Item(_)))
+            .count();
+        let whole = self.menu_inner_height(MENU_ITEM_HEIGHT) + 2.0 * MENU_PADDING;
+        let over = whole - (window.height - 2.0 * WINDOW_INSET);
+        MENU_ITEM_HEIGHT - row_gives_up(over, items, MENU_ITEM_HEIGHT - LEAST_ITEM_HEIGHT)
     }
 }
 
@@ -287,10 +306,23 @@ impl<Message: Clone + 'static> Widget<Message, Theme, iced::Renderer> for Player
     ) {
         use iced::advanced::{Renderer, svg::Renderer as SvgRenderer};
 
+        let bounds = layout.bounds();
         if self.bare.is_some() {
+            if self.bare_badge && !self.is_open {
+                // At the glyph's upper right, however wide the trigger: it is
+                // smaller than the corner pip's insets were made for.
+                super::badge_pip::fill_pip(
+                    renderer,
+                    Rectangle {
+                        x: bounds.center_x() + BARE_BADGE_REACH - BARE_BADGE,
+                        y: bounds.center_y() - BARE_BADGE - 3.0,
+                        width: BARE_BADGE,
+                        height: BARE_BADGE,
+                    },
+                );
+            }
             return;
         }
-        let bounds = layout.bounds();
 
         // Flat trigger chrome — inverted accent fill / dark glyph when open,
         // dark fill / light glyph when closed. The 1 px `border()` outline
@@ -382,7 +414,13 @@ impl<Message: Clone + 'static> Widget<Message, Theme, iced::Renderer> for Player
             on_open_change: &self.on_open_change,
             check_handle: &self.check_handle,
             rows: &self.rows,
-            bounds: menu_bounds(trigger, self.menu_inner_height(), window, self.below),
+            item: self.item_height(window),
+            bounds: menu_bounds(
+                trigger,
+                self.menu_inner_height(self.item_height(window)),
+                window,
+                self.below,
+            ),
         }))]
     }
 }
@@ -395,6 +433,8 @@ struct MenuOverlay<'a, Message> {
     on_open_change: &'a dyn Fn(bool) -> Message,
     check_handle: &'a Handle,
     rows: &'a [ModeMenuRow<Message>],
+    /// How tall an item is ([`PlayerModesMenu::item_height`]).
+    item: f32,
     /// The visible menu, in window coordinates (see [`menu_bounds`]).
     bounds: Rectangle,
 }
@@ -406,10 +446,7 @@ impl<Message: Clone> MenuOverlay<'_, Message> {
         let mut y = MENU_PADDING;
         for row in self.rows {
             offsets.push(y);
-            y += match row {
-                ModeMenuRow::Item(_) => MENU_ITEM_HEIGHT,
-                ModeMenuRow::Separator => MENU_SEPARATOR_ROW_HEIGHT,
-            };
+            y += row_height(row, self.item);
         }
         offsets
     }
@@ -424,12 +461,20 @@ impl<Message: Clone> MenuOverlay<'_, Message> {
             .zip(offsets)
             .find_map(|(row, row_y)| match row {
                 ModeMenuRow::Item(item)
-                    if item.enabled && local_y >= row_y && local_y < row_y + MENU_ITEM_HEIGHT =>
+                    if item.enabled && local_y >= row_y && local_y < row_y + self.item =>
                 {
                     Some(item)
                 }
                 ModeMenuRow::Item(_) | ModeMenuRow::Separator => None,
             })
+    }
+}
+
+/// The height of `row` in a menu whose items are `item` tall.
+fn row_height<Message>(row: &ModeMenuRow<Message>, item: f32) -> f32 {
+    match row {
+        ModeMenuRow::Item(_) => item,
+        ModeMenuRow::Separator => MENU_SEPARATOR_ROW_HEIGHT,
     }
 }
 
@@ -451,7 +496,7 @@ fn menu_bounds(trigger: Rectangle, menu_inner_height: f32, window: Size, below: 
     let under = anchor.y + trigger.height + 4.0;
 
     // Clamp to viewport with a small inset.
-    let padding = 4.0;
+    let padding = WINDOW_INSET;
     if x < padding {
         x = padding;
     }
@@ -590,7 +635,7 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOv
                             x: bounds.x + inset,
                             y: row_y,
                             width: bounds.width - inset * 2.0,
-                            height: MENU_ITEM_HEIGHT,
+                            height: self.item,
                         };
 
                         let is_hovered =
@@ -631,8 +676,8 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOv
                         // (filled when active, outlined when inactive) so labels
                         // stay aligned and the checkbox state reads at a glance.
                         let check_x = item_bounds.x + 6.0;
-                        let check_y = item_bounds.y
-                            + (MENU_ITEM_HEIGHT - super::checkbox_glyph::GLYPH_SIZE) / 2.0;
+                        let check_y =
+                            item_bounds.y + (self.item - super::checkbox_glyph::GLYPH_SIZE) / 2.0;
                         super::checkbox_glyph::draw(
                             renderer,
                             Point::new(check_x, check_y),
@@ -736,6 +781,30 @@ mod tests {
         assert!(down.y >= high.y + high.height, "{down:?}");
     }
 
+    /// In a window lower than the menu every row is there, inside it; in any
+    /// other an item keeps its height.
+    #[test]
+    fn a_low_window_holds_every_row() {
+        let mut rows: Vec<_> = (0..10).map(|n| make_item(&n.to_string(), false)).collect();
+        rows.insert(4, mode_menu_separator());
+        let menu = make_menu(rows);
+        for height in 240..900_u16 {
+            let window = Size::new(564.0, f32::from(height));
+            let trigger = Rectangle::new(
+                Point::new(460.0, window.height - 63.0),
+                Size::new(28.0, 28.0),
+            );
+            let item = menu.item_height(window);
+            let at = menu_bounds(trigger, menu.menu_inner_height(item), window, false);
+            assert!(at.y >= WINDOW_INSET, "{height}: {at:?}");
+            assert!(
+                at.y + at.height <= window.height - WINDOW_INSET + 0.01,
+                "{height}: {at:?}"
+            );
+            assert_eq!(item == MENU_ITEM_HEIGHT, height >= 305, "{height}: {item}");
+        }
+    }
+
     #[test]
     fn any_active_returns_false_for_all_inactive() {
         let menu = make_menu(vec![make_item("a", false), make_item("b", false)]);
@@ -771,13 +840,13 @@ mod tests {
             make_item("c", false),
         ]);
         let expected = MENU_ITEM_HEIGHT * 3.0 + MENU_SEPARATOR_ROW_HEIGHT;
-        assert_eq!(menu.menu_inner_height(), expected);
+        assert_eq!(menu.menu_inner_height(MENU_ITEM_HEIGHT), expected);
     }
 
     #[test]
     fn empty_rows_produce_zero_inner_height() {
         let menu = make_menu(Vec::new());
-        assert_eq!(menu.menu_inner_height(), 0.0);
+        assert_eq!(menu.menu_inner_height(MENU_ITEM_HEIGHT), 0.0);
         assert!(!menu.any_active());
     }
 
@@ -806,6 +875,7 @@ mod tests {
             on_open_change: &on_open_change,
             check_handle: &check_handle,
             rows: &rows,
+            item: MENU_ITEM_HEIGHT,
             bounds: Rectangle::default(),
         };
         let label_at = |y: f32| overlay.enabled_item_at(y).map(|item| item.label.clone());

@@ -57,6 +57,9 @@ impl GenresPage {
             GenresMessage::SetOpenMenu,
             data.columns_at,
         );
+        let columns = data
+            .list
+            .menu(columns, &self.list_columns, |_| None, GenresMessage::List);
 
         // Auto-hide toolbar: collapse to a hairline when enabled and not
         // currently revealed (hover / active search / hotkey window).
@@ -90,10 +93,13 @@ impl GenresPage {
                         crate::widgets::SlotListPageMessage::CenterOnPlaying,
                     )));
                 }
+                btns.extend(data.layout_button(GenresMessage::List));
+
                 btns.push(HeaderButton::Menu(columns));
                 btns
             },
             // Roulette is main-pane only — see Albums view for rationale.
+            sort_actions: Vec::new(),
             on_roulette: if data.in_browsing_panel {
                 None
             } else {
@@ -151,9 +157,8 @@ impl GenresPage {
             )
         };
 
-        use crate::widgets::slot_list::{SlotListConfig, slot_list_view_with_scroll};
+        use crate::widgets::slot_list::SlotListConfig;
 
-        let select_header_visible = data.chrome.select_visible;
         let slot_list_chrome = data.chrome.height();
 
         // Create layout config BEFORE empty checks to route empty states through
@@ -174,11 +179,11 @@ impl GenresPage {
             return widgets::base_slot_list_empty_state(header, "Loading...", &layout_config);
         }
 
-        // If no genres match search, show message but keep the header
+        // Nothing to show: say why, but keep the header
         if data.genres.is_empty() {
             return widgets::base_slot_list_empty_state(
                 header,
-                "No genres match your search.",
+                self.common.empty_message(Noun::GENRE),
                 &layout_config,
             );
         }
@@ -189,70 +194,10 @@ impl GenresPage {
             SlotListConfig::with_dynamic_slots(data.window_height, data.chrome.effective())
                 .with_modifiers(data.modifiers);
 
-        // Capture values needed in closure
-        let genres = data.genres; // Borrow slice to extend lifetime
-        let genre_artwork = data.genre_artwork;
-        let open_menu_for_rows = data.open_menu;
-
-        // Build flattened list (genres + injected albums when expanded)
-        let flattened = self.expansion.build_flattened_list(genres, |g| &g.id);
-
-        // Render slot list using generic component with item renderer closure
-        let slot_list_content = slot_list_view_with_scroll(
-            &self.common.slot_list,
-            &flattened,
-            &config,
-            GenresMessage::SlotList(crate::widgets::SlotListPageMessage::ScrollUp),
-            GenresMessage::SlotList(crate::widgets::SlotListPageMessage::ScrollDown),
-            crate::views::scroll_seek_msg(flattened.len(), GenresMessage::SlotList),
-            Some(crate::widgets::slot_list::SlotHoverCallback::for_slot_list(
-                GenresMessage::SlotList,
-            )),
-            |entry, ctx| match entry {
-                SlotListEntry::Parent(genre) => {
-                    let row = self.render_genre_row(
-                        genre,
-                        &ctx,
-                        genre_artwork,
-                        data.album_art,
-                        data.stable_viewport,
-                        open_menu_for_rows,
-                    );
-                    crate::widgets::slot_list::wrap_with_select_column_for(
-                        select_header_visible,
-                        &ctx,
-                        GenresMessage::SlotList,
-                        row,
-                    )
-                }
-                SlotListEntry::Child(album, _parent_genre_id) => {
-                    let sub_index_label =
-                        self.expansion
-                            .child_sub_index_label(ctx.item_index, genres, |g| &g.id);
-                    let row = self.render_album_row(
-                        album,
-                        &ctx,
-                        &sub_index_label,
-                        crate::views::RowCovers {
-                            minis: data.album_art,
-                            placeholders: data.placeholders,
-                        },
-                        data.stable_viewport,
-                        open_menu_for_rows,
-                    );
-                    crate::widgets::slot_list::wrap_with_select_column_for(
-                        select_header_visible,
-                        &ctx,
-                        GenresMessage::SlotList,
-                        row,
-                    )
-                }
-            },
-        );
-
-        // Wrap slot list content with standard background (prevents color bleed-through)
-        use crate::widgets::slot_list::slot_list_background_container;
-        let slot_list_content = slot_list_background_container(slot_list_content);
+        let slot_list_content = match (data.columns, self.common.slot_list.list()) {
+            (Some(ticks), Some(list)) => self.list(&data, list.viewport(), config, ticks),
+            _ => self.slots(&data, &config),
+        };
 
         // The artwork column, unless the pane layout's Browsing Art pane draws
         // this panel in the view's place.
@@ -274,12 +219,87 @@ impl GenresPage {
         )
     }
 
+    /// The view's rows as slots.
+    fn slots<'a>(
+        &'a self,
+        data: &GenresViewData<'a>,
+        config: &crate::widgets::slot_list::SlotListConfig,
+    ) -> Element<'a, GenresMessage> {
+        use crate::widgets::slot_list::slot_list_view_with_scroll;
+
+        // Capture values needed in closure
+        let genres = data.genres; // Borrow slice to extend lifetime
+        let genre_artwork = data.genre_artwork;
+        let open_menu_for_rows = data.open_menu;
+
+        // Build flattened list (genres + injected albums when expanded)
+        let flattened = self.expansion.build_flattened_list(genres, |g| &g.id);
+
+        // Render slot list using generic component with item renderer closure
+        let slot_list_content = slot_list_view_with_scroll(
+            &self.common.slot_list,
+            &flattened,
+            config,
+            GenresMessage::SlotList(crate::widgets::SlotListPageMessage::NavigateUp),
+            GenresMessage::SlotList(crate::widgets::SlotListPageMessage::NavigateDown),
+            crate::views::scroll_seek_msg(flattened.len(), GenresMessage::SlotList),
+            Some(crate::widgets::slot_list::SlotHoverCallback::for_slot_list(
+                GenresMessage::SlotList,
+            )),
+            |entry, ctx| match entry {
+                SlotListEntry::Parent(genre) => {
+                    let row = self.render_genre_row(
+                        genre,
+                        &ctx,
+                        genre_artwork,
+                        data.album_art,
+                        data.stable_viewport,
+                        open_menu_for_rows,
+                    );
+                    crate::widgets::slot_list::wrap_with_select_column_for(
+                        data.chrome.select_visible,
+                        &ctx,
+                        GenresMessage::SlotList,
+                        row,
+                    )
+                }
+                SlotListEntry::Child(album, _parent_genre_id) => {
+                    let sub_index_label =
+                        self.expansion
+                            .child_sub_index_label(ctx.item_index, genres, |g| &g.id);
+                    let row = self.render_album_row(
+                        album,
+                        &ctx,
+                        &sub_index_label,
+                        crate::views::RowCovers {
+                            minis: data.album_art,
+                            placeholders: data.placeholders,
+                        },
+                        data.stable_viewport,
+                        open_menu_for_rows,
+                    );
+                    crate::widgets::slot_list::wrap_with_select_column_for(
+                        data.chrome.select_visible,
+                        &ctx,
+                        GenresMessage::SlotList,
+                        row,
+                    )
+                }
+            },
+        );
+
+        // Wrap slot list content with standard background (prevents color bleed-through)
+        crate::widgets::slot_list::slot_list_background_container(slot_list_content)
+    }
+
     /// The view's artwork panel: the centred genre's collage (the parent
     /// genre's under an expanded album), or one cover for a genre of one
     /// album. Drawn in the view's own artwork column
     /// ([`PanelShape::FollowColumnMode`]) and, with the pane layout's
     /// Browsing Art pane on screen, in that pane instead, at the pane's shape (a
     /// collage stays a square in both).
+    ///
+    /// [`PanelShape::FollowColumnMode`]: crate::widgets::base_slot_list_layout::PanelShape::FollowColumnMode
     pub(crate) fn artwork_panel<'a>(
         &'a self,
         data: &GenresViewData<'a>,

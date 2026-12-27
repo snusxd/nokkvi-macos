@@ -4,16 +4,23 @@ use crate::{
     audio::eq::{EQ_BAND_COUNT, EqBand, EqMode},
     types::{
         hotkey_config::HotkeyConfig,
+        library_lists::LibraryList,
+        list_columns::{
+            AlbumsListColumn, ArtistsListColumn, GenresListColumn, LibraryListColumn,
+            PlaylistsListColumn, QueueListColumns, SimilarListColumn, SongsListColumn,
+        },
+        name_set::NameSet,
         player_settings::{
             ArtworkColumnMode, ArtworkCover, ArtworkResolution, ArtworkStretchFit, BitPerfectMode,
             CollapsedAppearance, CoverBeatStrength, CoverCardPosition, CoverCardSurface,
             CoverPaneFit, CrossfadeCurve, EnterBehavior, FadeOnSkip, FontWeight, IconSet,
-            LibraryPageSize, LyricsAlignment, LyricsBackdropBlur, LyricsMode, LyricsOtherLines,
-            LyricsWordHighlight, NavDisplayMode, NavLayout, NormalizationLevel, OverCoverStyle,
-            PlayerBarStyle, RatingReminderTrigger, RoundedMode, ScrollbarVisibility, SeekbarStyle,
-            SlotRowHeight, SongChangeNotification, StreamFormat, StreamMaxBitrate,
-            StripClickAction, StripSeparator, TheaterControls, ToolbarStyle, TrackArtwork,
-            TrackInfoDisplay, VerboseConfig, VisualizationMode, VolumeNormalizationMode,
+            LibraryPageSize, ListRowHeight, ListSpacing, LyricsAlignment, LyricsBackdropBlur,
+            LyricsMode, LyricsOtherLines, LyricsWordHighlight, NavDisplayMode, NavLayout,
+            NormalizationLevel, OverCoverStyle, PlayerBarStyle, QueueLayout, RatingReminderTrigger,
+            RoundedMode, ScrollbarVisibility, SeekbarStyle, SkipLowRated, SlotRowHeight,
+            SongChangeNotification, StreamFormat, StreamMaxBitrate, StripClickAction,
+            StripSeparator, TheaterControls, ToolbarStyle, TrackArtwork, TrackInfoDisplay,
+            VerboseConfig, VisualizationMode, VolumeNormalizationMode,
             deserialize_bit_perfect_with_bool_compat, deserialize_rounded_mode_with_bool_compat,
             deserialize_string_list_lenient, deserialize_verbose_config_with_bool_compat,
         },
@@ -94,36 +101,37 @@ crate::player_settings_schema! {
     /// e.g. "/music/Library" for local Navidrome, or "/mnt/nas/music" for NFS mounts.
     #[serde(default)]
     same local_music_path: String = String::new(),
-    /// Rounded corners mode (default: `On`).
+    /// Rounded corners mode (default: `PlayerOnly`).
     ///
     /// Field-level shim accepts legacy bool values (`true` → `On`,
     /// `false` → `Off`) for configs written before the tri-state migration.
     #[serde( default, deserialize_with = "deserialize_rounded_mode_with_bool_compat" )]
-    same rounded_mode: RoundedMode = RoundedMode::On,
+    same rounded_mode: RoundedMode = RoundedMode::PlayerOnly,
     /// Navigation layout mode (default: Top = horizontal bar)
     #[serde(default)]
     same nav_layout: NavLayout = NavLayout::default(),
-    /// Navigation display mode (default: TextOnly)
+    /// Navigation display mode (default: TextAndIcons)
     #[serde(default)]
-    same nav_display_mode: NavDisplayMode = NavDisplayMode::default(),
+    same nav_display_mode: NavDisplayMode = NavDisplayMode::TextAndIcons,
     /// Track info display mode (off / player bar / top bar)
     #[serde(default)]
     same track_info_display: TrackInfoDisplay = TrackInfoDisplay::PlayerBarAbove,
-    /// Slot list row density (default: Default = 70px)
+    /// Row density of lists and slots (Compact on a new install)
     #[serde(default)]
     same slot_row_height: SlotRowHeight = SlotRowHeight::Compact,
     /// Whether the opacity gradient on non-center slots is enabled (default: false)
     #[serde(default = "default_opacity_gradient")]
     same opacity_gradient: bool = default_opacity_gradient(),
-    /// Whether the accent color follows the playing cover (default: false).
-    /// The cover's color is fitted to the active theme's backgrounds in
+    /// Whether the accent color follows the playing cover (on for a new
+    /// install; a missing key is off). The cover's color is fitted to the active theme's backgrounds in
     /// memory; the theme file is never written.
     #[serde(default)]
-    same dynamic_accent: bool = false,
+    same dynamic_accent: bool = true,
     /// Whether the visualizer gradients (Bars, Lines, Scope, themed MilkDrop
-    /// presets) follow the playing cover (default: false). In memory only.
+    /// presets) follow the playing cover (on for a new install; a missing key
+    /// is off). In memory only.
     #[serde(default)]
-    same dynamic_visualizer: bool = false,
+    same dynamic_visualizer: bool = true,
     /// Whether clickable text links in slot list items are enabled (default: false)
     #[serde(default)]
     same slot_text_links: bool = false,
@@ -132,6 +140,42 @@ crate::player_settings_schema! {
     /// the bar entirely.
     #[serde(default)]
     same scrollbar_visibility: ScrollbarVisibility = ScrollbarVisibility::default(),
+    /// How the Queue lays its rows out (default `Albums`; a store without the
+    /// key was written under `Slots`).
+    #[serde(default)]
+    same queue_layout: QueueLayout = QueueLayout::Albums,
+    /// How many lines a row takes in every list, the Queue's too (default
+    /// `OneLine`; a store without the key was written under `TwoLines`). It was
+    /// the Queue's alone, and never released so.
+    #[serde(default, alias = "queue_row_height")]
+    same list_row_height: ListRowHeight = ListRowHeight::OneLine,
+    /// The room a row of a list has on top of what its letters need (default
+    /// `Medium`; a store without the key was written under `Tight`).
+    #[serde(default)]
+    same list_spacing: ListSpacing = ListSpacing::Medium,
+    /// The views that draw a list instead of slots, by name (default every
+    /// one; a store without the key was written under none).
+    #[serde(default)]
+    same library_lists: NameSet = NameSet::all::<LibraryList>(),
+    /// The columns of the Queue's List and Albums layouts: Slots' plus the
+    /// artist (the default) until the first tick made there, then a list of
+    /// their own.
+    #[serde(default)]
+    same queue_list_columns: QueueListColumns = QueueListColumns::default(),
+    /// The columns of each library view's list, whatever its Slots shows. A
+    /// store without the key was written under `starting()`.
+    #[serde(default = "SongsListColumn::starting")]
+    same songs_list_columns: NameSet = SongsListColumn::shipped(),
+    #[serde(default = "AlbumsListColumn::starting")]
+    same albums_list_columns: NameSet = AlbumsListColumn::shipped(),
+    #[serde(default = "ArtistsListColumn::starting")]
+    same artists_list_columns: NameSet = ArtistsListColumn::shipped(),
+    #[serde(default = "GenresListColumn::starting")]
+    same genres_list_columns: NameSet = GenresListColumn::shipped(),
+    #[serde(default = "PlaylistsListColumn::starting")]
+    same playlists_list_columns: NameSet = PlaylistsListColumn::shipped(),
+    #[serde(default = "SimilarListColumn::starting")]
+    same similar_list_columns: NameSet = SimilarListColumn::shipped(),
     /// Which icon family the UI renders (default `Phosphor`). Missing keys fill
     /// from `IconSet::default()` (Phosphor), so configs without the key adopt
     /// Phosphor on upgrade; pick `Lucide` to keep the original outline set.
@@ -153,7 +197,7 @@ crate::player_settings_schema! {
     #[serde(default, deserialize_with = "deserialize_string_list_lenient")]
     same nav_tab_order: Vec<String> = Vec::new(),
     /// The nav items the bars leave out, as their keys: a tab's key (`queue`,
-    /// `albums`, …), `harbour` for the Harbour button, `libraries` for the
+    /// `albums`, …), `harbour` for Harbour, `libraries` for the
     /// library picker. Set in Settings → Interface → Navigation or from a
     /// tab's right-click menu. Empty = everything shows; the UI drops unknown
     /// keys. Its own key beside `nav_tab_order`, which stays a full order, so
@@ -163,7 +207,7 @@ crate::player_settings_schema! {
     /// The player bar's mode buttons the user keeps in the bar's overflow
     /// menu only (mode keys: `shuffle`, `repeat`, `consume`, `autoplay`,
     /// `crossfade`, `bit_perfect`, `eq`, `visualizer`, `sfx`, `lyrics`).
-    /// Set in Settings → Interface → Player Bar. Empty = every button shows
+    /// Set in Settings → Interface → Player. Empty = every button shows
     /// while the bar has room; the UI drops unknown keys.
     #[serde(default, deserialize_with = "deserialize_string_list_lenient")]
     same player_bar_menu_modes: Vec<String> = Vec::new(),
@@ -183,7 +227,7 @@ crate::player_settings_schema! {
     same player_bar_over_cover_style: OverCoverStyle = OverCoverStyle::default(),
     /// What the Over the Cover card is drawn on: the cover's main colour,
     /// toned for the theme's text, or the theme's raised surface (default:
-    /// Tinted).
+    /// Theme; a store without the key was written under Tinted).
     #[serde(default)]
     same player_bar_card_surface: CoverCardSurface = CoverCardSurface::default(),
     /// Where the Over the Cover card sits on its cover: along the top edge,
@@ -192,7 +236,7 @@ crate::player_settings_schema! {
     same player_bar_card_position: CoverCardPosition = CoverCardPosition::default(),
     /// Whether the Over the Cover card (or bar) slides away once the pointer
     /// rests or leaves its cover (default: true). Off, it stays up while it
-    /// sits on a cover; floating, it still slides away.
+    /// sits on a cover.
     #[serde(default = "default_true")]
     same player_bar_over_cover_auto_hide: bool = true,
     /// Whether the plain number keys open the tab in that place of the order
@@ -200,9 +244,10 @@ crate::player_settings_schema! {
     #[serde(default)]
     same number_keys_follow_tab_order: bool = false,
     /// The window's pane layout as a spec (`row(62, main, queue)`, see
-    /// `types::pane_layout`), set by the layout editor. Empty = the default
-    /// layout, the main view alone; the UI falls back to it on a spec it
-    /// can't read.
+    /// `types::pane_layout`), set by the layout editor. A new install starts
+    /// without a shipped-layout constant. Empty = the main view alone, which is also what
+    /// a store without the key means and what the UI falls back to on a spec
+    /// it can't read.
     #[serde(default)]
     same pane_layout: String = String::new(),
     /// The layouts the user saved under a name, one `"<name>: <spec>"` entry
@@ -223,6 +268,12 @@ crate::player_settings_schema! {
     /// and the Compact toolbar only.
     #[serde(default = "default_true")]
     same nav_one_strip: bool = true,
+    /// Whether One Strip's line shows one button, the current view's, with a
+    /// menu of the others in place of the tabs (Single View Button; default:
+    /// true; a store without the key was written under false). It acts only
+    /// where the line is drawn.
+    #[serde(default)]
+    same nav_view_button: bool = true,
     /// Whether the app menu button sits at the END of the navigation (the
     /// top bar's right, the sidebar's bottom) instead of its start.
     #[serde(default)]
@@ -345,6 +396,11 @@ crate::player_settings_schema! {
     /// appending songs like the last ones played (default false — opt-in).
     #[serde(default)]
     same autoplay_enabled: bool = false,
+    /// The Skip Low-Rated Songs setting: the highest rating Autoplay and
+    /// Instant Mix leave out of the songs they pick themselves (default One
+    /// Star, the rule they always had). Unrated songs always stay in.
+    #[serde(default)]
+    same skip_low_rated: SkipLowRated = SkipLowRated::OneStar,
     /// What queue songs stream as: Original (the default) plays every file
     /// as it is; Opus / MP3 ask the server for a smaller copy of the songs
     /// `types::stream_quality::stream_params` picks.
@@ -397,7 +453,8 @@ crate::player_settings_schema! {
     /// true). Only affects `TrackInfoDisplay::MiniPlayer`.
     #[serde(default = "default_true")]
     same mini_player_show_artwork: bool = true,
-    /// The player bar's shape (default: Standard). The mini player was a
+    /// Which player bar is drawn while the player is a bar (default:
+    /// Standard). The mini player was a
     /// choice of `track_info_display` before; `settle_player_bar_style`
     /// carries such a config over.
     #[serde(default)]
@@ -538,10 +595,10 @@ crate::player_settings_schema! {
     /// Per-view column-visibility toggles — flattened so every
     /// `<view>_show_<col>` key stays a TOP-LEVEL key on the persisted JSON
     /// wire (pinned by `persisted_column_keys_stay_flat_on_the_json_wire`).
-    /// Missing keys fill from `ViewColumns::default()` — the single source
-    /// of truth for the shipped column defaults.
+    /// Missing keys fill from `ViewColumns::default()`; a new install starts
+    /// with `ViewColumns::shipped()`.
     #[serde(flatten)]
-    same view_columns: ViewColumns = ViewColumns::default(),
+    same view_columns: ViewColumns = ViewColumns::shipped(),
     /// Whether the metadata text overlay is rendered on the large artwork in Albums view.
     #[serde(default = "default_true")]
     same albums_artwork_overlay: bool = true,
@@ -649,12 +706,6 @@ crate::player_settings_schema! {
     live_only visualizer: crate::types::visualizer_config::VisualizerConfig,
 }
 impl PersistedPlayerSettings {
-    /// Clamp every bounded numeric knob into the range its setter enforces.
-    ///
-    /// Runs after config.toml is applied (startup and hot-reload), because a
-    /// hand-edited value never passes through a setter. Same pattern as
-    /// `VisualizerConfig::validate`: NaN snaps to the low bound. The bounds are
-    /// the shared constants the setters and sliders also use.
     /// Carry a config from before the mini player became the player bar's
     /// own style: `track_info_display = "mini_player"` reads as the Mini
     /// Player style with no strip. Runs on every load (the saved state and
@@ -667,6 +718,12 @@ impl PersistedPlayerSettings {
         }
     }
 
+    /// Clamp every bounded numeric knob into the range its setter enforces.
+    ///
+    /// Runs after config.toml is applied (startup and hot-reload), because a
+    /// hand-edited value never passes through a setter. Same pattern as
+    /// `VisualizerConfig::validate`: NaN snaps to the low bound. The bounds are
+    /// the shared constants the setters and sliders also use.
     pub fn validate(&mut self) {
         self.settle_player_bar_style();
 
@@ -1036,16 +1093,14 @@ mod tests {
     }
 
     /// Wire-format pin (defaults): the serde fill value for a MISSING column
-    /// key must equal the struct `Default` for every column toggle. Sparse
-    /// redb rows written before a column existed must read back as the
-    /// shipped default — if the two ever diverge, an upgrade silently flips
-    /// columns for existing users.
+    /// key is `ViewColumns::default()`, the frozen reading config.toml has for
+    /// it too, never what a new install starts with (`ViewColumns::shipped`):
+    /// an upgrade would silently flip columns for existing users.
     #[test]
-    fn persisted_missing_column_keys_fill_from_struct_defaults() {
+    fn persisted_missing_column_keys_fill_with_what_absence_means() {
         let filled: PersistedPlayerSettings = serde_json::from_str("{}").expect("deserialize");
         let filled = serde_json::to_value(filled).expect("serialize filled");
-        let defaults =
-            serde_json::to_value(PersistedPlayerSettings::default()).expect("serialize defaults");
+        let defaults = serde_json::to_value(ViewColumns::default()).expect("serialize defaults");
 
         let mut checked = 0_usize;
         for (key, default_value) in defaults.as_object().expect("object") {
@@ -1053,7 +1108,7 @@ mod tests {
                 assert_eq!(
                     filled.get(key),
                     Some(default_value),
-                    "serde fill for missing `{key}` diverges from the struct default"
+                    "serde fill for missing `{key}` diverges from config.toml's"
                 );
                 checked += 1;
             }

@@ -308,7 +308,7 @@ impl Nokkvi {
         )
     }
 
-    /// Mini-only counterpart to [`handle_load_collage_artwork`] for
+    /// Mini-only counterpart to [`Self::handle_load_collage_artwork`] for
     /// non-centered viewport items, which only display the mini in their
     /// slot row (the 3×3 collage panel only renders for the centered
     /// item). Skipping the up-to-9 tile fetches per non-center slot drops
@@ -339,14 +339,14 @@ impl Nokkvi {
                 } else {
                     let client = match auth_vm.get_client().await {
                         Some(c) => c,
-                        None => return (entity_id, None),
+                        None => return (entity_id, None, Vec::new()),
                     };
                     fetch_album_ids_fn(client, server_url, subsonic_credential, entity_id.clone())
                         .await
                 };
 
                 if album_ids.is_empty() {
-                    return (entity_id, None);
+                    return (entity_id, None, album_ids);
                 }
 
                 let mini_handle = albums_vm
@@ -355,13 +355,14 @@ impl Nokkvi {
                     .ok()
                     .map(image::Handle::from_bytes);
 
-                (entity_id, mini_handle)
+                (entity_id, mini_handle, album_ids)
             },
-            move |(entity_id, mini_handle)| {
+            move |(entity_id, mini_handle, album_ids)| {
                 Message::Artwork(ArtworkMessage::CollageMiniLoaded(
                     target,
                     entity_id,
                     mini_handle,
+                    album_ids,
                 ))
             },
         )
@@ -509,13 +510,30 @@ impl Nokkvi {
         )
     }
 
-    /// Put `album_ids` on the target list's row `item_id`, if it is listed.
+    /// The album ids the target list's row `item_id` has now, if it is listed.
+    fn collage_row_album_ids(&self, target: CollageTarget, item_id: &str) -> Option<&[String]> {
+        match target {
+            CollageTarget::Genre => (self.library.genres.iter())
+                .find(|g| g.id == item_id)
+                .map(|g| g.artwork_album_ids.as_slice()),
+            CollageTarget::Playlist => (self.library.playlists.iter())
+                .find(|p| p.id == item_id)
+                .map(|p| p.artwork_album_ids.as_slice()),
+        }
+    }
+
+    /// Put `album_ids` on the target list's row `item_id`, if it is listed. The
+    /// ones it has already change nothing: a list asks for the covers of
+    /// changed rows, so one that fails would be asked for without end.
     fn set_collage_row_album_ids(
         &mut self,
         target: CollageTarget,
         item_id: &str,
         album_ids: Vec<String>,
     ) {
+        if self.collage_row_album_ids(target, item_id) == Some(album_ids.as_slice()) {
+            return;
+        }
         match target {
             CollageTarget::Genre => {
                 self.library
@@ -558,11 +576,19 @@ impl Nokkvi {
         target: CollageTarget,
         item_id: String,
         handle_opt: Option<image::Handle>,
+        album_ids: Vec<String>,
     ) -> Task<Message> {
         let cache = self.collage_cache_mut(target);
         cache.pending.remove(&item_id);
         if let Some(handle) = handle_opt {
-            cache.mini.put(item_id, handle);
+            cache.mini.put(item_id.clone(), handle);
+        }
+        // The prefetch may have come back without them; a row that has its ids
+        // keeps those.
+        let bare = self.collage_row_album_ids(target, &item_id) == Some(&[]);
+        if bare && !album_ids.is_empty() {
+            self.set_collage_row_album_ids(target, &item_id, album_ids);
+            return Task::batch(self.quad_prefetch_tasks(target));
         }
         Task::none()
     }
@@ -610,7 +636,11 @@ impl Nokkvi {
         target: CollageTarget,
         results: Vec<CollageIds>,
     ) -> Task<Message> {
-        tracing::debug!(" Collage ids landed for {} {target:?} items", results.len());
+        let empty = results.iter().filter(|it| it.album_ids.is_empty()).count();
+        tracing::debug!(
+            " Collage ids landed for {} {target:?} items, {empty} of them without any",
+            results.len()
+        );
         let (mut filled, mut changed) = (false, false);
         for CollageIds {
             id,
@@ -671,40 +701,6 @@ fn collage_handles_with_mini(
     (mini, handles)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The first tile is the row mini (same handle, so one download and one
-    /// texture); failed tiles drop out of the collage.
-    #[test]
-    fn first_collage_tile_doubles_as_the_mini() {
-        let (mini, handles) = collage_handles_with_mini(vec![Some(vec![1]), None, Some(vec![3])]);
-        assert_eq!(handles.len(), 2);
-        let mini = mini.expect("first tile loaded, so the mini is set");
-        assert_eq!(mini.id(), handles[0].id());
-    }
-
-    /// The prefetch order walks outward from the centre, one below then one
-    /// above, and a centre past the end starts at the last row.
-    #[test]
-    fn nearest_first_walks_outward_from_the_centre() {
-        let order = |len, centre| nearest_first(len, centre).collect::<Vec<_>>();
-        assert_eq!(order(4, 1), [1, 2, 0, 3]);
-        assert_eq!(order(5, 0), [0, 1, 2, 3, 4]);
-        assert_eq!(order(5, 9), [4, 3, 2, 1, 0]);
-        assert!(order(0, 0).is_empty());
-    }
-
-    /// A failed first tile leaves no mini, even when later tiles loaded.
-    #[test]
-    fn failed_first_tile_leaves_no_mini() {
-        let (mini, handles) = collage_handles_with_mini(vec![None, Some(vec![2])]);
-        assert!(mini.is_none());
-        assert_eq!(handles.len(), 1);
-    }
-}
-
 /// What one collage id prefetch does with a list's rows.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct CollageIdPlan {
@@ -750,4 +746,38 @@ fn nearest_first(len: usize, centre: usize) -> impl Iterator<Item = usize> {
             below.into_iter().chain(above)
         })
         .take(len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first tile is the row mini (same handle, so one download and one
+    /// texture); failed tiles drop out of the collage.
+    #[test]
+    fn first_collage_tile_doubles_as_the_mini() {
+        let (mini, handles) = collage_handles_with_mini(vec![Some(vec![1]), None, Some(vec![3])]);
+        assert_eq!(handles.len(), 2);
+        let mini = mini.expect("first tile loaded, so the mini is set");
+        assert_eq!(mini.id(), handles[0].id());
+    }
+
+    /// The prefetch order walks outward from the centre, one below then one
+    /// above, and a centre past the end starts at the last row.
+    #[test]
+    fn nearest_first_walks_outward_from_the_centre() {
+        let order = |len, centre| nearest_first(len, centre).collect::<Vec<_>>();
+        assert_eq!(order(4, 1), [1, 2, 0, 3]);
+        assert_eq!(order(5, 0), [0, 1, 2, 3, 4]);
+        assert_eq!(order(5, 9), [4, 3, 2, 1, 0]);
+        assert!(order(0, 0).is_empty());
+    }
+
+    /// A failed first tile leaves no mini, even when later tiles loaded.
+    #[test]
+    fn failed_first_tile_leaves_no_mini() {
+        let (mini, handles) = collage_handles_with_mini(vec![None, Some(vec![2])]);
+        assert!(mini.is_none());
+        assert_eq!(handles.len(), 1);
+    }
 }

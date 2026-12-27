@@ -102,6 +102,10 @@ pub struct LoginSuccess {
     /// Saved state that couldn't be read, for the user: a sentence each
     /// (`nokkvi_data::services::unreadable`).
     pub unreadable: Vec<String>,
+    /// The config.toml values that couldn't be
+    /// (`SettingsManager::take_load_notice`). Every session reads the file
+    /// again and brings the sentence again: `Nokkvi::told_config_notice`.
+    pub config_notice: Option<String>,
 }
 
 /// Why a login or resume ended without a session.
@@ -327,6 +331,9 @@ pub enum PlaybackMessage {
     Pause,
     Stop,
     NextTrack,
+    /// A Next under Consume found no song: it can have taken the last one out
+    /// of the queue, so the rows are loaded again.
+    QueueRanOut,
     PrevTrack,
     ToggleRandom,
     RandomToggled(bool),
@@ -375,7 +382,6 @@ pub enum PlaybackMessage {
         /// PipeWire graph could be read) — the "who" of the blocker diagnostic.
         holder: Option<String>,
     },
-    Seek(f32),
     /// Move the playhead by this many seconds from wherever the ENGINE is
     /// (negative rewinds). The arithmetic happens in the backend under one
     /// engine-lock acquisition — see `PlaybackController::seek_relative` — so
@@ -767,7 +773,8 @@ pub enum ArtworkMessage {
     LoadCollageMini(CollageTarget, String, String, String, Vec<String>),
     StartCollagePrefetch(CollageTarget),
     CollageAlbumIdsLoaded(CollageTarget, Vec<CollageIds>),
-    CollageMiniLoaded(CollageTarget, String, Option<image::Handle>),
+    /// The tile, and the album ids it was loaded with.
+    CollageMiniLoaded(CollageTarget, String, Option<image::Handle>, Vec<String>),
     CollageLoaded(
         CollageTarget,
         String,
@@ -870,6 +877,8 @@ pub enum SlotListMessage {
     /// Timer-triggered: scrollbar seek settled — load artwork for current viewport.
     /// Fires ~150ms after the last seek event (view, generation_id guard).
     SeekSettled(View, u64),
+    /// The same for a view shown as a list; `None` is the Similar tab.
+    ListRests(Option<View>, u64),
 }
 
 /// Roulette (slot-machine random pick) messages, namespaced under
@@ -908,27 +917,21 @@ pub enum RouletteMessage {
 pub enum NavigationMessage {
     /// Switch the top pane to a new view.
     SwitchView(crate::View),
-    /// A nav tab was dragged to index `to` of the new order (either bar);
-    /// persists `nav_tab_order`.
-    MoveTab {
-        tab: crate::widgets::NavView,
-        to: usize,
-    },
     /// A nav item (a tab, or Harbour) was dragged to index `to` among the
-    /// items a Navigation pane draws, whose strip holds Harbour beside the
-    /// tabs; persists `nav_tab_order`.
+    /// items the navigation draws (a bar or a Navigation pane); persists
+    /// `nav_tab_order`.
     MoveNavItem {
         item: crate::widgets::nav_bar::NavFocus,
         to: usize,
     },
     /// The Escape being pressed dropped a dragged tab back.
     TabDragCancelled,
-    /// A nav item's right-click menu (a tab's, the Harbour button's): hide
+    /// A nav item's right-click menu (a tab's, Harbour's): hide
     /// the item wherever the navigation is drawn (persists
     /// `nav_hidden_items`).
     HideNavItem(crate::widgets::nav_bar::NavItem),
-    /// A nav button's right-click menu: move it to its bar's other end.
-    MoveNavButton(crate::widgets::nav_bar::NavButton),
+    /// The app menu button's right-click menu: move it to its bar's other end.
+    MoveMenuButton,
     /// A play just replaced the queue: show the Queue view, as a switch to
     /// it does. With the queue already on screen in a pane of the layout,
     /// the keyboard stays where the play was started and the queue reloads.
@@ -1293,6 +1296,8 @@ pub enum SplitViewMessage {
     ToggleBrowsingPanel,
     /// Toggle keyboard focus between queue and browser panes.
     SwitchPaneFocus,
+    /// A press landed in this half: the keyboard follows it.
+    PanePressed(crate::state::PaneFocus),
     /// Save current queue as the edited playlist's tracks.
     SavePlaylistEdits,
     /// Playlist edits saved successfully. Carries the server's new `updatedAt`
@@ -1553,6 +1558,12 @@ pub enum EditorMessage {
     },
     /// Shared slot-list navigation/activation/selection/search carrier.
     SlotList(widgets::SlotListPageMessage),
+    /// A step key for the songs shown as a list, and the text field that has
+    /// the caret (`None`: none has).
+    StepKey {
+        down: bool,
+        field: Option<iced::widget::Id>,
+    },
     /// Drag-and-drop reorder within the editor buffer.
     DragReorder(widgets::drag_column::DragEvent),
     /// Remove a single row at the given buffer index.
@@ -1654,9 +1665,11 @@ pub enum TheaterMessage {
     Toggle,
     /// Leave Theater Mode (the theater panel's menu row).
     Exit,
-    /// A mouse move, wheel or press while active: keeps the bar (and the
+    /// A mouse move or press while active: keeps the player (and the
     /// cursor) on screen for another hold.
     Activity,
+    /// The wheel turned while active (`Nokkvi::handle_theater_wheel`).
+    Wheel,
     /// The cursor entered (`true`) or left (`false`) the bar.
     BarHover(bool),
     /// The cursor entered (`true`) or left (`false`) the trigger strip along
@@ -1708,7 +1721,7 @@ pub enum ToastMessage {
 ///
 /// Drives the nav-bar library selector popover and the active-library
 /// filter state on `AppService`. Handler bodies live in
-/// [`crate::update::library_filter`].
+/// `update/library_filter.rs` ([`crate::Nokkvi::handle_library_message`]).
 #[derive(Debug, Clone)]
 pub enum LibraryMessage {
     /// Open or close the library selector popover. `trigger_bounds` is
@@ -1854,14 +1867,15 @@ pub enum SongsLoaderMessage {
 // --- Genres Loader ---------------------------------------------------------
 
 /// Genres loader results — single-shot full-list response (genres are not
-/// paged). `(result, total_count, replace)`; `replace` as on
-/// `AlbumsLoaderMessage::Loaded`.
+/// paged). `(result, total_count, replace, background)`, the last two as on
+/// `PlaylistsLoaderMessage::Loaded`.
 #[derive(Debug, Clone)]
 pub enum GenresLoaderMessage {
     Loaded(
         Result<Vec<nokkvi_data::backend::genres::GenreUIViewData>, String>,
         usize,
         Option<nokkvi_data::types::paged_buffer::ReplaceTicket>,
+        bool,
     ),
 }
 
@@ -1889,6 +1903,9 @@ pub enum PlaylistsLoaderMessage {
 #[derive(Debug, Clone)]
 pub enum QueueLoaderMessage {
     Loaded(Result<Vec<nokkvi_data::backend::queue::QueueSongUIViewData>, String>),
+    /// The Random sort finished: the queue in its new order, to be shown
+    /// around the playing song as the other sorts are.
+    Shuffled(Vec<nokkvi_data::backend::queue::QueueSongUIViewData>),
     /// Remove Duplicates finished: the `entry_id`s the backend dropped
     /// (decided from the live play cursor), for the UI to mirror. Empty
     /// when the queue held no duplicates.
@@ -1896,6 +1913,12 @@ pub enum QueueLoaderMessage {
     /// Clear Queue finished: whether the backend stopped the engine or left
     /// a playing station alone, for the UI to follow the same verdict.
     Cleared(nokkvi_data::services::playback::ClearQueueOutcome),
+    /// Songs dropped from another pane at `at` failed to come, or there were
+    /// none: no load brings them, so none may scroll to that place.
+    DropBroughtNothing {
+        at: usize,
+        then: Box<Message>,
+    },
 }
 
 /// All Harbour shelves, delivered by one joined fetch. Boxed inside
@@ -2029,6 +2052,9 @@ pub enum OpenMenu {
         host: LibraryHost,
         trigger_bounds: iced::Rectangle,
     },
+    /// The menu of the views under One Strip's one view button (Single View
+    /// Button), anchored at the button's bounds.
+    NavViews { trigger_bounds: iced::Rectangle },
 }
 
 impl OpenMenu {
@@ -2052,7 +2078,7 @@ impl OpenMenu {
                 LibraryHost::Bar => MenuAnchor::Chrome,
                 LibraryHost::Toolbar(view) => MenuAnchor::Header(MenuHeader::View(*view)),
             },
-            Self::Hamburger | Self::PlayerModes => MenuAnchor::Chrome,
+            Self::Hamburger | Self::PlayerModes | Self::NavViews { .. } => MenuAnchor::Chrome,
             // In a pane of the content area, like a panel's own menu.
             Self::NavPaneMenu => MenuAnchor::Content,
             Self::Context { id, .. } => match id {
@@ -2062,9 +2088,11 @@ impl OpenMenu {
                 | ContextMenuId::CoverCard
                 | ContextMenuId::CoverCardSong
                 | ContextMenuId::NavTab(_)
-                | ContextMenuId::NavButton(_) => MenuAnchor::Chrome,
+                | ContextMenuId::NavMenuButton => MenuAnchor::Chrome,
                 ContextMenuId::LibraryRow { .. }
                 | ContextMenuId::QueueRow(_)
+                | ContextMenuId::QueueAlbum(_)
+                | ContextMenuId::SongsAlbum(_)
                 | ContextMenuId::EditorRow(_)
                 | ContextMenuId::RadioRow(_)
                 | ContextMenuId::SimilarRow(_)
@@ -2091,6 +2119,7 @@ impl OpenMenu {
             | Self::CheckboxDropdownSimilar { .. }
             | Self::CheckboxDropdownPreview { .. }
             | Self::ToolbarMore { .. }
+            | Self::NavViews { .. }
             | Self::Context { .. }
             | Self::LibrarySelector { .. } => false,
         }
@@ -2160,6 +2189,10 @@ pub enum ContextMenuId {
     LibraryRow { view: View, item_index: usize },
     /// A row in the queue view.
     QueueRow(usize),
+    /// An album header in the queue's Albums layout, by its first row.
+    QueueAlbum(usize),
+    /// The same over the Songs view's list.
+    SongsAlbum(usize),
     /// A row in the playlist-editor view (split-view left pane while editing).
     EditorRow(usize),
     /// A row in the radios view.
@@ -2176,13 +2209,13 @@ pub enum ContextMenuId {
     /// A pane-layout panel that shows the playing song (Now Playing, Cover,
     /// Visualizer, Lyrics): each at most once, so its kind names it.
     LayoutPanel(nokkvi_data::types::pane_layout::PanelKind),
-    /// A nav tab (top bar or sidebar, one bar on screen at a time): its
-    /// one-entry menu hides the tab.
-    NavTab(crate::widgets::NavView),
-    /// The app menu button or the Harbour button on a bar: its one-entry
-    /// menu moves it to the bar's other end.
-    NavButton(crate::widgets::nav_bar::NavButton),
-    /// An item of a Navigation pane (a tab, the Harbour item, the app
+    /// A nav item (top bar or sidebar, one bar on screen at a time): its
+    /// one-entry menu hides the tab or Harbour.
+    NavTab(crate::widgets::nav_bar::NavFocus),
+    /// The app menu button on a bar: its one-entry menu moves it to the bar's
+    /// other end.
+    NavMenuButton,
+    /// An item of a Navigation pane (a tab, Harbour, the app
     /// menu's): the menu its bar twin has, under an id of its own, since a
     /// bar can be on screen beside the pane and one id would open both.
     NavPaneItem(crate::widgets::nav_pane::NavPaneTarget),
@@ -2192,27 +2225,20 @@ impl ContextMenuId {
     /// The hideable nav item this menu hangs from (a bar's or a Navigation
     /// pane's), so the menu goes when the item is hidden.
     pub(crate) fn nav_item(&self) -> Option<crate::widgets::nav_bar::NavItem> {
-        use crate::widgets::{
-            nav_bar::{NavButton, NavItem},
-            nav_pane::NavPaneTarget,
-        };
+        use crate::widgets::nav_pane::NavPaneTarget;
         match self {
-            Self::NavTab(tab) | Self::NavPaneItem(NavPaneTarget::Tab(tab)) => {
-                Some(NavItem::Tab(*tab))
-            }
-            Self::NavButton(NavButton::Harbour)
-            | Self::NavPaneItem(NavPaneTarget::Button(NavButton::Harbour)) => {
-                Some(NavItem::Harbour)
-            }
+            Self::NavTab(item) | Self::NavPaneItem(NavPaneTarget::Item(item)) => Some(item.item()),
             // The app menu's button always stays.
-            Self::NavButton(NavButton::Menu)
-            | Self::NavPaneItem(NavPaneTarget::Button(NavButton::Menu))
+            Self::NavMenuButton
+            | Self::NavPaneItem(NavPaneTarget::Menu)
             | Self::Strip
             | Self::PlayerBar
             | Self::CoverCard
             | Self::CoverCardSong
             | Self::LibraryRow { .. }
             | Self::QueueRow(_)
+            | Self::QueueAlbum(_)
+            | Self::SongsAlbum(_)
             | Self::EditorRow(_)
             | Self::RadioRow(_)
             | Self::SimilarRow(_)
@@ -2453,6 +2479,11 @@ pub enum Message {
     /// `search_input_focused` is set from this
     /// (`Nokkvi::settle_search_focus`).
     SearchFocusSettled(Option<iced::widget::Id>),
+    /// A click outside the open number box in Settings is over, and what it hit
+    /// has had its message: the box saves and closes
+    /// (`Nokkvi::leave_number_box_for`). Carries the widget that holds the
+    /// keyboard since.
+    NumberBoxLeft(Option<iced::widget::Id>),
     /// The pointer moved while a widget held the moves (a slider or a seek
     /// handle dragging), which the cursor stream skips for the cross-pane
     /// drag: the player bar lifted over a cover notes where the pointer
@@ -2528,13 +2559,16 @@ pub enum Message {
     ///
     /// The `Option<u32>` is the Linux input-event code of a key iced has no
     /// name for (`hotkeys::unnamed_key_code`), so it can still be bound. The
-    /// trailing `bool` is winit's key-repeat flag (a held key).
+    /// `bool` is winit's key-repeat flag (a held key). The trailing `char` is
+    /// what the press types (`hotkeys::typed_char`), for a box that takes text:
+    /// the key itself is read without NumLock and Shift.
     RawKeyEvent(
         iced::keyboard::Key,
         Option<u32>,
         iced::keyboard::Modifiers,
         iced::event::Status,
         bool,
+        Option<char>,
     ),
     /// Tracks global keyboard modifiers (shift/ctrl/alt/logo) for mouse interaction (e.g. shift+click)
     ModifiersChanged(iced::keyboard::Modifiers),
@@ -2614,6 +2648,20 @@ pub enum Message {
 }
 
 impl Message {
+    /// The add a drag from the browsing panel or a library pane sends when it
+    /// is let go (`handle_cross_pane_drag_released`).
+    pub fn adds_dropped_rows(&self) -> bool {
+        use crate::widgets::SlotListPageMessage::AddCenterToQueue;
+        matches!(
+            self,
+            Self::Albums(views::AlbumsMessage::SlotList(AddCenterToQueue))
+                | Self::Artists(views::ArtistsMessage::SlotList(AddCenterToQueue))
+                | Self::Genres(views::GenresMessage::SlotList(AddCenterToQueue))
+                | Self::Songs(views::SongsMessage::SlotList(AddCenterToQueue))
+                | Self::Similar(views::SimilarMessage::SlotList(AddCenterToQueue))
+        )
+    }
+
     /// The app's own polling while it idles: the position tick, a frame, and
     /// the tick's engine snapshot coming back. Every other message is
     /// activity that keeps the tick fast (`Nokkvi::tick_interval`).
@@ -2684,6 +2732,12 @@ mod tests {
             (OpenMenu::NavPaneMenu, MenuAnchor::Content),
             (OpenMenu::PlayerModes, MenuAnchor::Chrome),
             (
+                OpenMenu::NavViews {
+                    trigger_bounds: bounds,
+                },
+                MenuAnchor::Chrome,
+            ),
+            (
                 OpenMenu::LibrarySelector {
                     host: LibraryHost::Bar,
                     trigger_bounds: bounds,
@@ -2699,14 +2753,16 @@ mod tests {
             ),
             (at(ContextMenuId::Strip), MenuAnchor::Chrome),
             (
-                at(ContextMenuId::NavTab(crate::widgets::NavView::Songs)),
+                at(ContextMenuId::NavTab(
+                    crate::widgets::nav_bar::NavFocus::Harbour,
+                )),
                 MenuAnchor::Chrome,
             ),
             (at(ContextMenuId::QueueRow(0)), MenuAnchor::Content),
             (at(ContextMenuId::TheaterPanel), MenuAnchor::Content),
             (
                 at(ContextMenuId::NavPaneItem(
-                    crate::widgets::nav_pane::NavPaneTarget::Tab(crate::widgets::NavView::Songs),
+                    crate::widgets::nav_pane::NavPaneTarget::Menu,
                 )),
                 MenuAnchor::Content,
             ),

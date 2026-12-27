@@ -107,7 +107,7 @@ impl Nokkvi {
     /// Whether the settings allow the line: One Strip is on, the navigation is
     /// the top bar with no song info in it, the toolbars are Compact, and no
     /// cover is kept above the lists.
-    fn one_strip_set(&self) -> bool {
+    pub(crate) fn one_strip_set(&self) -> bool {
         self.settings.nav_one_strip
             && theme::nav_layout() == NavLayout::Top
             && theme::track_info_display() != TrackInfoDisplay::TopBar
@@ -255,13 +255,37 @@ impl Nokkvi {
     /// hosts' are ([`Self::sync_strip_host`]). Returns whether that changed.
     pub(crate) fn sync_nav_line(&mut self) -> bool {
         let on_line = self.nav_line().is_line();
-        if on_line == self.layout.nav_on_line {
-            return false;
-        }
-        debug!(" [LAYOUT] the navigation shares its line with a toolbar: {on_line}");
+        let changed = on_line != self.layout.nav_on_line;
         self.layout.nav_on_line = on_line;
         theme::set_nav_on_line(on_line);
-        true
+        if changed {
+            debug!(" [LAYOUT] the navigation shares its line with a toolbar: {on_line}");
+        }
+        changed
+    }
+
+    /// Whether the line shows one view button with a menu in place of the
+    /// tabs: Single View Button, which acts on One Strip's line only.
+    pub(crate) fn draws_view_button(&self) -> bool {
+        self.settings.nav_view_button && self.nav_line().is_line()
+    }
+
+    /// Whether the view button's open menu still has its button and a row.
+    /// Asked only while it is open: the bar's own data answers, so what the
+    /// menu lists and when it closes are one rule.
+    pub(crate) fn view_menu_stands(&self) -> bool {
+        self.nav_bar_view_data_on(self.nav_bar_width(), self.nav_line())
+            .opens_views()
+    }
+
+    /// The view the keyboard highlight starts on (Focus Navigation): the one
+    /// the view button names, which is the line's list, or with tabs the view
+    /// the keys act on.
+    pub(crate) fn nav_focus_start(&self) -> View {
+        match self.nav_line() {
+            NavLine::Shared(view) if self.settings.nav_view_button => view,
+            NavLine::Shared(_) | NavLine::Held | NavLine::TwoStrips => self.current_view,
+        }
     }
 
     /// The width the top navigation lays out against: beside the lowered

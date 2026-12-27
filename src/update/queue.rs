@@ -5,18 +5,78 @@ use std::collections::HashSet;
 use iced::Task;
 use nokkvi_data::{
     backend::queue::QueueSongUIViewData,
-    types::{ItemKind, queue::MoveBatchTarget, queue_sort_mode::QueueSortMode, song::SongCover},
+    types::{
+        ItemKind, player_settings::QueueLayout, queue::MoveBatchTarget,
+        queue_sort_mode::QueueSortMode, song::SongCover,
+    },
     utils::{noun::Noun, reorder::move_block_before, search::ShownRows},
 };
 use tracing::{debug, error, trace};
 
-use super::components::{ArtworkGate, duplicates_removed_text, queue_row_artwork_tasks};
+use super::{
+    components::{ArtworkGate, duplicates_removed_text, queue_row_artwork_tasks},
+    list_target::ListTarget,
+};
 use crate::{
     Nokkvi, View,
     app_message::{ArtworkMessage, Message, NavigationMessage, PlaybackMessage, SplitViewMessage},
-    views::{self, QueueAction, QueueMessage},
-    widgets::{SlotListPageMessage, drag_column::DragEvent},
+    views::{self, QueueAction, QueueMessage, queue::FollowHold},
+    widgets::{
+        SlotListPageMessage, SlotListPageState,
+        drag_column::DragEvent,
+        list_layout::{ListItem, ListShape},
+        list_view::{groups_albums, list_metrics},
+    },
 };
+
+/// The Queue's side of the shared list.
+pub(crate) struct QueueTarget;
+
+impl ListTarget for QueueTarget {
+    const VIEW: Option<View> = Some(View::Queue);
+    const SEARCHES_HERE: bool = true;
+
+    fn common(app: &Nokkvi) -> Option<&SlotListPageState> {
+        Some(&app.queue_page.common)
+    }
+
+    fn common_mut(app: &mut Nokkvi) -> Option<&mut SlotListPageState> {
+        Some(&mut app.queue_page.common)
+    }
+
+    fn shape(app: &Nokkvi) -> Option<ListShape> {
+        Some(ListShape {
+            albums: groups_albums(app.settings.queue_layout)?,
+            metrics: list_metrics(
+                app.list_scale(),
+                app.settings.list_row_height,
+                app.settings.list_spacing,
+            ),
+        })
+    }
+
+    fn revision(app: &Nokkvi) -> (u64, u64) {
+        (app.library.queue_songs.revision(), 0)
+    }
+
+    fn items(app: &Nokkvi) -> Vec<ListItem<'_>> {
+        app.filter_queue_songs()
+            .iter()
+            .map(|song| ListItem {
+                key: song.entry_id,
+                album_id: &song.album_id,
+                disc: song.disc,
+                seconds: song.duration_seconds,
+                plays: song.play_count.unwrap_or(0),
+                ..ListItem::default()
+            })
+            .collect()
+    }
+
+    fn on_show(app: &mut Nokkvi) -> Task<Message> {
+        app.load_queue_viewport_artwork()
+    }
+}
 
 impl Nokkvi {
     /// Resolve a per-row `entry_id` to its current position in
@@ -29,6 +89,36 @@ impl Nokkvi {
             .queue_songs
             .iter()
             .position(|s| s.entry_id == entry_id)
+    }
+
+    /// Save a setting picked in a view's own toolbar. Its Settings row shows
+    /// the same value: rebuild it on the next visit.
+    pub(super) fn pick_toolbar_setting(
+        &mut self,
+        key: &str,
+        label: &str,
+        options: &[&'static str],
+    ) -> Task<Message> {
+        self.settings_page.config_dirty = true;
+        self.handle_settings_general(
+            key.to_string(),
+            nokkvi_data::types::setting_value::SettingValue::Enum {
+                val: label.to_string(),
+                options: options.to_vec(),
+            },
+        )
+    }
+
+    /// Where rows moved above the shown row at `to` go in the backend: above
+    /// that song, or below the last one shown when `to` is past it. The
+    /// backend can hold rows after that one which the Queue has not loaded.
+    /// `None` for an empty queue.
+    pub(crate) fn queue_move_target(&self, to: usize) -> Option<MoveBatchTarget> {
+        let rows = &self.library.queue_songs;
+        match rows.get(to) {
+            Some(song) => Some(MoveBatchTarget::AboveEntry(song.entry_id)),
+            None => Some(MoveBatchTarget::BelowEntry(rows.last()?.entry_id)),
+        }
     }
 
     /// Load the queue's rows: the one place they are built
@@ -44,8 +134,19 @@ impl Nokkvi {
     /// Queue shows (filtered under a search) before a reload replaces them.
     fn focused_queue_entry(&self) -> Option<u64> {
         let list = &self.queue_page.common.slot_list;
-        let row = list.selected_offset?;
+        // A list keeps its cursor on the song however it got there: nothing
+        // re-centres it, so a row dropped above would leave it on another.
+        let cursor = list.list().map(|_| list.viewport_offset);
+        let row = list.selected_offset.or(cursor)?;
         self.filter_queue_songs().get(row).map(|song| song.entry_id)
+    }
+
+    /// [`Self::focused_queue_entry`] where the queue shows as a list, whose
+    /// cursor stays on its song through an edit too; the slots keep their
+    /// place in the queue instead.
+    fn focused_list_entry(&self) -> Option<u64> {
+        self.queue_page.common.slot_list.list()?;
+        self.focused_queue_entry()
     }
 
     /// Put the highlight back on its song after a reload: a row dropped above
@@ -61,14 +162,71 @@ impl Nokkvi {
         let row = rows.iter().position(|song| song.entry_id == entry);
         drop(rows);
         let list = &mut self.queue_page.common.slot_list;
-        let on_screen = row.filter(|&row| {
-            (0..list.slot_count).any(|slot| list.slot_to_item_index(slot, total) == Some(row))
-        });
+        if list.list().is_some() {
+            // The list may be scrolled away from its cursor, so off screen is
+            // no reason to drop it. The wheel's view stays where it is.
+            match row {
+                Some(row) if list.selected_offset.is_some() => list.set_selected(row, total),
+                Some(row) => list.viewport_offset = row,
+                None => list.clear_focus_cursor(),
+            }
+            return;
+        }
+        let on_screen = row.filter(|&row| list.shows_item(row, total));
         match on_screen {
             Some(row) if list.selected_offset_pinned => list.pin_selected(row, total),
             Some(row) => list.set_selected(row, total),
             None => list.clear_focus_cursor(),
         }
+    }
+
+    /// The ticked rows' `entry_id`s and the anchor's, read against the rows
+    /// the Queue shows before a reload replaces them. A plain click's one-row
+    /// marker is no tick: `focused_queue_entry` carries that.
+    fn ticked_queue_entries(&self) -> Option<(HashSet<u64>, Option<u64>)> {
+        let (ticked, anchor) = self.queue_page.common.ticked_rows()?;
+        let rows = self.filter_queue_songs();
+        let entry = |row: usize| rows.get(row).map(|song| song.entry_id);
+        Some((
+            ticked.into_iter().filter_map(entry).collect(),
+            anchor.and_then(entry),
+        ))
+    }
+
+    /// Put the ticks back on their songs after a reload: every song change
+    /// reloads the queue, and Ctrl+D with the ticks gone took the highlighted
+    /// row, the playing one under Auto-Follow. A song that left the queue
+    /// takes its tick along; a replaced queue holds none of them.
+    fn retick_queue_entries(&mut self, ticked: Option<(HashSet<u64>, Option<u64>)>) {
+        let Some((ticked, anchor)) = ticked else {
+            return;
+        };
+        let mut anchor_row = None;
+        let mut ticked_rows = std::collections::BTreeSet::new();
+        for (row, song) in self.filter_queue_songs().iter().enumerate() {
+            if ticked.contains(&song.entry_id) {
+                ticked_rows.insert(row);
+            }
+            if anchor == Some(song.entry_id) {
+                anchor_row = Some(row);
+            }
+        }
+        if ticked_rows.is_empty() {
+            return;
+        }
+        let list = &mut self.queue_page.common.slot_list;
+        // One tick left under the highlight would read as a plain click, which
+        // the next jump drops: a list's cursor stays there without its marker.
+        if ticked_rows.len() == 1
+            && let Some(row) = list
+                .selected_offset
+                .take_if(|row| ticked_rows.contains(row))
+            && list.list().is_some()
+        {
+            list.viewport_offset = row;
+        }
+        list.selected_indices = ticked_rows;
+        list.anchor_index = anchor_row;
     }
 
     pub(crate) fn handle_queue_loaded(
@@ -78,10 +236,38 @@ impl Nokkvi {
         match result {
             Ok(songs) => {
                 let focused = self.focused_queue_entry();
-                self.library.queue_songs = songs;
-                // Drop any stale multi-selection — the new contents may not
-                // line up with the rows the user had selected before the
-                // reload (consume-mode advance, SSE refresh, navigation).
+                let ticked = self.ticked_queue_entries();
+                // A row this queue did not hold is new to the list, so
+                // Auto-Follow has yet to show it.
+                if self
+                    .queue_page
+                    .followed_entry
+                    .is_some_and(|entry| self.queue_position_by_entry_id(entry).is_none())
+                {
+                    self.queue_page.followed_entry = None;
+                }
+                let old: HashSet<u64> = self.queue_entry_ids().into_iter().collect();
+                // Another queue came in, over the one that was here.
+                let replaced =
+                    !old.is_empty() && !songs.iter().any(|song| old.contains(&song.entry_id));
+                if replaced {
+                    self.queue_page.dropped_at = None;
+                }
+                // The songs dropped from another pane, once here.
+                let dropped: HashSet<u64> = songs
+                    .iter()
+                    .skip(self.queue_page.dropped_at.unwrap_or(songs.len()))
+                    .map(|song| song.entry_id)
+                    .take_while(|entry| !old.contains(entry))
+                    .collect();
+                self.library.queue_songs = songs.into();
+                self.forget_replaced_order();
+                if replaced && !self.queue_page.told_scattered {
+                    self.hint_at_scattered_albums();
+                }
+                // The selection holds positions, which name other songs once
+                // the rows change (consume-mode advance, SSE refresh); the
+                // ticks go back on their own songs below.
                 self.queue_page.common.slot_list.clear_multi_selection();
                 // The viewport comes back onto the rows the Queue shows
                 // first (a replaced queue can be shorter than the old offset,
@@ -93,6 +279,25 @@ impl Nokkvi {
                     list.viewport_offset = shown - 1;
                 }
                 self.refocus_queue_entry(focused);
+                self.retick_queue_entries(ticked);
+                if !dropped.is_empty() {
+                    self.queue_page.dropped_at = None;
+                    let rows = self.filter_queue_songs();
+                    let is_new = |song: &QueueSongUIViewData| dropped.contains(&song.entry_id);
+                    let first = rows.iter().position(is_new);
+                    let count = rows.iter().filter(|song| is_new(song)).count();
+                    drop(rows);
+                    if let Some(first) = first {
+                        let list = &mut self.queue_page.common.slot_list;
+                        list.show_dropped(first..first + count);
+                    }
+                }
+                // With no row left to show, the list starts over at its top:
+                // the old cursor would land on a later song of what is queued
+                // next.
+                if shown == 0 {
+                    self.queue_page.common.slot_list.viewport_offset = 0;
+                }
 
                 // Honest sort label: an applied queue sort survives a reload
                 // only while the reloaded order still matches the applied mode.
@@ -168,6 +373,7 @@ impl Nokkvi {
                 if self.settings.auto_follow_playing
                     && self.view_on_screen(View::Queue)
                     && let Some(entry_id) = self.queue_current.entry_id
+                    && self.queue_page.follow_due(entry_id)
                 {
                     tasks.push(Task::done(Message::Queue(
                         views::QueueMessage::FocusCurrentPlaying(entry_id, false),
@@ -233,6 +439,13 @@ impl Nokkvi {
                 self.scrollbar_fade_timer(View::Queue),
                 self.seek_settled_timer(View::Queue),
             ]);
+        }
+
+        // ── The list layouts' scroll ──
+        if let QueueMessage::SlotList(message) = &msg
+            && let Some(task) = self.scroll_list::<QueueTarget>(message)
+        {
+            return task;
         }
 
         // Keep slot_count in sync with the rendered slot list so drag index
@@ -311,6 +524,9 @@ impl Nokkvi {
                 | SlotListPageMessage::ScrollDown
                 | SlotListPageMessage::SetOffset(..)
                 | SlotListPageMessage::ScrollSeek(_)
+                | SlotListPageMessage::ScrollListBy(_)
+                | SlotListPageMessage::ScrollListTo(_)
+                | SlotListPageMessage::SelectRange(..)
                 | SlotListPageMessage::ActivateCenter(_)
                 | SlotListPageMessage::ClickPlay(_)
                 | SlotListPageMessage::SelectionToggle(_)
@@ -331,8 +547,15 @@ impl Nokkvi {
             | QueueMessage::ClickSetRating(..)
             | QueueMessage::ClickToggleStar(_)
             | QueueMessage::ContextMenuAction(..)
+            | QueueMessage::AlbumMenuAction(..)
+            | QueueMessage::SetLayout(_)
+            | QueueMessage::SetRowHeight(_)
+            | QueueMessage::SetSpacing(_)
             | QueueMessage::SortModeSelected(_)
+            | QueueMessage::RestoreOrder
+            | QueueMessage::GroupAlbums
             | QueueMessage::ToggleColumnVisible(_)
+            | QueueMessage::ToggleListColumn(_)
             | QueueMessage::Roulette
             | QueueMessage::EditPlaylist
             | QueueMessage::QuickSavePlaylist
@@ -433,6 +656,26 @@ impl Nokkvi {
                 self.apply_queue_sort(sort_mode, ascending);
                 shown_at = self.queue_search_positions();
             }
+            QueueAction::GroupAlbums => {
+                let moved = self.group_queue_albums();
+                let said = match (moved, self.playing_song_splits_an_album()) {
+                    (true, false) => "Songs grouped by album",
+                    (true, true) => {
+                        "Songs grouped by album. An album on both sides of the playing song stays in two parts."
+                    }
+                    (false, false) => "Albums are already grouped",
+                    (false, true) => {
+                        "Nothing to group: an album on both sides of the playing song stays in two parts."
+                    }
+                };
+                self.toast_info(said);
+                shown_at = self.queue_search_positions();
+            }
+            QueueAction::RestoreOrder => {
+                self.restore_queue_order();
+                self.toast_info("Queue order restored");
+                shown_at = self.queue_search_positions();
+            }
             QueueAction::SearchChanged(_query) => {
                 // NOTE: Don't set search_input_focused or refocus here - text_input manages its own focus.
                 // Setting flag causes race conditions with Escape (text_input captures it, flag stays stale)
@@ -454,6 +697,8 @@ impl Nokkvi {
                         entry_id, idx
                     );
                     self.queue_page.common.slot_list.set_offset(idx, rows.len());
+                    self.queue_page.followed_entry = Some(entry_id);
+                    self.queue_page.follow_hold = None;
                     // Only flash for active user actions (track change, MPRIS).
                     // Suppress for passive callers (view switch, queue reload)
                     // and during progressive queue loading.
@@ -494,21 +739,23 @@ impl Nokkvi {
                 };
 
                 let len = self.library.queue_songs.len();
-                if to <= len && from != to {
+                if to == from || to == from + 1 {
+                    // Let go in its own place: nothing moves, and the song
+                    // takes the highlight as any dropped one does.
+                    let list = &mut self.queue_page.common.slot_list;
+                    list.set_selected(from, len);
+                    list.show_dropped(from..from + 1);
+                } else if to <= len {
                     // Capture the backend target by entry_id BEFORE the
                     // optimistic reorder shifts indices: insert above the row
-                    // currently at `to`, or append when `to` is past the last
-                    // row. Sending entry_ids (not a raw index) lets the backend
+                    // currently at `to`, or below the last one when `to` is past
+                    // it. Sending entry_ids (not a raw index) lets the backend
                     // re-resolve under its own write lock, so a rapid second
                     // drag can't relocate the wrong server-side row — matching
                     // the MoveBatch path.
-                    let target_for_backend = self
-                        .library
-                        .queue_songs
-                        .get(to)
-                        .map_or(MoveBatchTarget::End, |s| {
-                            MoveBatchTarget::AboveEntry(s.entry_id)
-                        });
+                    let Some(target_for_backend) = self.queue_move_target(to) else {
+                        return Task::none();
+                    };
 
                     let item = self.library.queue_songs.remove(from);
                     let insert_at = if from < to { to - 1 } else { to };
@@ -516,10 +763,9 @@ impl Nokkvi {
                     // Keep the highlight on the moved row at its new position
                     // (the view no longer knows `from`, so the cursor lives here).
                     let new_len = self.library.queue_songs.len();
-                    self.queue_page
-                        .common
-                        .slot_list
-                        .set_selected(insert_at, new_len);
+                    let list = &mut self.queue_page.common.slot_list;
+                    list.set_selected(insert_at, new_len);
+                    list.show_dropped(insert_at..insert_at + 1);
 
                     self.shell_spawn("queue_move_item", move |shell| async move {
                         shell
@@ -548,14 +794,18 @@ impl Nokkvi {
                     return Task::none();
                 }
 
-                // Target — either a row's entry_id, or "end of queue" if the
-                // user dropped past the last row (`target == filtered len`).
+                // Target — either a row's entry_id, or none if the user dropped
+                // past the last row (`target == filtered len`).
                 let target_entry_id =
                     ShownRows::at_positions(&self.library.queue_songs, shown_at.as_deref())
                         .get(target)
                         .map(|s| s.entry_id);
-                let target_for_backend =
-                    target_entry_id.map_or(MoveBatchTarget::End, MoveBatchTarget::AboveEntry);
+                let raw_target = target_entry_id
+                    .and_then(|eid| self.queue_position_by_entry_id(eid))
+                    .unwrap_or(self.library.queue_songs.len());
+                let Some(target_for_backend) = self.queue_move_target(raw_target) else {
+                    return Task::none();
+                };
 
                 // Resolve the entry_ids to their current positions in
                 // `library.queue_songs` in ONE pass (ascending, each row once:
@@ -576,10 +826,6 @@ impl Nokkvi {
                     return Task::none();
                 }
 
-                let raw_target = target_entry_id
-                    .and_then(|eid| self.queue_position_by_entry_id(eid))
-                    .unwrap_or(self.library.queue_songs.len());
-
                 debug!(
                     "📦 [QUEUE] Batch move: {} items → target_eid {:?} (raw {})",
                     indices.len(),
@@ -588,7 +834,20 @@ impl Nokkvi {
                 );
 
                 // Optimistic local reorder: one pass that moves each row once.
+                // The songs stay ticked, by identity: a reload during the drag
+                // can have dropped a tick.
                 move_block_before(&mut self.library.queue_songs, &indices, raw_target);
+                let rows = self.filter_queue_songs();
+                let total = rows.len();
+                let dropped = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, song)| picked.contains(&song.entry_id))
+                    .map(|(row, _)| row)
+                    .collect();
+                drop(rows);
+                let common = &mut self.queue_page.common;
+                common.select_dropped_rows(dropped, total);
 
                 self.shell_spawn("queue_move_batch", move |shell| async move {
                     shell
@@ -618,7 +877,7 @@ impl Nokkvi {
                     Noun::SONG.count(entry_ids.len())
                 };
                 // Optimistic: the backend removes exactly these rows.
-                shown_at = self.drop_queue_rows(&id_set);
+                shown_at = self.remove_queue_rows(&id_set);
                 self.toast_info(format!("Removed {title_text} from queue"));
 
                 // Goes through `AppService::remove_queue_entries` so the
@@ -658,7 +917,17 @@ impl Nokkvi {
                 );
             }
             QueueAction::PlayNext(entry_ids) => {
+                // The playing song stays where it is (`QueueManager::play_next`):
+                // an album picked by its header can hold it.
+                let playing = self.queue_current.entry_id;
+                let entry_ids: Vec<u64> = entry_ids
+                    .into_iter()
+                    .filter(|&entry| Some(entry) != playing)
+                    .collect();
                 if entry_ids.is_empty() {
+                    if playing.is_some() {
+                        self.toast_info("That song is already the current one");
+                    }
                     return Task::none();
                 }
 
@@ -679,12 +948,8 @@ impl Nokkvi {
                     self.toast_warn("Shuffle is on — next tracks will be random, not these");
                 }
 
-                // Skip optimistic UI for PlayNext — the target slot AND the
-                // moved rows' entry_ids both live in the backend (the
-                // remove+reinsert allocates FRESH ids). Chain a LoadQueue on
-                // completion so the view picks them up; without it the stale
-                // rows keep dead entry_ids and clicking one fails with
-                // "entry_id N not in queue" until an unrelated reload.
+                // No optimistic move: the slot after the playing song is the
+                // backend's to know, so the view loads the rows once they moved.
                 return self.shell_task(
                     move |shell| async move { shell.play_next_in_queue(entry_ids).await },
                     |()| Message::LoadQueue,
@@ -864,6 +1129,22 @@ impl Nokkvi {
             QueueAction::ColumnVisibilityChanged(col, value) => {
                 return self.persist_column_visibility(col, value);
             }
+            QueueAction::ListColumnChanged(column, shown) => {
+                return self.persist_column_visibility(column, shown);
+            }
+            // From the open menu, which stays up as it does for a tick.
+            QueueAction::SetRowHeight(height) => {
+                return self.pick_list_row_height(height);
+            }
+            QueueAction::SetSpacing(spacing) => return self.pick_list_spacing(spacing),
+            QueueAction::SetLayout(layout) => {
+                self.open_menu = None;
+                return self.pick_toolbar_setting(
+                    "general.queue_layout",
+                    layout.as_label(),
+                    nokkvi_data::types::player_settings::QueueLayout::LABELS,
+                );
+            }
             QueueAction::OpenTrawl => {
                 return self
                     .handle_trawl_modal(crate::widgets::trawl_modal::TrawlModalMessage::Open);
@@ -907,12 +1188,48 @@ impl Nokkvi {
 
     /// Drop the rows `entry_ids` names from the queue the UI shows, by
     /// per-row entry_id (duplicate rows of a song lose only the named ones),
-    /// then settle the slot list. Nothing reloads the queue after a
-    /// user-driven removal, and a large one could otherwise leave the
-    /// viewport, or the click-to-focus marker the next scroll snaps to, past
-    /// the end, where every slot renders empty. Returns the refreshed search
-    /// positions for the `handle_queue` tail (`None` without a search).
+    /// then settle the slot list: nothing reloads the queue after a removal,
+    /// and a large one could otherwise leave the viewport past the end, where
+    /// every slot renders empty. Returns the refreshed search positions for
+    /// the `handle_queue` tail (`None` without a search).
     fn drop_queue_rows(&mut self, entry_ids: &HashSet<u64>) -> Option<Vec<usize>> {
+        let focused = self.focused_list_entry();
+        let (shown_at, shown) = self.take_queue_rows(entry_ids);
+        self.queue_page.common.settle_after_shrink(shown);
+        self.refocus_queue_entry(focused);
+        shown_at
+    }
+
+    /// [`Self::drop_queue_rows`] for rows the user picked: the cursor stays in
+    /// place (`settle_after_removal`), and Auto-Follow leaves it there while
+    /// the song that plays because of it does.
+    fn remove_queue_rows(&mut self, entry_ids: &HashSet<u64>) -> Option<Vec<usize>> {
+        let rows = self.filter_queue_songs();
+        let before = rows.len();
+        let gone = (0..before)
+            .filter(|&row| {
+                rows.get(row)
+                    .is_some_and(|song| entry_ids.contains(&song.entry_id))
+            })
+            .collect();
+        drop(rows);
+        let (shown_at, _) = self.take_queue_rows(entry_ids);
+        self.queue_page.common.settle_after_removal(&gone, before);
+        // A second removal can come before the first one's next song: the
+        // hold is still for the song after that one.
+        if !matches!(self.queue_page.follow_hold, Some(FollowHold::After(_))) {
+            self.queue_page.follow_hold = self.queue_current.entry_id.map(|playing| {
+                if entry_ids.contains(&playing) {
+                    FollowHold::After(playing)
+                } else {
+                    FollowHold::While(playing)
+                }
+            });
+        }
+        shown_at
+    }
+
+    fn take_queue_rows(&mut self, entry_ids: &HashSet<u64>) -> (Option<Vec<usize>>, usize) {
         self.library
             .queue_songs
             .retain(|s| !entry_ids.contains(&s.entry_id));
@@ -920,8 +1237,7 @@ impl Nokkvi {
         let shown = shown_at
             .as_ref()
             .map_or(self.library.queue_songs.len(), Vec::len);
-        self.queue_page.common.settle_after_shrink(shown);
-        shown_at
+        (shown_at, shown)
     }
 
     /// Mirror a finished Remove Duplicates: drop the rows the backend
@@ -997,6 +1313,12 @@ impl Nokkvi {
         (queued_ids, tasks)
     }
 
+    /// [`Self::list_shows_more`] for the queue.
+    #[cfg(test)]
+    pub(crate) fn cover_new_queue_rows(&mut self) -> Option<Task<Message>> {
+        self.list_shows_more::<QueueTarget>()
+    }
+
     /// Load artwork for the current queue viewport. Called by `SeekSettled`
     /// after a scrollbar drag settles and by the drag edge auto-scroll tick,
     /// so the per-cursor-move paths stay free of it. Borrows the queue when
@@ -1026,9 +1348,144 @@ impl Nokkvi {
         // This is the sole promoter of the "sorted" state — the dropdown now
         // shows the applied mode instead of the "Unsorted" placeholder.
         self.queue_page.queue_sorted = true;
+        let before = self.queue_entry_ids();
         self.sort_queue_songs();
-        // Re-center on the currently playing song in the new sort order, in
-        // the rows the view shows (borrowed when no search is active).
+        if self.queue_entry_ids() != before {
+            self.keep_queue_order(before);
+        }
+        self.centre_queue_on_playing();
+        // Physically reorder backend queue so next/prev follows sorted order.
+        // `AppService::sort_queue` bundles the mutation, the reactive refresh,
+        // the engine gapless-prep reset, and the settings persist.
+        self.shell_spawn("sort_backend_queue", move |shell| async move {
+            shell.sort_queue(sort_mode, ascending).await
+        });
+    }
+
+    fn queue_entry_ids(&self) -> Vec<u64> {
+        let rows = &self.library.queue_songs;
+        rows.iter().map(|song| song.entry_id).collect()
+    }
+
+    /// Keep the rows' order from `before` a sort for Restore Order. An order
+    /// kept from an earlier sort stays, and the rows queued since then follow
+    /// it in the order they came, or a second sort would lose theirs.
+    fn keep_queue_order(&mut self, before: Vec<u64>) {
+        let order = self.queue_page.order_before_sort.get_or_insert_default();
+        let known: HashSet<u64> = order.iter().copied().collect();
+        order.extend(before.into_iter().filter(|entry| !known.contains(entry)));
+    }
+
+    /// The sort menu's Restore Order: the rows go back to where they were
+    /// before the first sort, whatever was sorted or moved since; songs queued
+    /// since go last, in the order they came.
+    pub(crate) fn restore_queue_order(&mut self) {
+        if let Some(order) = self.queue_page.order_before_sort.take() {
+            self.arrange_queue(order);
+            self.queue_page.queue_sorted = false;
+        }
+    }
+
+    /// Put the queue's rows in `order`, here and in the backend, around the
+    /// playing song.
+    fn arrange_queue(&mut self, order: Vec<u64>) {
+        self.queue_page.common.slot_list.clear_multi_selection();
+        nokkvi_data::utils::reorder::put_back(&mut self.library.queue_songs, &order, |song| {
+            song.entry_id
+        });
+        self.revalidate_queue_sorted();
+        self.centre_queue_on_playing();
+        self.shell_spawn("arrange_queue", move |shell| async move {
+            shell.arrange_queue(&order).await;
+            Ok(())
+        });
+    }
+
+    /// The rows with each album's scattered songs brought together, or `None`
+    /// when no album is scattered. No song below the playing one ends up above
+    /// it, where it would be skipped.
+    fn grouped_queue_order(&self) -> Option<Vec<u64>> {
+        let rows = &self.library.queue_songs;
+        let playing = self
+            .queue_song()
+            .and_then(|song| song.position_in(rows.iter().as_slice()));
+        let albums: Vec<&str> = rows.iter().map(|song| song.album_id.as_str()).collect();
+        // Under shuffle a row above the playing one may not have played yet,
+        // so the album's rows from above can join the ones below.
+        let order =
+            nokkvi_data::utils::reorder::gathered(&albums, playing.unwrap_or(0), self.modes.random);
+        (!order.is_sorted()).then(|| order.into_iter().map(|at| rows[at].entry_id).collect())
+    }
+
+    /// The sort menu's Group Albums. `false` when no album is scattered.
+    pub(crate) fn group_queue_albums(&mut self) -> bool {
+        let Some(order) = self.grouped_queue_order() else {
+            return false;
+        };
+        let before = self.queue_entry_ids();
+        self.keep_queue_order(before);
+        self.arrange_queue(order);
+        true
+    }
+
+    /// Whether an album still lies in two parts once grouped: its songs from
+    /// above the playing one stay above, or grouping would have songs still to
+    /// come skipped ([`Self::grouped_queue_order`]).
+    fn playing_song_splits_an_album(&self) -> bool {
+        let mut done = HashSet::new();
+        let rows = &self.library.queue_songs;
+        rows.chunk_by(|a, b| a.album_id == b.album_id)
+            .any(|run| !run[0].album_id.is_empty() && !done.insert(run[0].album_id.as_str()))
+    }
+
+    /// Albums has few headers to show while albums lie scattered: say where
+    /// to group them. The layout itself never moves a song.
+    fn hint_at_scattered_albums(&mut self) {
+        if matches!(self.settings.queue_layout, QueueLayout::Albums)
+            && self.grouped_queue_order().is_some()
+        {
+            self.queue_page.told_scattered = true;
+            self.toast_info("Some albums are scattered. Group Albums is in the sort menu.");
+        }
+    }
+
+    /// A setting was applied; `was` is the Queue Layout before it.
+    pub(crate) fn queue_layout_changed(&mut self, was: QueueLayout) {
+        if was != self.settings.queue_layout {
+            self.hint_at_scattered_albums();
+        }
+    }
+
+    /// A queue that holds none of the rows a sort moved, or only one (Continue
+    /// with an instant mix keeps the playing song), is another queue, with no
+    /// order of its own to go back to.
+    fn forget_replaced_order(&mut self) {
+        let Some(order) = &self.queue_page.order_before_sort else {
+            return;
+        };
+        let known: std::collections::HashSet<u64> = order.iter().copied().collect();
+        let rows = &self.library.queue_songs;
+        let left = rows.iter().filter(|song| known.contains(&song.entry_id));
+        if left.take(2).count() < 2 {
+            self.queue_page.order_before_sort = None;
+        }
+    }
+
+    /// Whether the queue shows as a list scrolled away from this row.
+    pub(crate) fn queue_list_hides(&self, entry_id: u64) -> bool {
+        let list = &self.queue_page.common.slot_list;
+        if list.list().is_none() {
+            return false;
+        }
+        let rows = self.filter_queue_songs();
+        rows.iter()
+            .position(|song| song.entry_id == entry_id)
+            .is_some_and(|row| !list.shows_item(row, rows.len()))
+    }
+
+    /// Centre the queue on the playing song after a sort, in the rows the view
+    /// shows (borrowed when no search is active).
+    fn centre_queue_on_playing(&mut self) {
         let (playing_idx, len) = {
             let rows = self.filter_queue_songs();
             // The queue's playing row (`PlayingSong::position_in`: the song
@@ -1037,17 +1494,11 @@ impl Nokkvi {
             (playing_idx, rows.len())
         };
         if let Some(idx) = playing_idx {
-            self.queue_page.common.slot_list.set_offset(idx, len);
+            self.queue_page.common.slot_list.centre_offset(idx, len);
         } else if len > 0 {
             // Playing song not in filtered results — clamp to start
             self.queue_page.common.slot_list.set_offset(0, len);
         }
-        // Physically reorder backend queue so next/prev follows sorted order.
-        // `AppService::sort_queue` bundles the mutation, the reactive refresh,
-        // the engine gapless-prep reset, and the settings persist.
-        self.shell_spawn("sort_backend_queue", move |shell| async move {
-            shell.sort_queue(sort_mode, ascending).await
-        });
     }
 
     /// Re-shuffle the queue via the backend and reload the UI from the
@@ -1070,13 +1521,15 @@ impl Nokkvi {
         // A randomized order has no verifiable sort — show "Unsorted" rather
         // than a stale deterministic mode (Random is never persisted either).
         self.queue_page.queue_sorted = false;
+        let before = self.queue_entry_ids();
+        self.keep_queue_order(before);
 
         self.shell_task(
             |shell| async move {
                 shell.shuffle_queue_randomly().await;
                 shell.queue().rows().await
             },
-            |songs| Message::QueueLoader(crate::app_message::QueueLoaderMessage::Loaded(Ok(songs))),
+            |songs| Message::QueueLoader(crate::app_message::QueueLoaderMessage::Shuffled(songs)),
         )
     }
 
@@ -1090,10 +1543,23 @@ impl Nokkvi {
         use crate::app_message::QueueLoaderMessage;
         match msg {
             QueueLoaderMessage::Loaded(result) => self.handle_queue_loaded(result),
+            QueueLoaderMessage::Shuffled(songs) => {
+                let task = self.handle_queue_loaded(Ok(songs));
+                self.centre_queue_on_playing();
+                // The reload planned its covers around the old place.
+                Task::batch([task, self.load_queue_viewport_artwork()])
+            }
             QueueLoaderMessage::DuplicatesRemoved(dropped) => {
                 self.handle_queue_duplicates_removed(dropped)
             }
             QueueLoaderMessage::Cleared(outcome) => self.handle_queue_cleared(outcome),
+            QueueLoaderMessage::DropBroughtNothing { at, then } => {
+                // A later drop may be waiting for its own songs.
+                if self.queue_page.dropped_at == Some(at) {
+                    self.queue_page.dropped_at = None;
+                }
+                Task::done(*then)
+            }
         }
     }
 }

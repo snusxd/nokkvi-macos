@@ -33,6 +33,13 @@ pub(super) struct UiModeFlags {
     pub(super) strip_in_pane: AtomicBool,
     /// The player bar's shape (`PlayerBarStyle` discriminant)
     pub(super) player_bar_style: AtomicU8,
+    /// What the player does at its dock right now (`PlayerDock`
+    /// discriminant, see [`player_dock`])
+    #[cfg_attr(
+        test,
+        expect(dead_code, reason = "the test build keeps the flag per thread")
+    )]
+    pub(super) player_dock: AtomicU8,
     /// Whether a pane of the layout draws the seek bar right now, so the
     /// player bar carries none (see [`seek_in_pane`])
     pub(super) seek_in_pane: AtomicBool,
@@ -161,6 +168,7 @@ pub(super) static UI_MODE: UiModeFlags = UiModeFlags {
     track_info_display: AtomicU8::new(TrackInfoDisplay::Off as u8),
     strip_in_pane: AtomicBool::new(false),
     player_bar_style: AtomicU8::new(PlayerBarStyle::Standard as u8),
+    player_dock: AtomicU8::new(PlayerDock::Bar as u8),
     seek_in_pane: AtomicBool::new(false),
     bar_lifted: AtomicBool::new(false),
     nav_layout: AtomicU8::new(NavLayout::Top as u8),
@@ -985,6 +993,65 @@ pub(crate) fn set_player_bar_style(style: PlayerBarStyle) {
 #[inline]
 pub(crate) fn is_mini_player() -> bool {
     player_bar_style() == PlayerBarStyle::MiniPlayer
+}
+
+// ============================================================================
+// Player Face / Dock
+// ============================================================================
+
+/// What the player does at its dock right now (`Nokkvi::player_dock`): its
+/// face there, or lifted off it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlayerDock {
+    /// The player bar is docked.
+    Bar,
+    /// The Now Playing card is.
+    Card,
+    /// The short one is.
+    ShortCard,
+    /// Over the Cover lifted the player off its dock: it takes no room from
+    /// the content area and is drawn over a cover.
+    Lifted,
+}
+
+atomic_u8_enum! {
+    PlayerDock {
+        Bar,
+        Card,
+        ShortCard,
+        Lifted,
+    } default Bar
+}
+
+/// What the player does at its dock right now.
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn player_dock() -> PlayerDock {
+    PlayerDock::from_u8(UI_MODE.player_dock.load(Ordering::Relaxed))
+}
+
+/// Say what the player does at its dock. `Nokkvi::sync_bar_host` is the one
+/// caller.
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn set_player_dock(dock: PlayerDock) {
+    UI_MODE.player_dock.store(dock.to_u8(), Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    static PLAYER_DOCK: std::cell::Cell<PlayerDock> =
+        const { std::cell::Cell::new(PlayerDock::Bar) };
+}
+
+#[cfg(test)]
+pub(crate) fn player_dock() -> PlayerDock {
+    PLAYER_DOCK.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn set_player_dock(dock: PlayerDock) {
+    PLAYER_DOCK.with(|kept| kept.set(dock));
 }
 
 // ============================================================================

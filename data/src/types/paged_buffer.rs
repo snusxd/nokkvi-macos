@@ -102,14 +102,18 @@ impl<T> PagedBuffer<T> {
     }
 
     /// Monotonically increasing mutation counter. Downstream caches keyed
-    /// on `(query, generation)` rebuild whenever the generation moves.
+    /// on `(query, generation)` rebuild whenever the generation moves. No two
+    /// changes share a number, in this buffer or in one that replaces it (a
+    /// new session's), so other rows never pass for the ones a cache holds.
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
     #[inline]
     fn bump_generation(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        self.generation = LAST.fetch_add(1, Ordering::Relaxed) + 1;
     }
 
     #[inline]
@@ -302,7 +306,7 @@ impl<T> PagedBuffer<T> {
     /// Get a mutable reference to an item by index. Bumps the generation
     /// counter unconditionally — even if the index is out of bounds and
     /// `None` is returned. For find-then-mutate patterns where the
-    /// mutation is conditional, prefer [`update_by`] which bumps only
+    /// mutation is conditional, prefer [`Self::update_by`] which bumps only
     /// when the predicate matches.
     pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
         self.bump_generation();
@@ -312,7 +316,7 @@ impl<T> PagedBuffer<T> {
     /// Get a mutable iterator over all loaded items. Bumps the generation
     /// counter unconditionally — even if the caller never actually
     /// mutates anything. For find-then-mutate-one patterns, prefer
-    /// [`update_by`]; for unconditional batch mutation (e.g.
+    /// [`Self::update_by`]; for unconditional batch mutation (e.g.
     /// `iter_mut().enumerate()` that touches every item), `iter_mut`
     /// is the right tool.
     pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, T> {

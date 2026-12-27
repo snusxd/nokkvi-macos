@@ -111,7 +111,7 @@ fn songs_menu_instant_mix_asks_for_the_song() {
 fn similar_menu_instant_mix_asks_for_the_song() {
     let mut app = test_app();
     app.similar_songs = Some(crate::state::SimilarSongsState {
-        songs: vec![make_song("s1", "Archangel", "Burial").into()],
+        songs: vec![make_song("s1", "Archangel", "Burial").into()].into(),
         source: crate::state::SimilarSource::SimilarTo("Seed".into()),
         loading: false,
     });
@@ -126,7 +126,8 @@ fn similar_menu_instant_mix_asks_for_the_song() {
 #[test]
 fn queue_menu_instant_mix_asks_for_the_row() {
     let mut app = test_app();
-    app.library.queue_songs = vec![make_queue_song("q1", "Nightcrawler", "Soudiere", "Trilogy")];
+    app.library.queue_songs =
+        vec![make_queue_song("q1", "Nightcrawler", "Soudiere", "Trilogy")].into();
 
     let _ = app.handle_queue(crate::views::QueueMessage::ContextMenuAction(
         0,
@@ -200,7 +201,8 @@ fn a_queue_selection_is_one_mix() {
     app.library.queue_songs = vec![
         make_queue_song("q1", "One", "A", "X"),
         make_queue_song("q2", "Two", "B", "Y"),
-    ];
+    ]
+    .into();
     let page = &mut app.queue_page.common;
     page.handle_selection_toggle(0, 2);
     page.handle_selection_toggle(1, 2);
@@ -267,6 +269,7 @@ fn every_menu_divider_separates_two_groups() {
             has_custom_art: bits & 1 != 0,
             is_smart: bits & 2 != 0,
             is_owned: bits & 4 != 0,
+            ..Default::default()
         };
         let entries = crate::views::playlists::view::playlist_context_entries(flags);
         assert!(
@@ -375,6 +378,7 @@ fn playlist_queue_and_strip_menus_offer_instant_mix() {
             has_custom_art: bits & 1 != 0,
             is_smart: bits & 2 != 0,
             is_owned: bits & 4 != 0,
+            ..Default::default()
         };
         let entries = crate::views::playlists::view::playlist_context_entries(flags);
         assert!(
@@ -508,7 +512,8 @@ fn the_key_mixes_the_focused_row_of_each_view() {
 
     let mut app = test_app();
     app.current_view = View::Queue;
-    app.library.queue_songs = vec![make_queue_song("q1", "Nightcrawler", "Soudiere", "Trilogy")];
+    app.library.queue_songs =
+        vec![make_queue_song("q1", "Nightcrawler", "Soudiere", "Trilogy")].into();
     press_key(&mut app);
     assert_eq!(building(&app).as_deref(), Some("'Nightcrawler'"), "queue");
 }
@@ -523,7 +528,7 @@ fn the_key_mixes_an_expanded_row() {
         .playlists
         .set_from_vec(vec![playlist("p1", "Night Drive")]);
     app.playlists_page.expansion.expanded_id = Some("p1".into());
-    app.playlists_page.expansion.children = vec![make_song("s1", "Archangel", "Burial")];
+    app.playlists_page.expansion.children = vec![make_song("s1", "Archangel", "Burial")].into();
     app.playlists_page.common.slot_list.set_selected(1, 2);
 
     press_key(&mut app);
@@ -546,7 +551,8 @@ fn the_key_mixes_an_albums_track_row() {
     app.albums_page.expansion.children = vec![
         make_song("s1", "Only Shallow", "MBV"),
         make_song("s2", "Loomer", "MBV"),
-    ];
+    ]
+    .into();
     // Flattened: al1, s1, s2, al2. The second track is row 2.
     app.albums_page.common.slot_list.set_selected(2, 4);
 
@@ -563,7 +569,8 @@ fn the_key_under_a_queue_search_mixes_the_row_shown() {
         make_queue_song("q1", "Alpha", "A", "X"),
         make_queue_song("q2", "Beta", "B", "Y"),
         make_queue_song("q3", "Betamax", "C", "Z"),
-    ];
+    ]
+    .into();
     app.queue_page.common.search_query = "beta".into();
     // The filtered list is [Beta, Betamax]; its second row is focused.
     app.queue_page.common.slot_list.set_selected(1, 2);
@@ -712,7 +719,8 @@ fn the_verb_in_theater_leaves_it_without_mixing() {
     app.screen = crate::Screen::Home;
     app.main_window_id = Some(iced::window::Id::unique());
     app.current_view = crate::View::Queue;
-    app.library.queue_songs = vec![make_queue_song("q1", "Nightcrawler", "Soudiere", "Trilogy")];
+    app.library.queue_songs =
+        vec![make_queue_song("q1", "Nightcrawler", "Soudiere", "Trilogy")].into();
     let _ = app.enter_theater();
     assert!(app.theater.active);
 

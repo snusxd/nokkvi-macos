@@ -140,8 +140,8 @@ impl Nokkvi {
             ArtworkMessage::CollageAlbumIdsLoaded(target, results) => {
                 self.handle_collage_album_ids_loaded(target, results)
             }
-            ArtworkMessage::CollageMiniLoaded(target, id, handle_opt) => {
-                self.handle_collage_mini_loaded(target, id, handle_opt)
+            ArtworkMessage::CollageMiniLoaded(target, id, handle_opt, album_ids) => {
+                self.handle_collage_mini_loaded(target, id, handle_opt, album_ids)
             }
             ArtworkMessage::CollageLoaded(target, id, handle_opt, collage_handles, album_ids) => {
                 self.handle_collage_artwork_loaded(

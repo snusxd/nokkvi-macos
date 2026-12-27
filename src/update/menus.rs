@@ -6,10 +6,11 @@
 //! menu, which is what enforces mutual exclusion.
 
 use iced::Task;
+use nokkvi_data::types::library_lists::LibraryList;
 
 use crate::{
-    Nokkvi,
-    app_message::{Message, OpenMenu},
+    Nokkvi, View,
+    app_message::{ContextMenuId, Message, OpenMenu},
 };
 
 impl Nokkvi {
@@ -48,7 +49,8 @@ impl Nokkvi {
     /// MPRIS client's included), the library picker by whatever changes the
     /// panes or the main pane's view, a line's "more" button (and a menu
     /// handed over from it) by whatever unfolds the line (the playlist's name
-    /// leaving it, the library picker leaving it after a library change).
+    /// leaving it, the library picker leaving it after a library change), the
+    /// view button by whatever takes One Strip's line or the setting away.
     /// Left open in state, the menu would come back up by itself with the
     /// next button.
     pub(crate) fn settle_open_menu(&mut self) {
@@ -62,12 +64,25 @@ impl Nokkvi {
             }
             Some(OpenMenu::LibrarySelector { host, .. }) => !self.draws_library_picker(*host),
             Some(OpenMenu::ToolbarMore { view, .. }) => !self.line_tools_folded(*view),
+            // Radios have this menu in a list alone, which a config reload
+            // can end.
+            Some(OpenMenu::CheckboxDropdown {
+                view: View::Radios, ..
+            }) if !self.settings.library_lists.has(LibraryList::Radios) => true,
             // Rows of the "more" menu, opened at its button.
             Some(
                 menu @ (OpenMenu::CheckboxDropdown { .. }
                 | OpenMenu::PlaylistsCreate { .. }
                 | OpenMenu::QueueSync { .. }),
             ) => from_more(menu),
+            // The view button goes with the line, the setting or its last
+            // row (a tab hidden by a config reload).
+            Some(OpenMenu::NavViews { .. }) => !self.view_menu_stands(),
+            // The view button took the tabs' and Harbour's place.
+            Some(OpenMenu::Context {
+                id: ContextMenuId::NavTab(_),
+                ..
+            }) => self.draws_view_button(),
             // Their buttons never leave while their menu is open.
             Some(
                 OpenMenu::Hamburger

@@ -32,7 +32,7 @@ pub struct ExpansionState<C: Clone> {
     /// ID of the currently expanded parent (at most one at a time)
     pub expanded_id: Option<String>,
     /// Child items loaded for the expanded parent
-    pub children: Vec<C>,
+    pub children: crate::state::RevisedRows<C>,
     /// Slot List offset before expansion, for restoring on collapse
     pub parent_offset: usize,
     /// The parent whose children were asked for and have not landed yet:
@@ -42,15 +42,18 @@ pub struct ExpansionState<C: Clone> {
     /// dropped by [`Self::takes_children`] instead of re-opening a row the
     /// user left.
     awaiting: Option<String>,
+    /// Where [`Self::open_index`] last found the open parent.
+    open_at: std::cell::Cell<usize>,
 }
 
 impl<C: Clone> Default for ExpansionState<C> {
     fn default() -> Self {
         Self {
             expanded_id: None,
-            children: Vec::new(),
+            children: Default::default(),
             parent_offset: 0,
             awaiting: None,
+            open_at: Default::default(),
         }
     }
 }
@@ -84,7 +87,7 @@ impl<C: Clone> ExpansionState<C> {
     ) {
         self.expanded_id = Some(parent_id);
         self.awaiting = None;
-        self.children = children;
+        self.children = children.into();
         // Clear stale click-to-focus selection state so that
         // `has_multi_selection` returns to false and the center-slot
         // fallback highlight works correctly for expanded child rows.
@@ -98,6 +101,62 @@ impl<C: Clone> ExpansionState<C> {
                 .min(flattened_len.saturating_sub(1)),
             flattened_len,
         );
+    }
+
+    /// [`Self::set_children`] for the rows an expand asked for. A list keeps
+    /// its cursor on the row it is on, whatever that row's number is now, and
+    /// brings in some of the rows of a parent that opened; the rows of one that
+    /// was open already come in without a move.
+    pub fn land_children<P>(
+        &mut self,
+        parent_id: String,
+        children: Vec<C>,
+        parents: &[P],
+        id_fn: impl Fn(&P) -> &str,
+        common: &mut SlotListPageState,
+    ) {
+        let parent = parents.iter().position(|p| id_fn(p) == parent_id);
+        let (Some(parent), Some(_)) = (parent, common.slot_list.list()) else {
+            self.set_children(parent_id, children, parents, common);
+            return;
+        };
+        let had = self.children_of(&parent_id).len();
+        let now = children.len();
+        let cursor = common.slot_list.cursor();
+        self.set_children(parent_id, children, parents, common);
+        common.slot_list.renumber_cursor(if cursor > parent + had {
+            cursor - had + now
+        } else {
+            cursor.min(parent + now)
+        });
+        if had == 0 {
+            common.slot_list.show_opened(parent);
+        } else {
+            common.slot_list.stay();
+        }
+    }
+
+    /// The open parent's place in `parents`. Remembered between calls, which
+    /// a view makes for every row it draws or acts on: the walk is over ids,
+    /// and a library has thousands.
+    fn open_index<P>(&self, parents: &[P], id_fn: impl Fn(&P) -> &str) -> Option<usize> {
+        let open = self.expanded_id.as_deref()?;
+        let known = self.open_at.get();
+        if parents.get(known).is_some_and(|p| id_fn(p) == open) {
+            return Some(known);
+        }
+        let found = parents.iter().position(|p| id_fn(p) == open)?;
+        self.open_at.set(found);
+        Some(found)
+    }
+
+    /// The last place in `parents` a reload is to bring back, or
+    /// [`Self::close_if_gone`] closes what is there: the open parent's, and
+    /// that of one whose children are on their way.
+    pub fn last_open<P>(&self, parents: &[P], id_fn: impl Fn(&P) -> &str) -> Option<usize> {
+        let awaited = self.awaiting.as_deref();
+        let awaited = awaited.and_then(|id| parents.iter().position(|p| id_fn(p) == id));
+        self.open_index(parents, id_fn).max(awaited)
     }
 
     /// Build the flattened list of parents + expanded children.
@@ -146,26 +205,9 @@ impl<C: Clone> ExpansionState<C> {
         parents: &[P],
         id_fn: impl Fn(&P) -> &str,
     ) -> usize {
-        if !self.is_expanded() {
-            return 0;
-        }
-        let mut flat_idx = 0;
-        for parent in parents {
-            if flat_idx >= flat_index {
-                break;
-            }
-            flat_idx += 1;
-            if Some(id_fn(parent)) == self.expanded_id.as_deref() {
-                // Children are inserted after this parent
-                if flat_index <= flat_idx {
-                    // Before any children
-                    return 0;
-                }
-                // Count = min(flat_index - flat_idx, children.len())
-                return (flat_index - flat_idx).min(self.children.len());
-            }
-        }
-        0
+        self.open_index(parents, id_fn).map_or(0, |open| {
+            flat_index.saturating_sub(open + 1).min(self.children.len())
+        })
     }
 
     /// The index in `parents` of the parent row at flattened `flat_index`.
@@ -189,12 +231,9 @@ impl<C: Clone> ExpansionState<C> {
         parents: &[P],
         id_fn: impl Fn(&P) -> &str,
     ) -> usize {
-        let expanded_above = self.expanded_id.as_deref().is_some_and(|expanded| {
-            parents
-                .iter()
-                .position(|p| id_fn(p) == expanded)
-                .is_some_and(|at| at < index)
-        });
+        let expanded_above = self
+            .open_index(parents, id_fn)
+            .is_some_and(|open| open < index);
         if expanded_above {
             index + self.children.len()
         } else {
@@ -213,9 +252,7 @@ impl<C: Clone> ExpansionState<C> {
     ) -> Option<usize> {
         match self.get_entry_at(flat_index, parents, &id_fn)? {
             SlotListEntry::Parent(_) => Some(self.parent_index_at(flat_index, parents, &id_fn)),
-            SlotListEntry::Child(_, parent_id) => {
-                parents.iter().position(|p| id_fn(p) == parent_id)
-            }
+            SlotListEntry::Child(..) => self.open_index(parents, &id_fn),
         }
     }
 
@@ -259,34 +296,26 @@ impl<C: Clone> ExpansionState<C> {
     /// Get a single entry at a flattened index without building the full list.
     ///
     /// Returns a borrowed `SlotListEntry` reference, avoiding the full Vec allocation
-    /// that `build_flattened_list` requires. O(n_parents) walk to find the right slot.
+    /// that `build_flattened_list` requires.
     pub fn get_entry_at<'a, P>(
         &'a self,
         idx: usize,
         parents: &'a [P],
         id_fn: impl Fn(&P) -> &str,
     ) -> Option<SlotListEntry<&'a P, &'a C>> {
-        if !self.is_expanded() {
+        let (Some(open), Some(open_id)) = (self.open_index(parents, id_fn), &self.expanded_id)
+        else {
+            return parents.get(idx).map(SlotListEntry::Parent);
+        };
+        if idx <= open {
             return parents.get(idx).map(SlotListEntry::Parent);
         }
-        // Walk through parents, inserting children after the expanded parent
-        let mut flat_idx = 0;
-        for parent in parents {
-            if flat_idx == idx {
-                return Some(SlotListEntry::Parent(parent));
-            }
-            flat_idx += 1;
-            if Some(id_fn(parent)) == self.expanded_id.as_deref() {
-                // Children are inserted here
-                let child_offset = idx.checked_sub(flat_idx)?;
-                if child_offset < self.children.len() {
-                    let pid = self.expanded_id.clone().unwrap_or_default();
-                    return Some(SlotListEntry::Child(&self.children[child_offset], pid));
-                }
-                flat_idx += self.children.len();
-            }
+        match self.children.get(idx - open - 1) {
+            Some(child) => Some(SlotListEntry::Child(child, open_id.clone())),
+            None => parents
+                .get(idx - self.children.len())
+                .map(SlotListEntry::Parent),
         }
-        None
     }
 
     /// The rows at flattened `indices`, in the order given; an index past the
@@ -340,15 +369,18 @@ impl<C: Clone> ExpansionState<C> {
         id_fn: impl Fn(&P) -> &str,
         common: &mut SlotListPageState,
     ) {
-        let parent_idx = self
-            .expanded_id
-            .as_ref()
-            .and_then(|id| parents.iter().position(|p| id_fn(p) == id));
+        let parent_idx = self.open_index(parents, id_fn);
+        if self.expanded_id.is_some() {
+            // Ticks are positions, and the rows below move up: they go, as
+            // they do when children land ([`Self::set_children`]).
+            common.clear_multi_selection();
+        }
         self.expanded_id = None;
         self.awaiting = None;
         self.children.clear();
         if let Some(idx) = parent_idx {
             common.handle_set_offset(idx, parents.len());
+            common.slot_list.show_closed(idx);
         }
     }
 
@@ -357,6 +389,24 @@ impl<C: Clone> ExpansionState<C> {
         self.expanded_id = None;
         self.awaiting = None;
         self.children.clear();
+    }
+
+    /// Close the open parent if a reload of `parents` came without it: its
+    /// rows would count as rows there are ([`Self::flattened_len`]) with no
+    /// parent to stand under, and the cursor could step past the last one. An
+    /// expand still waiting for the rows of such a parent ends with it.
+    pub fn close_if_gone<P>(
+        &mut self,
+        parents: &[P],
+        id_fn: impl Fn(&P) -> &str,
+        common: &mut SlotListPageState,
+    ) {
+        let gone = |id: &String| !parents.iter().any(|p| id_fn(p) == id);
+        self.awaiting.take_if(|id| gone(id));
+        if self.expanded_id.as_ref().is_some_and(gone) {
+            self.clear();
+            common.settle_after_shrink(parents.len());
+        }
     }
 
     /// Check if a given ID is the expanded parent (for styling)
@@ -490,6 +540,7 @@ impl<C: Clone> ExpansionState<C> {
                 if let Some(orig_idx) = parents.iter().position(|p| id_fn(p) == pid) {
                     self.parent_offset = common.slot_list.viewport_offset;
                     common.handle_set_offset(orig_idx, parents.len());
+                    common.slot_list.hold_row(center_idx, orig_idx);
                     self.await_children(&pid);
                     return Some(pid);
                 }
@@ -499,6 +550,7 @@ impl<C: Clone> ExpansionState<C> {
         // Not expanded — expand the centered parent
         let parent = parents.get(center_idx)?;
         self.parent_offset = common.slot_list.viewport_offset;
+        common.slot_list.show_item(center_idx);
         let pid = id_fn(parent).to_string();
         self.await_children(&pid);
         Some(pid)

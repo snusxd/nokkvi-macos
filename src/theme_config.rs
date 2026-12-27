@@ -264,7 +264,7 @@ pub(crate) fn load_theme_mode_from_config() -> nokkvi_data::types::player_settin
     }
 }
 
-/// Load light_mode from [settings] in config.toml (for hot-reload).
+/// Load light_mode from `[settings]` in config.toml (for hot-reload).
 /// This is used by the ThemeConfigReloaded handler to let scripts
 /// (e.g. visualizer_showcase.py --both-modes) toggle dark/light mode
 /// programmatically without user interaction.

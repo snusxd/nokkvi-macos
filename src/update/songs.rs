@@ -4,8 +4,8 @@ use iced::Task;
 use nokkvi_data::{
     backend::songs::SongUIViewData,
     types::{
-        ItemKind, OneShotShuffle, batch::BatchItem, library_query::LibraryQuery,
-        paged_buffer::PageSlot,
+        ItemKind, OneShotShuffle, batch::BatchItem, library_lists::LibraryList,
+        library_query::LibraryQuery, paged_buffer::PageSlot,
     },
 };
 use tracing::debug;
@@ -16,9 +16,60 @@ use crate::{
     update::{
         PagedLoad, Reload, SongsTarget,
         components::{ReplaceWith, RowItems},
+        list_loading::missing_rows,
+        list_target::{ListTarget, RowKeys},
+        loader_target::LoaderTarget,
     },
     views::{self, SongsAction},
+    widgets::{
+        SlotListPageState,
+        list_layout::{ListItem, ListShape},
+    },
 };
+
+impl ListTarget for SongsTarget {
+    const VIEW: Option<View> = Some(View::Songs);
+
+    fn common(app: &Nokkvi) -> Option<&SlotListPageState> {
+        Some(&app.songs_page.common)
+    }
+
+    fn common_mut(app: &mut Nokkvi) -> Option<&mut SlotListPageState> {
+        Some(&mut app.songs_page.common)
+    }
+
+    fn shape(app: &Nokkvi) -> Option<ListShape> {
+        app.list_shape(LibraryList::Songs, app.songs_page.has_album_headers())
+    }
+
+    fn revision(app: &Nokkvi) -> (u64, u64) {
+        (app.library.songs.generation(), 0)
+    }
+
+    fn missing(app: &Nokkvi) -> usize {
+        missing_rows::<Self>(app)
+    }
+
+    fn items(app: &Nokkvi) -> Vec<ListItem<'_>> {
+        let mut keys = RowKeys::default();
+        app.library
+            .songs
+            .iter()
+            .map(|song| ListItem {
+                key: keys.of("", &song.id),
+                album_id: song.album_id.as_deref().unwrap_or_default(),
+                disc: song.disc,
+                seconds: song.duration,
+                plays: song.play_count.unwrap_or(0),
+                ..ListItem::default()
+            })
+            .collect()
+    }
+
+    fn on_show(app: &mut Nokkvi) -> Task<Message> {
+        Task::batch(Self::prefetch_artwork_tasks(app))
+    }
+}
 
 impl Nokkvi {
     /// Play Single on a Songs row: replace the queue with the song alone.
@@ -196,9 +247,14 @@ impl Nokkvi {
 
     /// Load a subsequent page of songs (triggered by scroll near edge of loaded data)
     pub(crate) fn handle_songs_load_page(&mut self, offset: usize) -> Task<Message> {
-        let slot = self.library.songs.page_slot(offset);
+        self.load_songs_rows(PagedLoad::Page(offset))
+    }
+
+    /// Fetch rows that follow the loaded ones.
+    pub(crate) fn load_songs_rows(&mut self, load: PagedLoad) -> Task<Message> {
+        let slot = self.library.songs.page_slot(load.offset());
         self.load_paged::<SongsTarget, _, _, _>(
-            PagedLoad::Page(offset),
+            load,
             move |outcome| {
                 Message::SongsLoader(crate::app_message::SongsLoaderMessage::PageLoaded {
                     slot,
@@ -215,18 +271,7 @@ impl Nokkvi {
     /// library while the viewport stays at 0 (the user pressed Shift+C and
     /// the playing track isn't in the loaded buffer yet).
     pub(crate) fn force_load_songs_page(&mut self, offset: usize) -> Task<Message> {
-        let slot = self.library.songs.page_slot(offset);
-        self.load_paged::<SongsTarget, _, _, _>(
-            PagedLoad::ForcedPage(offset),
-            move |outcome| {
-                Message::SongsLoader(crate::app_message::SongsLoaderMessage::PageLoaded {
-                    slot,
-                    result: outcome.result,
-                    total_count: outcome.total_count,
-                })
-            },
-            Self::fetch_songs_page,
-        )
+        self.load_songs_rows(PagedLoad::ForcedPage(offset))
     }
 
     pub(crate) fn handle_songs_page_loaded(
@@ -264,6 +309,9 @@ impl Nokkvi {
     pub(crate) fn handle_songs(&mut self, msg: views::SongsMessage) -> Task<Message> {
         if let Some(task) = crate::update::dispatch_view_chrome(self, &msg, View::Songs) {
             return task;
+        }
+        if let views::SongsMessage::List(pick) = msg {
+            return self.handle_list_menu(pick);
         }
         let (cmd, action) = self.songs_page.update(msg, &self.library.songs);
 

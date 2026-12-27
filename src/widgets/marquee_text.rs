@@ -119,6 +119,8 @@ impl Default for State {
     }
 }
 
+/// When each overflowing marquee under `tree` started the loop it is in: the
+/// same instants after a change mean the same marquees went on scrolling.
 /// Simple FNV-1a hash for content change detection.
 fn hash_content(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;

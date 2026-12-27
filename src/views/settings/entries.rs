@@ -117,7 +117,6 @@ impl SettingsPage {
     // ========================================================================
 
     /// Build entries from ALL tabs (for cross-tab search)
-    #[cfg(test)]
     fn build_all_entries(data: &SettingsViewData) -> Vec<SettingsEntry> {
         let mut all = Vec::new();
         for tab in SettingsTab::ALL {
@@ -132,7 +131,6 @@ impl SettingsPage {
     /// section relevance (most-relevant section first), so a precise hit in one
     /// tab can outrank a whole tab pulled in only by a tab-name match. An empty
     /// query returns the natural (unranked) order of all entries.
-    #[cfg(test)]
     pub(super) fn search_all_entries(data: &SettingsViewData, query: &str) -> Vec<SettingsEntry> {
         if query.trim().is_empty() {
             return Self::build_all_entries(data);
@@ -140,14 +138,10 @@ impl SettingsPage {
         let nq = query.trim().to_lowercase();
         let mut sections = Vec::new();
         for tab in SettingsTab::ALL {
-            // Prefix-anchored: a tab name seeds a baseline for EVERY row in the
-            // tab, so a mid-word hit is the most expensive false positive in
-            // the whole scorer — "lay" inside "Playback" pulled in 88 rows.
             let tab_score = fuzzy::prefix_query_score(tab.label(), &nq);
             let entries = Self::build_tab_entries(*tab, data);
             sections.extend(score_sections(entries, &nq, tab_score));
         }
-        // Stable sort preserves tab/section source order for equal scores.
         sections.sort_by_key(|s| Reverse(s.score));
         flatten(sections)
     }
@@ -157,6 +151,7 @@ impl SettingsPage {
     /// Only entries belonging to `tab` are scored and returned; sections and
     /// items from other tabs are never included. An empty or whitespace-only
     /// query returns the natural (unranked) order of that tab's entries.
+    #[cfg(test)]
     pub(super) fn search_category_entries(
         tab: SettingsTab,
         data: &SettingsViewData,

@@ -9,7 +9,7 @@ use tracing::{debug, trace};
 
 use crate::{
     Nokkvi, View,
-    app_message::{Message, NavigationMessage, SlotListMessage, SplitViewMessage},
+    app_message::{Message, NavigationMessage, OpenMenu, SlotListMessage, SplitViewMessage},
     theme,
     update::modals::ActiveModal,
     views, widgets,
@@ -76,15 +76,12 @@ pub(crate) enum EditValueRoute {
     Nothing,
 }
 
-/// The nav item that stands for `view`: its tab, the Harbour longship, or the
+/// The nav item that stands for `view`: its tab, Harbour's, or the
 /// Queue tab for the views with no item of their own (Settings, the editor).
 /// The bar may not draw it (a hidden tab): [`NavFocus::landing`] then picks
 /// the item the highlight starts on.
 fn nav_focus_for(view: View) -> NavFocus {
-    if view == View::Harbour {
-        return NavFocus::Harbour;
-    }
-    Option::<NavView>::from(view).map_or(NavFocus::Tab(NavView::Queue), NavFocus::Tab)
+    crate::app_view::nav_item_of(view).unwrap_or(NavFocus::Tab(NavView::Queue))
 }
 
 /// The signed second offset one Seek key press asks for.
@@ -269,13 +266,18 @@ impl Nokkvi {
             });
             return Task::none();
         }
-        let Some(focus) = nav_focus_for(self.current_view).landing(&self.nav_focus_ring()) else {
+        let Some(focus) = nav_focus_for(self.nav_focus_start()).landing(&self.nav_items()) else {
             self.toast_info(
-                "Nothing to highlight: every tab and the Harbour button are hidden \
+                "Nothing to highlight: every tab and Harbour are hidden \
                  (Settings → Interface → Navigation)",
             );
             return Task::none();
         };
+        // The view button shows the highlight itself, and its open menu would
+        // take the arrows' Escape.
+        if matches!(self.open_menu, Some(OpenMenu::NavViews { .. })) {
+            self.open_menu = None;
+        }
         self.nav_focus = Some(focus);
         debug!(" [NAV] Tabs highlighted on {:?}", self.nav_focus);
         self.sfx_engine.play(audio::SfxType::Tab);
@@ -321,7 +323,7 @@ impl Nokkvi {
         debug!(" [NAV] {key:?} on the highlighted {focus:?}: {action:?}");
         match action {
             NavFocusKey::Move(forward) => {
-                let next = focus.step(forward, &self.nav_focus_ring());
+                let next = focus.step(forward, &self.nav_items());
                 if next != focus {
                     self.sfx_engine.play(audio::SfxType::Tab);
                 }
@@ -567,7 +569,7 @@ impl Nokkvi {
                 return Task::none();
             };
             self.similar_page.common.clear_multi_selection();
-            self.similar_page.common.handle_set_offset(i, total);
+            self.similar_page.common.handle_centre_offset(i, total);
             return center_dispatch(&self.similar_page, i);
         };
 
@@ -626,51 +628,35 @@ impl Nokkvi {
             if let Some(page) = self.view_page_mut(view) {
                 page.common_mut().clear_multi_selection();
             }
-            // Pre-mutation phase: each view computes its own total / runs
-            // its expansion-aware offset adjustment. This stays per-view —
-            // not addressed by `slot_list_message`.
-            match view {
-                View::Queue => {
-                    let total = self.filter_queue_songs().len();
-                    self.queue_page.common.handle_set_offset(i, total);
-                }
-                View::Albums => {
-                    self.albums_page.expansion.handle_set_offset(
-                        i,
-                        &self.library.albums,
-                        &mut self.albums_page.common,
-                    );
-                }
-                View::Artists => {
-                    self.artists_page.expansion.handle_set_offset(
-                        i,
-                        &self.library.artists,
-                        &mut self.artists_page.common,
-                    );
-                }
-                View::Songs => {
-                    let total = self.library.songs.len();
-                    self.songs_page.common.handle_set_offset(i, total);
-                }
+            // The row's number as drawn: Genres keeps an open genre, whose
+            // albums count above the ones after it (Albums and Artists closed
+            // theirs above).
+            let (row, total) = match view {
+                View::Queue => (i, self.filter_queue_songs().len()),
+                View::Albums => (i, self.library.albums.len()),
+                View::Artists => (i, self.library.artists.len()),
+                View::Songs => (i, self.library.songs.len()),
                 View::Genres => {
-                    self.genres_page.expansion.handle_set_offset(
-                        i,
-                        &self.library.genres,
-                        &mut self.genres_page.common,
-                    );
+                    let genres = &self.library.genres;
+                    let open = &self.genres_page.expansion;
+                    (
+                        open.flat_index_of_parent(i, genres, |g| &g.id),
+                        open.flattened_len(genres),
+                    )
                 }
-                View::Radios => {
-                    let total = self.library.radio_stations.len();
-                    self.radios_page.common.handle_set_offset(i, total);
-                }
-                View::Playlists | View::Harbour | View::Settings | View::PlaylistEditor => {
-                    return Task::none();
-                }
+                View::Radios
+                | View::Playlists
+                | View::Harbour
+                | View::Settings
+                | View::PlaylistEditor => return Task::none(),
+            };
+            if let Some(page) = self.view_page_mut(view) {
+                page.common_mut().handle_centre_offset(row, total);
             }
             // Dispatch phase: uniform via `slot_list_message` so the
             // per-view handler's artwork-loading code still runs.
             self.view_page(view)
-                .map_or_else(Task::none, |page| center_dispatch(page, i))
+                .map_or_else(Task::none, |page| center_dispatch(page, row))
         } else {
             // Item not in loaded buffer — start a center-only find chain that
             // clears the active search, restarts pagination from offset 0,
@@ -716,20 +702,19 @@ impl Nokkvi {
         }
     }
 
-    /// Centre the Radios list on the station `station_id`, when it lists it.
+    /// Centre the Radios list on the station `station_id`, when it is among the
+    /// rows shown (a search's matches), as the Queue does.
     fn center_radios_on(&mut self, station_id: &str) -> Task<Message> {
-        let total = self.library.radio_stations.len();
-        let Some(i) = self
-            .library
-            .radio_stations
-            .iter()
-            .position(|r| r.id == station_id)
-        else {
+        let shown = self.filter_radio_stations();
+        let total = shown.len();
+        let row = shown.iter().position(|r| r.id == station_id);
+        drop(shown);
+        let Some(i) = row else {
             return Task::none();
         };
         debug!(" CenterOnPlaying: Found the station at index {i} in Radios");
         self.radios_page.common.clear_multi_selection();
-        self.radios_page.common.handle_set_offset(i, total);
+        self.radios_page.common.handle_centre_offset(i, total);
         center_dispatch(&self.radios_page, i)
     }
 
@@ -767,12 +752,13 @@ impl Nokkvi {
             );
         }
 
-        // A dropdown hanging from the header closes: on a narrow Compact
-        // toolbar the search takes the controls' room, and a dropdown left
-        // open would vanish with its trigger while staying open in state,
-        // out of reach of the press that dismisses it (and come back open
-        // when the controls do).
-        self.close_header_menu();
+        // The open menu closes, as a view key closes it: typing goes on
+        // under it, and it lay over the results. One hanging from the header
+        // must not outlive this: on a narrow Compact toolbar the search takes
+        // the controls' room, and a dropdown left open would vanish with its
+        // trigger while staying open in state, out of reach of the press that
+        // dismisses it (and come back open when the controls do).
+        self.open_menu = None;
 
         // Surface the auto-hide toolbar so the search field exists to receive
         // focus (the focus operation below targets a widget that only renders

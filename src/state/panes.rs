@@ -49,6 +49,9 @@ pub struct CrossPaneDragUi {
     /// messages run before subscription messages in Iced), so selected_offset
     /// is guaranteed accurate. Immune to auto-follow or viewport mutations.
     pub pressed_item: Option<usize>,
+    /// How many rows the press took, from `pressed_item` on: all of an album
+    /// under a list's album header, else one.
+    pub pressed_rows: usize,
     /// Snapshotted selection count at press time. 1 = single item, >1 = batch.
     pub selection_count: usize,
     /// The list the press picked its row from, when that is a library pane of
@@ -58,7 +61,8 @@ pub struct CrossPaneDragUi {
     /// Pending queue insertion position for cross-pane drag drop.
     /// Set by `handle_cross_pane_drag_released` before dispatching the
     /// `AddCenterToQueue` message; consumed by the update handler to
-    /// insert at position instead of appending.
+    /// insert at position instead of appending. An add that found no row
+    /// leaves it, so the root `update` drops what is left after that message.
     pub pending_queue_insert_position: Option<usize>,
 }
 
@@ -71,6 +75,7 @@ impl Default for CrossPaneDragUi {
             last_cursor_position: iced::Point::ORIGIN,
             press_origin: None,
             pressed_item: None,
+            pressed_rows: 1,
             selection_count: 1,
             source: None,
             pending_queue_insert_position: None,
@@ -87,6 +92,7 @@ impl CrossPaneDragUi {
     pub fn clear_press_tracking(&mut self) {
         self.press_origin = None;
         self.pressed_item = None;
+        self.pressed_rows = 1;
         self.selection_count = 1;
     }
 }
@@ -116,6 +122,7 @@ mod tests {
             last_cursor_position: iced::Point::new(10.0, 20.0),
             press_origin: Some(iced::Point::new(1.0, 2.0)),
             pressed_item: Some(7),
+            pressed_rows: 3,
             selection_count: 4,
             source: None,
             pending_queue_insert_position: Some(5),
@@ -125,6 +132,7 @@ mod tests {
 
         assert!(ui.press_origin.is_none());
         assert!(ui.pressed_item.is_none());
+        assert_eq!(ui.pressed_rows, 1);
         assert_eq!(ui.selection_count, 1);
         assert!(ui.active.is_some(), "active drag must survive");
         assert_eq!(

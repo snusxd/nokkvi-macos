@@ -1479,6 +1479,7 @@ impl Nokkvi {
         if self.chrome_handles_shown()
             && self.chrome_movable(chrome)
             && !matches!(self.chrome_place(chrome), ChromePlace::Panel(_))
+            && !(chrome == Chrome::PlayerBar && self.layout.bar_panel().is_some())
         {
             PANE_TITLE_HEIGHT
         } else {
@@ -2958,7 +2959,7 @@ impl Nokkvi {
             LayoutMessage::ResetPaneSettings(panel) => self.handle_reset_pane_settings(panel),
             LayoutMessage::ResetCoverCardSettings => self.handle_reset_cover_card_settings(),
             LayoutMessage::ChromeGrabbed(chrome) => {
-                if self.chrome_handles_shown() && self.chrome_movable(chrome) {
+                if self.chrome_handle_height(chrome) > 0.0 {
                     self.layout.carrying = Some(Carried::Bar(chrome));
                     self.open_menu = None;
                 }
@@ -3677,6 +3678,13 @@ impl Nokkvi {
     /// Open or close the layout editor. Settings closes first (the panes are
     /// behind it); the playlist editor keeps the content area to itself.
     pub(crate) fn handle_toggle_layout_editor(&mut self) -> Task<Message> {
+        if self.theater.active {
+            let left = self.exit_theater();
+            if self.layout.editing {
+                return left;
+            }
+            return Task::batch([left, self.handle_toggle_layout_editor()]);
+        }
         if self.layout.editing {
             self.layout.editing = false;
             self.layout.dragging = None;
@@ -3754,6 +3762,8 @@ impl Nokkvi {
         self.clear_stranded_within_list_drag();
         // A drag between panes was aimed at the old ones.
         self.cancel_cross_pane_drag();
+        // A list that stays on screen can have moved in the tree too.
+        self.forget_hovered_rows();
         // A split the change made has the ratio it was made with.
         self.layout.sync_intent();
         // A bar docked on a panel that just left the panes goes back, and
@@ -3803,6 +3813,7 @@ impl Nokkvi {
             // `lyrics_surface_visible` less Theater Mode, whose entry asks
             // for the lyrics itself.
             lyrics_drawn: self.queue_artwork_on_screen() || self.lyrics_host().is_some(),
+            browsing_tab: self.browsing_tab_drawn(),
         }
     }
 
@@ -3817,10 +3828,17 @@ impl Nokkvi {
     /// `None` when nothing changed.
     fn take_screen_change(&mut self) -> Option<ScreenChange> {
         if self.screen != crate::Screen::Home {
-            self.layout.shown = None;
+            if self.layout.shown.take().is_some() {
+                self.forget_hovered_rows();
+            }
             return None;
         }
         let now = self.on_screen();
+        if (self.layout.shown.as_ref()).is_some_and(|before| {
+            before.views != now.views || before.browsing_tab != now.browsing_tab
+        }) {
+            self.forget_hovered_rows();
+        }
         let change = self
             .layout
             .shown
@@ -3951,6 +3969,48 @@ impl Nokkvi {
     /// is news; only the start view is loaded by its own path. What the
     /// rest of the load uncovers (the nav layout, the strip and rounded
     /// corners resize the content area, `layout_fits`) loads there too.
+    pub(crate) fn lacks_its_list(&self, action: HotkeyAction) -> bool {
+        !self.theater.active && needs_a_drawn_list(action) && !self.keyboard_has_list()
+    }
+
+    pub(crate) fn browsing_tab_drawn(&self) -> Option<crate::views::BrowsingView> {
+        (self.browsing_panel.as_ref())
+            .filter(|_| self.split_view_active())
+            .map(|panel| panel.active_view)
+    }
+
+    pub(crate) fn saved_layouts_loaded(_before: Vec<String>) -> Task<Message> {
+        Task::none()
+    }
+
+    pub(crate) fn start_on_saved_look(
+        &mut self,
+        startup: &nokkvi_data::types::player_settings::LivePlayerSettings,
+    ) {
+        self.settings.nav_one_strip = startup.nav_one_strip;
+        self.settings.nav_view_button = startup.nav_view_button;
+        self.settings.nav_menu_at_end = startup.nav_menu_at_end;
+        self.settings.nav_tab_order = startup.nav_tab_order.clone();
+        self.settings.nav_hidden_items = startup.nav_hidden_items.clone();
+        self.settings.queue_layout = startup.queue_layout;
+        self.settings.list_row_height = startup.list_row_height;
+        self.settings.list_spacing = startup.list_spacing;
+        self.settings.library_lists = startup.library_lists.clone();
+        self.settings.player_bar_card_surface = startup.player_bar_card_surface;
+        self.settings.player_bar_card_position = startup.player_bar_card_position;
+        self.settings.player_bar_over_cover = startup.player_bar_over_cover;
+        self.settings.player_bar_over_cover_style = startup.player_bar_over_cover_style;
+        self.settings.player_bar_over_cover_auto_hide = startup.player_bar_over_cover_auto_hide;
+        self.settings.player_bar_style = startup.player_bar_style;
+        self.settings.player_bar_menu_modes = startup.player_bar_menu_modes.clone();
+        self.settings.player_bar_show_active_modes = startup.player_bar_show_active_modes;
+        self.settings.visualizer = startup.visualizer.clone();
+        self.restore_columns(startup);
+        self.current_view = View::from_start_view_name(&startup.start_view).unwrap_or(View::Queue);
+        self.rebuild_panes_if_news(&startup.pane_layout);
+        self.sync_main_view();
+    }
+
     pub(crate) fn pane_layout_setting_loaded(
         &mut self,
         spec: &str,
@@ -3970,6 +4030,7 @@ impl Nokkvi {
                 playing_panels: Vec::new(),
                 queue_panel: false,
                 lyrics_drawn: false,
+                browsing_tab: None,
             });
         }
         let rebuilt = self.rebuild_panes_if_news(spec);

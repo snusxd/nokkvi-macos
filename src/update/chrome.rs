@@ -14,9 +14,9 @@ use crate::{
     app_message::{Message, OpenMenu, RouletteMessage},
     views::{
         AlbumsMessage, ArtistsMessage, GenresMessage, HarbourMessage, PlaylistsMessage,
-        QueueMessage, RadiosMessage, SimilarMessage, SongsMessage,
+        QueueMessage, RadiosMessage, SimilarMessage, SongsMessage, playlists::PlaylistContextEntry,
     },
-    widgets::artwork_split_handle::DragEvent,
+    widgets::{artwork_split_handle::DragEvent, context_menu::LibraryContextEntry},
 };
 
 // ─── Trait ───────────────────────────────────────────────────────────────────
@@ -62,7 +62,9 @@ pub(crate) fn dispatch_view_chrome<M: HasViewChrome>(
     view: crate::View,
 ) -> Option<Task<Message>> {
     if let Some(menu) = msg.extract_set_open_menu() {
-        return Some(Task::done(Message::SetOpenMenu(menu)));
+        // In place: one press closes the open menu and opens the next, and a
+        // close put off would land after the open and shut that one too.
+        return Some(handler.handle_set_open_menu(menu));
     }
     if msg.is_roulette() {
         return Some(Task::done(Message::Roulette(RouletteMessage::Start(view))));
@@ -91,9 +93,10 @@ pub(crate) fn dispatch_view_chrome<M: HasViewChrome>(
 /// - `roulette`: `yes` ⇒ `Self::Roulette` starts a roulette spin; `no` for
 ///   enums without the variant (Similar — results are ephemeral, no roulette
 ///   over the result list).
-/// - `expand`: `yes` ⇒ `Self::CollapseExpansion | Self::ExpandCenter` trigger
-///   the expand SFX (the expansion views); `sections` adds Artists'
-///   `ToggleSection`, `harbour` is Harbour's own pair; `no` for the rest.
+/// - `expand`: `yes` ⇒ `Self::CollapseExpansion | Self::ExpandCenter` and the
+///   row menu's `Unfold` trigger the expand SFX (the expansion views);
+///   `sections` adds Artists' `ToggleSection`, `playlists` names the `Unfold`
+///   of its own menu, `harbour` is Harbour's own pair; `no` for the rest.
 /// - `drag`: `yes` ⇒ extract `Self::ArtworkColumnDrag` /
 ///   `Self::ArtworkColumnVerticalDrag`; `no` for views without an artwork
 ///   pane (Radios). The trait methods still exist on those views so
@@ -109,7 +112,12 @@ macro_rules! impl_view_chrome {
         false
     };
     (@expand yes, $self:ident) => {
-        matches!($self, Self::CollapseExpansion | Self::ExpandCenter)
+        matches!(
+            $self,
+            Self::CollapseExpansion
+                | Self::ExpandCenter
+                | Self::ContextMenuAction(_, LibraryContextEntry::Unfold { .. })
+        )
     };
     // Harbour collapses/expands its own sections via `ToggleSection` (a click on a
     // header) and `ExpandCenter` (Shift+Enter), not the shared `CollapseExpansion`.
@@ -121,7 +129,22 @@ macro_rules! impl_view_chrome {
     (@expand sections, $self:ident) => {
         matches!(
             $self,
-            Self::CollapseExpansion | Self::ExpandCenter | Self::ToggleSection(_)
+            Self::CollapseExpansion
+                | Self::ExpandCenter
+                | Self::ToggleSection(_)
+                | Self::ContextMenuAction(_, LibraryContextEntry::Unfold { .. })
+        )
+    };
+    // A playlist's row menu has entries of its own around the shared ones.
+    (@expand playlists, $self:ident) => {
+        matches!(
+            $self,
+            Self::CollapseExpansion
+                | Self::ExpandCenter
+                | Self::PlaylistContextAction(
+                    _,
+                    PlaylistContextEntry::Library(LibraryContextEntry::Unfold { .. })
+                )
         )
     };
     (@expand no, $self:ident) => {
@@ -194,7 +217,7 @@ impl_view_chrome!(GenresMessage {
 });
 impl_view_chrome!(PlaylistsMessage {
     roulette: yes,
-    expand: yes,
+    expand: playlists,
     drag: yes
 });
 impl_view_chrome!(QueueMessage {
@@ -235,6 +258,7 @@ mod tests {
     //! unrelated variant. Radios has no drag variants, so both extractors
     //! permanently return `None`.
     use super::*;
+    use crate::widgets::context_menu::RowHolds;
 
     const CHANGE: DragEvent = DragEvent::Change(0.42);
     const COMMIT: DragEvent = DragEvent::Commit(0.73);
@@ -444,6 +468,22 @@ mod tests {
         assert!(ArtistsMessage::CollapseExpansion.is_expand_action());
         assert!(ArtistsMessage::ExpandCenter.is_expand_action());
         assert!(ArtistsMessage::ToggleSection(3).is_expand_action());
+        // The row menu of a list opens and closes rows as well.
+        let songs = LibraryContextEntry::Unfold {
+            holds: RowHolds::Songs,
+            open: false,
+        };
+        let albums = LibraryContextEntry::Unfold {
+            holds: RowHolds::Albums,
+            open: true,
+        };
+        assert!(AlbumsMessage::ContextMenuAction(0, songs).is_expand_action());
+        let playlist = PlaylistContextEntry::Library(songs);
+        assert!(PlaylistsMessage::PlaylistContextAction(0, playlist).is_expand_action());
+        assert!(ArtistsMessage::ContextMenuAction(0, albums).is_expand_action());
+        assert!(GenresMessage::ContextMenuAction(0, albums).is_expand_action());
+        let queue = AlbumsMessage::ContextMenuAction(0, LibraryContextEntry::AddToQueue);
+        assert!(!queue.is_expand_action());
         assert!(GenresMessage::ExpandCenter.is_expand_action());
         assert!(PlaylistsMessage::CollapseExpansion.is_expand_action());
         // Harbour toggles sections via ToggleSection (click) + ExpandCenter

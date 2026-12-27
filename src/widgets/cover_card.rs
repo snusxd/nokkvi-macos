@@ -13,8 +13,14 @@
 //!
 //! Edges: the buttons sit [`BUTTON_INSET`] px inside the text's inset, so
 //! their glyphs (centred in a wider button) line up with the title, the
-//! times and the volume slider on one left and one right edge.
+//! artist and the album, and the card reads as one piece.
 
+/// The height of the band the docked Now Playing card takes along a window
+/// edge (`Nokkvi::grid_player_height`).
+pub(crate) const DOCK_BAND: f32 = 64.0;
+/// The short card's band: half [`DOCK_BAND`], for a window too low for the
+/// full card.
+pub(crate) const SHORT_DOCK_BAND: f32 = 32.0;
 use iced::{
     Alignment, Border, Color, Element, Length, Point, Rectangle, Shadow, Size, Theme, Vector,
     Widget as _,
@@ -585,7 +591,7 @@ fn app_menu_button(bar: &PlayerBarViewData) -> Element<'static, PlayerBarMessage
     let (icon, color) = if bar.private_mode {
         ("assets/icons/hat-glasses.svg", theme::accent())
     } else {
-        ("assets/icons/menu.svg", theme::fg2())
+        ("assets/icons/sliders-horizontal.svg", theme::fg2())
     };
     let trigger = HamburgerMenu::new(
         widgets::player_bar::app_menu_message,
@@ -790,21 +796,16 @@ fn seek_row(bar: &PlayerBarViewData) -> Element<'static, PlayerBarMessage> {
     let width = time_box_width(&elapsed, &length, false);
     row![
         time_label(elapsed, width, Alignment::Start),
-        widgets::progress_bar::progress_bar(
-            position as f32,
-            duration as f32,
-            PlayerBarMessage::Seek,
-        )
-        .style(theme::active_seekbar_style())
-        .waveform(bar.waveform.clone())
-        .is_playing(bar.playback_playing)
-        .hide_handle(!bar.seekable)
-        .interactive(bar.seekable)
-        // The unplayed part in the theme's text colour at a fixed share, so it
-        // takes the ground's hue (a fixed grey read dirty on a coloured card).
-        .unplayed(Some(on_ground(0.38, 0.32)))
-        .width(Length::Fill)
-        .height(SEEK_ROW),
+        widgets::progress_bar::progress_bar(bar.playhead, duration as f32, PlayerBarMessage::Seek,)
+            .style(theme::active_seekbar_style())
+            .waveform(bar.waveform.clone())
+            .hide_handle(!bar.seekable)
+            .interactive(bar.seekable)
+            // The unplayed part in the theme's text colour at a fixed share, so it
+            // takes the ground's hue (a fixed grey read dirty on a coloured card).
+            .unplayed(Some(on_ground(0.38, 0.32)))
+            .width(Length::Fill)
+            .height(SEEK_ROW),
         time_label(remaining, width, Alignment::End),
     ]
     .spacing(10)

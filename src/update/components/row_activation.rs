@@ -215,18 +215,20 @@ impl Nokkvi {
                     move |result| Self::editor_batch_resolved_message(result, pos),
                 );
             }
-            return self.shell_labeled_queue_task(
+            self.queue_page.dropped_at = Some(pos);
+            return self.shell_task(
                 move |shell| async move {
                     let source = songs.into_source(&shell).await?;
                     shell.insert_source_at_position(source, pos).await
                 },
-                move |count| {
-                    name.map_or_else(
-                        || songs_inserted_text(count, pos),
-                        |name| format!("Inserted '{name}' at position {}", pos + 1),
-                    )
+                move |result| {
+                    Self::queue_insert_message(result, pos, |count| {
+                        name.map_or_else(
+                            || songs_inserted_text(count, pos),
+                            |name| format!("Inserted '{name}' at position {}", pos + 1),
+                        )
+                    })
                 },
-                "insert into the queue",
             );
         }
         self.shell_labeled_queue_task(

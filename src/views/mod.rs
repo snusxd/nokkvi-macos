@@ -10,14 +10,23 @@ pub(crate) mod browsing_panel;
 pub(crate) mod expansion;
 pub(crate) mod genres;
 pub(crate) mod harbour;
+pub(crate) mod header_row;
+pub(crate) mod library_cells;
+pub(crate) mod library_list;
+pub(crate) mod library_row;
+pub(crate) mod line_columns;
+pub(crate) mod list_menu;
 pub(crate) mod login;
+pub(crate) mod one_line_row;
 pub(crate) mod playlist_editor;
 pub(crate) mod playlists;
 pub(crate) mod queue;
 pub(crate) mod radios;
+mod radios_list;
 pub(crate) mod row_menu;
 pub(crate) mod settings;
 pub(crate) mod similar;
+mod similar_list;
 pub(crate) mod song_list_pane;
 pub(crate) mod songs;
 pub(crate) mod sort_api;
@@ -294,8 +303,8 @@ impl ArtistRef {
 ///     search_changed: AlbumsMessage::SearchQueryChanged,
 ///     search_focused: AlbumsMessage::SearchFocused,
 ///     slot_list: AlbumsMessage::SlotList,
-///     on_center: |center| …,
-///     activate: |row, row_idx, force| …,
+///     on_center: |center| /* … */,
+///     activate: |row, row_idx, force| /* … */,
 ///     batch: |rows| rows.filter_map(|row| self.menu_row(row).batch_item()).collect(),
 ///     play_selection: AlbumsAction::PlaySelection,
 ///     row: AlbumsAction::Row,
@@ -362,7 +371,13 @@ macro_rules! impl_expansion_update {
             }
             $children_msg($loaded_id, $loaded) => {
                 let children = $children;
-                $self.expansion.set_children($loaded_id, children, $items, &mut $self.common);
+                $self.expansion.land_children(
+                    $loaded_id,
+                    children,
+                    $items,
+                    $id_fn,
+                    &mut $self.common,
+                );
                 Ok((Task::none(), $action_none))
             }
 
@@ -526,6 +541,12 @@ macro_rules! impl_expansion_update {
                 }
                 Slot::ToolbarDropdownToggled(open) => {
                     $self.common.set_toolbar_dropdown_open(open);
+                    (Task::none(), $action_none)
+                }
+
+                // ── A scrolling list's, answered at the root before the page
+                // (`Nokkvi::scroll_list`, update/list_loading.rs) ────────
+                Slot::ScrollListBy(_) | Slot::ScrollListTo(_) | Slot::SelectRange(..) => {
                     (Task::none(), $action_none)
                 }
             }),
@@ -784,6 +805,8 @@ impl<'a> RowCovers<'a> {
 /// setting: its album id, or its own `mf-` cover ([`SongCover::cover_key`]).
 /// Views read the setting's mirror atomic (`theme::track_artwork`); the
 /// handlers that fetch the same key read `Nokkvi.settings`, which it mirrors.
+///
+/// [`SongCover::cover_key`]: nokkvi_data::types::song::SongCover::cover_key
 pub(crate) fn song_cover_key<S: nokkvi_data::types::song::SongCover>(song: &S) -> Option<&str> {
     song.cover_key(crate::theme::track_artwork())
 }

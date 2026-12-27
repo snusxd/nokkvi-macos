@@ -228,8 +228,7 @@ mod cover_beat {
         );
         let slots = crate::widgets::visualizer::resolve_placement(
             VisualizationMode::CoverBeat,
-            crate::visualizer_config::VisualizerPlacement::OverCover,
-            crate::visualizer_config::VisualizerPlacement::BottomBand,
+            &crate::visualizer_config::VisualizerConfig::default(),
         );
         assert_eq!(slots.over_art, None);
         assert_eq!(slots.bottom_band, None);

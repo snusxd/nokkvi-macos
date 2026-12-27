@@ -14,7 +14,7 @@ paths:
 
 # UI Views & Update Handlers
 
-Slot-list views and the handler plumbing they share. Split off by area: `ui-views-header.md`, `ui-views-expansion.md`, `ui-row-menus.md`, `ui-harbour.md`, `ui-albums.md`, `ui-roulette.md`, `ui-accounts.md`, `gotchas/paged-loads.md`.
+Slot-list views and the handler plumbing they share. Split off by area: `ui-views-header.md`, `ui-views-expansion.md`, `ui-library-lists.md`, `ui-row-menus.md`, `ui-harbour.md`, `ui-albums.md`, `ui-songs.md`, `ui-roulette.md`, `ui-accounts.md`, `gotchas/paged-loads.md`.
 
 ## ViewPage Trait
 
@@ -31,7 +31,7 @@ Shared by every slot-list view: search query, scroll position, focus, multi-sele
 
 **Multi-selection** (Ctrl/Shift+click, the checkbox column, select-all): `selected_indices` is a `BTreeSet`, so a batch plays and queues in display order; `anchor_index` anchors a range. A plain click leaves the clicked row in the set as a one-row selection that is the focus marker (`selected_offset`), and `activation_batch()` treats exactly that as no selection. `clear_multi_selection()` keeps the marker; `clear_selection_for_refresh()` drops all three. Selection gotchas: gotchas/slot-lists.md.
 
-**Toolbar reveal locks**: the auto-hide flags on `SlotListPageState` are cleared by `on_exit` / `on_close`, which never fire once the header unmounts, so every unmount edge runs `reset_reveal_locks()` (`clear_all_toolbar_reveal_locks()`): a view switch, a layout change, the browsing panel closing, Theater entry, session reset, window unfocus. A new unmount edge does too. A view-header control is sized by `header_icon_cell` (a dropdown trigger by `checkbox_dropdown::TriggerSize::Toolbar`), which follow the Toolbar Style: one built otherwise stays 50 px tall in the 24 px Compact strip.
+**Toolbar reveal locks**: the auto-hide flags on `SlotListPageState` are cleared by `on_exit` / `on_close`, which never fire once the header unmounts, so every unmount edge runs `reset_reveal_locks()` (`clear_all_toolbar_reveal_locks()`): a view switch, a layout change, the browsing panel closing, Theater entry, session reset, window unfocus. A new unmount edge does too. A view-header control is sized by its `ToolbarRoom` (ui-views-header.md "Toolbar data and rooms").
 
 ## Navigation & Interaction
 
@@ -61,13 +61,13 @@ Every view message enum carries `SlotList(SlotListPageMessage)` (`widgets/slot_l
 
 ## Browsing Panel (Split-View)
 
-Ctrl+E from Queue opens it. It reuses the library page structs, so with the pane layout up it shows only the tabs whose view has no pane (`browsing_tab_allowed`). `PaneFocus` starts on Queue, flips to Browser only when Similar results open, and resets to Queue on panel open/close and edit-mode edges. A key that acts on "the list" resolves it through `current_target_view()` (`None` = Similar) or `current_view_page()`, never `current_view`, which still says Queue with the browser focused; Ctrl+D is the one key that means the queue on purpose (`queue_removal_row`). Cross-pane drag state is `Nokkvi.cross_pane_drag` (`CrossPaneDragUi`, whose manual `Default` keeps `selection_count` at 1); its gotchas are in gotchas/slot-lists.md.
+Ctrl+E from Queue opens it. It reuses the library page structs, so with the pane layout up it shows only the tabs whose view has no pane (`browsing_tab_allowed`). `PaneFocus` starts on Queue, flips to Browser only when Similar results open, and resets to Queue on panel open/close and edit-mode edges. A key that acts on "the list" resolves it through `current_target_view()` (`None` = Similar) or `current_view_page()`, never `current_view`, which still says Queue with the browser focused; Ctrl+D is the one key that means the queue on purpose (`queue_removal_row`), or the edited playlist while the editor has the keyboard (`handle_editor_remove_focused`; the `remove-from-queue` verb stays the queue's). Cross-pane drag state is `Nokkvi.cross_pane_drag` (`CrossPaneDragUi`, whose manual `Default` keeps `selection_count` at 1); its gotchas are in gotchas/slot-lists.md.
 
 ## Update Handler Pattern
 
 Root dispatch in `update/mod.rs`; `ls src/update/` for handler files.
 
-**`update/chrome.rs`**: every `handle_*` starts with `dispatch_view_chrome(handler, msg, view)`, which intercepts `SetOpenMenu`, `Roulette` and the artwork-pane drags (per-frame events, handled synchronously; the caller returns) and plays the nav/expand SFX for everything else. Each view message type gets one `impl_view_chrome!` invocation with its axes (`roulette`, `expand`, `drag`); `yes` names the variant, so a wrong flag is a compile error. A new view-message enum gets an invocation, not a hand-written impl.
+**`update/chrome.rs`**: every `handle_*` starts with `dispatch_view_chrome(handler, msg, view)`, which intercepts `SetOpenMenu`, `Roulette` and the artwork-pane drags (per-frame events, handled synchronously; the caller returns) and plays the nav/expand SFX for everything else. Each view message type gets one `impl_view_chrome!` invocation with its axes (`roulette`, `expand`, `drag`); `yes` names the variant, so a wrong flag is a compile error (`playlists` is for a menu with a message of its own: assert the message the menu sends). A new view-message enum gets an invocation, not a hand-written impl.
 
 **`update/components/`** (`ls` it) holds the shared action helpers:
 - `add_or_insert_to_queue_task` (`row_activation.rs`) is the row route's add body, shared with every batch add (Shift+A, Add to Queue).
@@ -81,4 +81,4 @@ Root dispatch in `update/mod.rs`; `ls src/update/` for handler files.
 ## View Data Refresh
 
 - **Manual**: `r` → the view's `reload_message()`; the header Refresh button → `RefreshViewData` → `handle_common_view_action`'s `reload_msg`. Both bust the cache and refetch.
-- **Automatic**: a Navidrome SSE event → `update/library_refresh.rs` → a background reload (gotchas/paged-loads.md). Playlists reload whole and keep their row, skipped under Random like the paged views; Genres reload whole and go back to the top. `suppress_library_refresh_toasts` silences its toast.
+- **Automatic**: a Navidrome SSE event → `update/library_refresh.rs` → a background reload (gotchas/paged-loads.md). Playlists reload whole and keep their row, skipped under Random like the paged views; Genres reload whole: a list keeps its place (`reload_genres_in_background`), the slots go back to the top. `suppress_library_refresh_toasts` silences its toast.

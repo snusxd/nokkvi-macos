@@ -20,15 +20,14 @@ impl Nokkvi {
             PlayerBarMessage::PrevTrack => {
                 Task::done(Message::Playback(PlaybackMessage::PrevTrack))
             }
-            PlayerBarMessage::Seek(pos) => {
-                Task::done(Message::Playback(PlaybackMessage::Seek(pos)))
-            }
+            PlayerBarMessage::Seek(pos) => self.handle_seek(pos),
             PlayerBarMessage::VolumeChanged(vol) => {
                 Task::done(Message::Playback(PlaybackMessage::VolumeChanged(vol)))
             }
             PlayerBarMessage::VolumeCommitted(vol) => {
                 Task::done(Message::Playback(PlaybackMessage::VolumeCommitted(vol)))
             }
+            PlayerBarMessage::CardHovered(_over) => Task::none(),
             PlayerBarMessage::ToggleRandom => {
                 Task::done(Message::Playback(PlaybackMessage::ToggleRandom))
             }
@@ -92,7 +91,7 @@ impl Nokkvi {
                 Task::done(Message::StripContextAction(entry))
             }
             PlayerBarMessage::ToggleLightMode => Task::done(Message::ToggleLightMode),
-            PlayerBarMessage::SetOpenMenu(next) => Task::done(Message::SetOpenMenu(next)),
+            PlayerBarMessage::SetOpenMenu(next) => self.handle_set_open_menu(next),
             // Opened in place, like `ToggleLyrics`: the re-dispatch hop adds
             // nothing.
             PlayerBarMessage::SwitchAccount => self

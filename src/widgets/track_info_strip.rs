@@ -61,6 +61,42 @@ pub(crate) fn bit_perfect_badge(
     }
 }
 
+/// Where the playing song's codec, bitrate and bit-perfect badge are while the
+/// Now Playing card is the player.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FormatPlace {
+    /// On the card, where it has the room.
+    Card,
+    /// On a metadata strip on screen: in a pane, under or over the page, or in
+    /// the top bar. The player bar's own strip is not one of those: the card
+    /// is drawn in that bar's place.
+    Strip,
+    /// The strip's Format Info setting is off.
+    Nowhere,
+}
+
+#[cfg(test)]
+impl FormatPlace {
+    pub(crate) fn now() -> Self {
+        Self::beside(
+            theme::strip_in_pane()
+                || theme::show_top_bar_strip()
+                || theme::show_top_bar_under_strip()
+                || (theme::is_top_nav() && super::nav_bar::song_in_bar()),
+        )
+    }
+
+    /// Where it goes with a `strip` on screen, or none.
+    fn beside(strip: bool) -> Self {
+        match (theme::strip_show_format_info(), strip) {
+            (false, _) => Self::Nowhere,
+            (true, true) => Self::Strip,
+            (true, false) => Self::Card,
+        }
+    }
+}
+
 /// The kHz NUMBER for a sample rate as a string — "96", "44.1", "176.4" (one
 /// decimal only when it isn't a whole number of kHz). Shared by the compact
 /// badge label (which appends "k") and the hover tooltip (which appends " kHz")
@@ -753,6 +789,49 @@ mod tests {
 
     const DOT: &str = "  ·  ";
     const PIPE: &str = "  |  ";
+
+    /// The card says what the sound is while no strip on screen does: never
+    /// beside one in a pane or in the top chrome, and beside the player bar's
+    /// own, which the card's own place takes off the screen. Off with the
+    /// strip's Format Info, which asks for it.
+    #[test]
+    fn the_card_shows_the_format_where_no_strip_does() {
+        use nokkvi_data::types::player_settings::{NavLayout, TrackInfoDisplay as Strip};
+        let _guard = theme::THEME_MODE_LOCK.lock();
+        let was = (
+            theme::nav_layout(),
+            theme::track_info_display(),
+            theme::strip_show_format_info(),
+            theme::strip_in_pane(),
+        );
+        theme::set_strip_show_format_info(true);
+        theme::set_strip_in_pane(false);
+        for nav in [NavLayout::Top, NavLayout::Side, NavLayout::None] {
+            theme::set_nav_layout(nav);
+            for (strip, place) in [
+                (Strip::Off, FormatPlace::Card),
+                (Strip::PlayerBar, FormatPlace::Card),
+                (Strip::PlayerBarAbove, FormatPlace::Card),
+                (Strip::MiniPlayer, FormatPlace::Card),
+                (Strip::TopBar, FormatPlace::Strip),
+                (Strip::TopBarUnder, FormatPlace::Strip),
+            ] {
+                theme::set_track_info_display(strip);
+                assert_eq!(FormatPlace::now(), place, "{nav:?}, {strip:?}");
+            }
+            theme::set_track_info_display(Strip::Off);
+            theme::set_strip_in_pane(true);
+            assert_eq!(FormatPlace::now(), FormatPlace::Strip, "{nav:?}: a pane");
+            theme::set_strip_in_pane(false);
+            theme::set_strip_show_format_info(false);
+            assert_eq!(FormatPlace::now(), FormatPlace::Nowhere, "{nav:?}: off");
+            theme::set_strip_show_format_info(true);
+        }
+        theme::set_nav_layout(was.0);
+        theme::set_track_info_display(was.1);
+        theme::set_strip_show_format_info(was.2);
+        theme::set_strip_in_pane(was.3);
+    }
 
     #[test]
     fn badge_label_per_status() {

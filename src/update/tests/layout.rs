@@ -1318,6 +1318,7 @@ fn what_is_on_screen_is_compared_once_against_the_last_message() {
         playing_panels: playing.to_vec(),
         queue_panel,
         lyrics_drawn: lyrics,
+        browsing_tab: None,
     };
     let before = shown(&[View::Albums, View::Queue], &[], false, false);
     assert!(before.change_to(&before).is_quiet());
@@ -1595,7 +1596,7 @@ fn a_lyrics_panel_alone_is_a_lyrics_surface() {
     let app = app_with_layout(View::Albums, "row(60, main, lyrics)");
     assert!(app.lyrics_surface_visible());
     assert!(!app.now_playing_panel_on_screen());
-    // It needs the cover at full size for its frosted backdrop.
+    // It needs the cover at full size for its tinted backdrop.
     assert!(app.playing_art_panel_on_screen());
 }
 
@@ -2119,6 +2120,12 @@ fn the_top_bar_knows_when_its_content_is_above_it() {
     assert!(!app.nav_bar_view_data(800.0).at_bottom);
 }
 
+fn both_bars_at_home(app: &crate::Nokkvi) -> bool {
+    Chrome::ALL
+        .into_iter()
+        .all(|chrome| matches!(app.chrome_place(chrome), ChromePlace::Window(_)))
+}
+
 #[test]
 fn the_bars_start_where_they_always_were() {
     let _guard = crate::theme::THEME_MODE_LOCK.lock();
@@ -2132,7 +2139,7 @@ fn the_bars_start_where_they_always_were() {
         app.chrome_place(Chrome::PlayerBar),
         ChromePlace::Window(ChromeEdge::Bottom)
     );
-    assert!(app.chrome_at_home());
+    assert!(both_bars_at_home(&app));
     let bar = app.chrome_rect(Chrome::PlayerBar);
     assert_eq!(bar.y + bar.height, app.window.height);
     assert_eq!(bar.width, app.window.width);
@@ -2245,16 +2252,16 @@ fn a_bar_on_a_pane_goes_home_while_the_panes_are_not_drawn() {
 
     let _ = app.handle_switch_view(View::Settings);
     assert!(!app.layout_active());
-    assert!(app.chrome_at_home());
+    assert!(both_bars_at_home(&app));
     assert_eq!(app.chrome_pane_width(Chrome::PlayerBar), None);
     assert_eq!(app.bottom_chrome_reserve(), bar_height(Chrome::PlayerBar));
 
     let _ = app.handle_close_settings();
-    assert!(!app.chrome_at_home());
+    assert!(!both_bars_at_home(&app));
 
     // Theater Mode draws its own bar.
     app.theater.active = true;
-    assert!(app.chrome_at_home());
+    assert!(both_bars_at_home(&app));
 }
 
 #[test]
@@ -2303,6 +2310,33 @@ fn only_the_top_navigation_moves() {
         app.layout.chrome.nav,
         ChromeDock::Pane(QUEUE, ChromeEdge::Bottom)
     );
+}
+
+/// The player docked while the pane that holds it is behind a tab: its place
+/// is that pane's, so a dock would be dropped by the next save. It has no
+/// handle to drag then, and none of the room one takes.
+#[test]
+fn a_player_whose_pane_is_behind_a_tab_has_no_handle() {
+    let _guard = crate::theme::THEME_MODE_LOCK.lock();
+    let panel = "player-bar";
+    let spec = format!("row(50, main, tabs(*lyrics, {panel}))");
+    let mut app = app_with_layout(View::Albums, &spec);
+    let _ = app.update(Message::Layout(LayoutMessage::ToggleEdit));
+    assert!(app.chrome_handles_shown(), "{panel}");
+    assert_eq!(
+        app.chrome_place(Chrome::PlayerBar),
+        ChromePlace::Window(ChromeEdge::Bottom)
+    );
+    assert_eq!(app.chrome_handle_height(Chrome::PlayerBar), 0.0, "{panel}");
+    assert_eq!(
+        app.chrome_handle_height(Chrome::NavBar),
+        PANE_TITLE_HEIGHT,
+        "{panel}"
+    );
+    let _ = app.update(Message::Layout(LayoutMessage::ChromeGrabbed(
+        Chrome::PlayerBar,
+    )));
+    assert!(app.layout.carrying.is_none(), "{panel}");
 }
 
 #[test]
@@ -2447,7 +2481,7 @@ fn the_handle_button_puts_a_bar_back() {
         ChromeDock::Default,
     )));
 
-    assert!(app.chrome_at_home());
+    assert!(both_bars_at_home(&app));
     assert_eq!(app.settings.pane_layout, "row(50, main, queue)");
 }
 
@@ -2484,7 +2518,7 @@ fn closing_the_pane_a_bar_is_docked_on_sends_the_bar_back() {
     let _ = app.update(Message::Layout(LayoutMessage::Close(pane(&app, QUEUE))));
 
     assert_eq!(app.settings.pane_layout, "row(50, main, now-playing)");
-    assert!(app.chrome_at_home());
+    assert!(both_bars_at_home(&app));
 }
 
 #[test]
@@ -4395,6 +4429,27 @@ fn a_nav_tab_opens_its_view_over_a_layout_without_a_main_pane() {
     assert!(app.views_on_screen().is_empty());
 }
 
+/// A click on the playing song opens its view and leaves it open: the second
+/// press of a double click is no nav tab pressed again.
+#[test]
+fn a_double_click_on_the_song_leaves_the_view_it_opened() {
+    use nokkvi_data::types::player_settings::StripClickAction;
+    let _guard = crate::theme::THEME_MODE_LOCK.lock();
+    let was = crate::theme::strip_click_action();
+    crate::theme::set_strip_click_action(StripClickAction::GoToQueue);
+    let mut app = app_with_layout(View::Albums, "row(50, now-playing, lyrics)");
+
+    for press in ["first", "second"] {
+        let _ = app.update(Message::StripClicked);
+        assert!(app.main_view_zoomed(), "{press}");
+        assert_eq!(app.views_on_screen(), vec![View::Queue], "{press}");
+    }
+    // Its tab still gives the panes back.
+    let _ = app.handle_switch_view(View::Queue);
+    assert!(app.layout_active());
+    crate::theme::set_strip_click_action(was);
+}
+
 #[test]
 fn a_pinned_view_takes_the_keyboard_from_a_view_opened_over_the_panes() {
     // The queue shares its pane with a tab, so that pane cannot become the
@@ -4689,12 +4744,12 @@ fn a_press_on_a_navigation_pane_item_switches_the_view() {
 
 /// The tabs a Navigation pane draws, in its order.
 fn nav_pane_tabs(app: &crate::Nokkvi) -> Vec<crate::widgets::NavView> {
-    use crate::widgets::nav_pane::NavPaneTarget;
+    use crate::widgets::{nav_bar::NavFocus, nav_pane::NavPaneTarget};
     app.navigation_pane_items()
         .into_iter()
         .filter_map(|item| match item.target {
-            NavPaneTarget::Tab(view) => Some(view),
-            NavPaneTarget::Button(_) => None,
+            NavPaneTarget::Item(NavFocus::Tab(view)) => Some(view),
+            NavPaneTarget::Item(NavFocus::Harbour) | NavPaneTarget::Menu => None,
         })
         .collect()
 }
@@ -4789,18 +4844,17 @@ fn harbour_drags_among_a_navigation_panes_tabs() {
         app.settings.nav_tab_order[..4],
         ["queue", "albums", "harbour", "artists"]
     );
-    // The tabs did not move, and a bar, with two places for the button,
-    // keeps it at its end.
+    // The tabs did not move, and a bar draws it in the same place.
     assert_eq!(nav_pane_tabs(&app), NavView::ALL);
     assert_eq!(app.shown_tabs().views(), NavView::ALL);
-    assert!(!app.nav_bar_view_data(1200.0).harbour_at_start);
-    assert!(!app.side_nav_view_data(false).harbour_at_start);
+    assert_eq!(app.nav_bar_view_data(1200.0).items[2], NavFocus::Harbour);
+    assert_eq!(app.side_nav_view_data(false).items[2], NavFocus::Harbour);
 
-    // Dropped first: the bars draw it at their start.
+    // Dropped first: the bars too.
     let _ = app.update((actions.on_move)(NavFocus::Harbour, 0));
     assert_eq!(labels(&app)[0], "Harbour");
-    assert!(app.nav_bar_view_data(1200.0).harbour_at_start);
-    assert!(app.side_nav_view_data(false).harbour_at_start);
+    assert_eq!(app.nav_bar_view_data(1200.0).items[0], NavFocus::Harbour);
+    assert_eq!(app.side_nav_view_data(false).items[0], NavFocus::Harbour);
 
     // Dropped last: the shipped order again, saved as no list at all.
     let _ = app.update((actions.on_move)(NavFocus::Harbour, 7));
@@ -4818,7 +4872,7 @@ fn a_click_on_a_navigation_panes_harbour_item_opens_harbour() {
 
     let mut app = app_with_layout(View::Albums, "row(20, navigation, main)");
     let open = crate::layout_view::nav_pane_actions().on_open;
-    let _ = app.update(open(NavPaneTarget::of(NavFocus::Harbour)));
+    let _ = app.update(open(NavPaneTarget::Item(NavFocus::Harbour)));
     assert_eq!(app.current_view, View::Harbour);
 }
 
@@ -4848,7 +4902,7 @@ fn nav_pane_item_menu(
 fn a_navigation_panes_items_have_their_bar_twins_menus() {
     use crate::widgets::{
         NavView,
-        nav_bar::{NavButton, NavItem, NavMenuEntry},
+        nav_bar::{NavFocus, NavMenuEntry},
         nav_pane::NavPaneTarget,
     };
     // A Navigation pane on screen takes the docked navigation off it,
@@ -4858,34 +4912,32 @@ fn a_navigation_panes_items_have_their_bar_twins_menus() {
 
     let app = app_with_layout(View::Albums, "row(20, navigation, main)");
     let items = app.navigation_pane_items();
-    // Every item names what it is: the tabs, then the Harbour button.
+    // Every item names what it is: the tabs, then Harbour.
     let targets: Vec<_> = items.iter().map(|item| item.target).collect();
-    assert_eq!(targets.len(), 8);
-    assert!(
-        targets[..7]
-            .iter()
-            .all(|target| matches!(target, NavPaneTarget::Tab(_)))
-    );
-    assert_eq!(targets[7], NavPaneTarget::Button(NavButton::Harbour));
+    let expected: Vec<_> = NavView::ALL
+        .map(NavFocus::Tab)
+        .into_iter()
+        .chain([NavFocus::Harbour])
+        .map(NavPaneTarget::Item)
+        .collect();
+    assert_eq!(targets, expected);
 
-    // A tab hides; Harbour moves or hides; the app menu's item only moves.
+    // A tab and Harbour hide; the app menu's item only moves.
+    for item in [NavFocus::Tab(NavView::Songs), NavFocus::Harbour] {
+        assert_eq!(
+            NavPaneTarget::Item(item).entries(),
+            [NavMenuEntry::Hide(item)]
+        );
+    }
     assert_eq!(
-        NavPaneTarget::Tab(NavView::Songs).entries(),
-        [NavMenuEntry::Hide(NavItem::Tab(NavView::Songs))]
-    );
-    assert_eq!(
-        NavPaneTarget::Button(NavButton::Harbour).entries(),
-        NavMenuEntry::for_button(NavButton::Harbour)
-    );
-    assert_eq!(
-        NavPaneTarget::Button(NavButton::Menu).entries(),
-        [NavMenuEntry::MoveToOtherEnd(NavButton::Menu)]
+        NavPaneTarget::Menu.entries(),
+        [NavMenuEntry::MoveToOtherEnd]
     );
 }
 
 #[test]
 fn a_navigation_pane_items_menu_is_its_own_and_not_a_bars() {
-    use crate::widgets::{NavView, nav_bar::NavButton, nav_pane::NavPaneTarget};
+    use crate::widgets::{NavView, nav_bar::NavFocus, nav_pane::NavPaneTarget};
     // A Navigation pane on screen takes the docked navigation off it,
     // which the whole test binary reads.
     let _guard = crate::theme::THEME_MODE_LOCK.lock();
@@ -4895,7 +4947,7 @@ fn a_navigation_pane_items_menu_is_its_own_and_not_a_bars() {
     assert_eq!(app.nav_pane_item_menu(), None);
 
     // A pane item's menu is open in the pane, and on neither bar.
-    let songs = NavPaneTarget::Tab(NavView::Songs);
+    let songs = NavPaneTarget::Item(NavFocus::Tab(NavView::Songs));
     app.open_menu = Some(nav_pane_item_menu(songs));
     assert_eq!(
         app.nav_pane_item_menu(),
@@ -4906,23 +4958,23 @@ fn a_navigation_pane_items_menu_is_its_own_and_not_a_bars() {
 
     // And a bar's is not the pane's: the two never open together.
     app.open_menu = Some(crate::app_message::OpenMenu::Context {
-        id: crate::app_message::ContextMenuId::NavTab(NavView::Songs),
+        id: crate::app_message::ContextMenuId::NavTab(NavFocus::Tab(NavView::Songs)),
         position: iced::Point::new(30.0, 90.0),
     });
     assert_eq!(app.nav_pane_item_menu(), None);
     app.open_menu = Some(crate::app_message::OpenMenu::Context {
-        id: crate::app_message::ContextMenuId::NavButton(NavButton::Harbour),
+        id: crate::app_message::ContextMenuId::NavMenuButton,
         position: iced::Point::new(30.0, 90.0),
     });
     assert_eq!(app.nav_pane_item_menu(), None);
-    assert!(app.nav_bar_view_data(1200.0).button_menu.is_some());
+    assert!(app.nav_bar_view_data(1200.0).app_menu.right_click.is_some());
 }
 
 #[test]
 fn hiding_from_a_navigation_panes_menu_drops_the_item_and_closes_the_menu() {
     use crate::widgets::{
         NavView,
-        nav_bar::{NavButton, NavItem},
+        nav_bar::{NavFocus, NavItem},
         nav_pane::NavPaneTarget,
     };
     // A Navigation pane on screen takes the docked navigation off it,
@@ -4933,7 +4985,9 @@ fn hiding_from_a_navigation_panes_menu_drops_the_item_and_closes_the_menu() {
     let mut app = app_with_layout(View::Albums, "row(20, navigation, main)");
     let (songs, _) = NavView::Songs.tab();
 
-    app.open_menu = Some(nav_pane_item_menu(NavPaneTarget::Tab(NavView::Songs)));
+    app.open_menu = Some(nav_pane_item_menu(NavPaneTarget::Item(NavFocus::Tab(
+        NavView::Songs,
+    ))));
     let _ = app.update(Message::Navigation(
         crate::app_message::NavigationMessage::HideNavItem(NavItem::Tab(NavView::Songs)),
     ));
@@ -4944,9 +4998,7 @@ fn hiding_from_a_navigation_panes_menu_drops_the_item_and_closes_the_menu() {
             .any(|(label, _)| *label == songs)
     );
 
-    app.open_menu = Some(nav_pane_item_menu(NavPaneTarget::Button(
-        NavButton::Harbour,
-    )));
+    app.open_menu = Some(nav_pane_item_menu(NavPaneTarget::Item(NavFocus::Harbour)));
     let _ = app.update(Message::Navigation(
         crate::app_message::NavigationMessage::HideNavItem(NavItem::Harbour),
     ));
@@ -4959,7 +5011,7 @@ fn hiding_from_a_navigation_panes_menu_drops_the_item_and_closes_the_menu() {
 
     // The app menu's item is not one that hides: its menu stays through
     // another item's going.
-    let menu = nav_pane_item_menu(NavPaneTarget::Button(NavButton::Menu));
+    let menu = nav_pane_item_menu(NavPaneTarget::Menu);
     app.open_menu = Some(menu.clone());
     app.set_nav_item_hidden(NavItem::Tab(NavView::Genres), true);
     assert_eq!(app.open_menu, Some(menu));
@@ -5544,6 +5596,7 @@ fn region(app: &crate::Nokkvi, kind: PanelKind) -> iced::Rectangle {
 
 #[test]
 fn a_fixed_side_keeps_its_pixels_whatever_the_windows_size() {
+    let _sizes = crate::theme::THEME_MODE_LOCK.lock();
     let mut app = app_with_layout(View::Albums, "row(300px, queue, main)");
     for width in [1600.0, 1200.0, 2400.0] {
         let _ = app.handle_window_resized(width, 900.0);
@@ -5564,6 +5617,7 @@ fn a_fixed_side_keeps_its_pixels_whatever_the_windows_size() {
 
 #[test]
 fn a_fixed_side_gives_way_to_the_panes_minimums() {
+    let _sizes = crate::theme::THEME_MODE_LOCK.lock();
     let mut app = app_with_layout(View::Albums, "row(900px, queue, main)");
     // 700 px of window: the main pane keeps its 160 px, the queue the rest.
     let _ = app.handle_window_resized(700.0, 900.0);
@@ -5578,6 +5632,7 @@ fn a_fixed_side_gives_way_to_the_panes_minimums() {
 
 #[test]
 fn keep_size_fixes_a_pane_at_the_size_it_has_and_lets_it_go_again() {
+    let _sizes = crate::theme::THEME_MODE_LOCK.lock();
     let mut app = app_with_layout(View::Albums, "row(25, queue, main)");
     let _ = app.handle_window_resized(1600.0, 900.0);
     let queue = pane(&app, QUEUE);
@@ -5638,6 +5693,7 @@ fn keep_size_on_the_second_pane_fixes_that_side() {
 
 #[test]
 fn dragging_the_gap_of_a_fixed_side_sets_its_new_size() {
+    let _sizes = crate::theme::THEME_MODE_LOCK.lock();
     let mut app = app_with_layout(View::Albums, "row(300px, queue, main)");
     let _ = app.handle_window_resized(1600.0, 900.0);
     let split = *app.layout.grid.layout().splits().next().expect("one split");
@@ -7715,4 +7771,177 @@ fn the_library_popover_is_open_only_under_a_trigger_that_is_drawn() {
         let _ = app.update(Message::NoOp);
         assert_eq!(app.open_menu.is_some(), stays, "{host:?} in {spec}");
     }
+}
+
+/// An icon alone in a Navigation pane has a tooltip with its name, none while
+/// a menu is open; an item that shows its word has none.
+#[test]
+fn a_navigation_panes_lone_icons_have_tooltips() {
+    use iced::{
+        Widget as _,
+        advanced::widget::{Tree, tree::Tag},
+        widget::{Space, tooltip::Position},
+    };
+    use nokkvi_data::types::player_settings::NavDisplayMode;
+
+    use crate::widgets::{
+        menu_chrome::tooltip_on,
+        nav_bar::NavFocus,
+        nav_pane::{NavPaneIcon, NavPaneMenu, NavPaneMenus, NavPaneSide, NavPaneTarget, nav_pane},
+    };
+
+    fn grown(mut pane: iced::Element<'static, Message>) -> Tree {
+        let mut tree = Tree::new(&pane);
+        tree.diff(&mut pane);
+        tree
+    }
+    fn tips(tree: &Tree, tag: Tag) -> usize {
+        // A container answers with its content's tag; a tooltip has two
+        // children, the cell and the tip.
+        usize::from(tree.tag == tag && tree.children.len() == 2)
+            + tree
+                .children
+                .iter()
+                .map(|child| tips(child, tag))
+                .sum::<usize>()
+    }
+    let _guard = crate::theme::THEME_MODE_LOCK.lock();
+    let app = crate::test_helpers::test_app();
+    let tag = grown(tooltip_on(Space::new().boxed(), "", Position::Bottom)).tag;
+    let count = |mode, width: f32, open: Option<NavPaneTarget>| {
+        let pane = nav_pane(
+            &app.navigation_pane_items(),
+            crate::layout_view::nav_pane_actions(),
+            Some(NavPaneMenu {
+                icon: NavPaneIcon::Logo,
+                open: false,
+                at_end: false,
+            }),
+            |_, _| Space::new().boxed(),
+            NavPaneMenus {
+                open: open.map(|target| (target, iced::Point::ORIGIN)),
+                any_open: open.is_some(),
+                on_toggle: |_, _| Message::StripClicked,
+                on_entry: |_| Message::StripClicked,
+            },
+            width,
+            900.0,
+            mode,
+            NavPaneSide::default(),
+        );
+        tips(&grown(pane), tag)
+    };
+    let icons = NavDisplayMode::IconsOnly;
+    assert_eq!(count(icons, 60.0, None), 9);
+    let harbour = NavPaneTarget::Item(NavFocus::Harbour);
+    for own in [harbour, NavPaneTarget::Menu] {
+        assert_eq!(count(icons, 60.0, Some(own)), 0, "{own:?}");
+    }
+    let words = NavDisplayMode::TextOnly;
+    assert_eq!(count(words, 240.0, None), 0);
+    assert_eq!(count(words, 60.0, None), 9, "no room for the words");
+}
+
+/// The names hang into the window: away from the edge the pane is on.
+#[test]
+fn a_navigation_panes_names_hang_towards_the_middle() {
+    use crate::widgets::nav_pane::NavPaneSide;
+    let _guard = crate::theme::THEME_MODE_LOCK.lock();
+    let _nav = NavGuard::shipped();
+    let side = |spec| app_with_layout(View::Albums, spec).navigation_pane_side();
+    assert!(!side("row(20, navigation, main)").right);
+    assert!(side("row(80, main, navigation)").right);
+    assert!(!side("col(20, navigation, main)").lower);
+    assert!(side("col(80, main, navigation)").lower);
+    assert_eq!(side("row(60, main, queue)"), NavPaneSide::default());
+}
+
+/// The first frame of a resumed session comes before its settings load: it is
+/// drawn on the panes, the navigation and the view config.toml names.
+#[test]
+fn a_launch_starts_on_the_look_config_toml_names() {
+    use nokkvi_data::types::{
+        library_lists::LibraryList,
+        list_columns::{AlbumsListColumn, LibraryListColumn as _},
+        name_set::Named as _,
+        player_settings::{CoverCardSurface, QueueLayout},
+    };
+
+    let startup = nokkvi_data::types::player_settings::LivePlayerSettings {
+        pane_layout: "row(60, main, queue)".to_string(),
+        nav_view_button: false,
+        nav_tab_order: vec!["songs".to_string()],
+        start_view: "Albums".to_string(),
+        player_bar_card_surface: CoverCardSurface::Tinted,
+        queue_layout: QueueLayout::Slots,
+        view_columns: nokkvi_data::types::view_columns::ViewColumns::default(),
+        ..nokkvi_data::services::settings_tables::shipped_live_settings()
+    };
+    let mut app = test_app();
+    app.start_on_saved_look(&startup);
+    assert_eq!(
+        app.settings.player_bar_card_surface,
+        CoverCardSurface::Tinted
+    );
+    assert_eq!(app.settings.queue_layout, QueueLayout::Slots);
+    assert!(app.queue_page.column_visibility.index);
+    assert!(app.albums_page.column_visibility.songcount);
+    assert_eq!(app.layout.layout().to_spec(), startup.pane_layout);
+    assert_eq!(app.current_view, View::Albums);
+    assert!(!app.settings.nav_view_button);
+    assert_eq!(app.settings.nav_tab_order, startup.nav_tab_order);
+
+    let mut fresh = test_app();
+    fresh.start_on_saved_look(&nokkvi_data::services::settings_tables::shipped_live_settings());
+    for &view in LibraryList::ALL {
+        assert!(fresh.list_shape(view, false).is_some(), "{view:?}");
+    }
+    assert_eq!(fresh.albums_page.list_columns, AlbumsListColumn::shipped());
+}
+
+/// Every navigation and player bar setting is on the first frame: copied by
+/// `start_on_saved_look`, or a theme atomic (`apply_settings_look`). One that
+/// is neither jumps when the settings load.
+#[test]
+fn every_bar_setting_is_on_the_first_frame() {
+    let copied = include_str!("../layout.rs");
+    let copied = &copied[copied.find("fn start_on_saved_look").expect("the seeding")..];
+    let copied = &copied[..copied.find("\n    }\n").expect("its end")];
+    let themed = include_str!("../../theme/look.rs");
+    let settings = nokkvi_data::types::toml_settings::TomlSettings::default();
+    let settings = serde_json::to_value(settings).expect("serialize");
+    let missing: Vec<&String> = settings
+        .as_object()
+        .expect("a table")
+        .keys()
+        .filter(|key| key.starts_with("nav_") || key.starts_with("player_bar_"))
+        .filter(|key| {
+            let named = |text: &str, of: &str| {
+                text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+                    .any(|word| {
+                        word.strip_prefix(of)
+                            .is_some_and(|rest| rest.split('.').next() == Some(key.as_str()))
+                    })
+            };
+            !named(copied, "startup.") && !named(themed, "settings.")
+        })
+        .collect();
+    assert!(missing.is_empty(), "not on the first frame: {missing:?}");
+}
+
+/// The playlist editor shows each song's place and album whatever a new
+/// install's Queue leaves out: it has no menu to bring them back.
+#[test]
+fn the_playlist_editor_keeps_its_own_columns() {
+    let app = test_app();
+    assert!(!app.queue_page.column_visibility.index);
+    let edit = nokkvi_data::types::playlist_edit::PlaylistEditState::new(
+        "p1".to_string(),
+        "Mix".to_string(),
+        String::new(),
+        false,
+        Vec::new(),
+    );
+    let editor = crate::state::PlaylistEditorState::new_create(edit);
+    assert!(editor.columns.index && editor.columns.album);
 }

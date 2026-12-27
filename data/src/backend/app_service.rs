@@ -104,7 +104,7 @@ pub struct AppService {
     /// the hot path (every `load_*` reads on dispatch).
     active_library_ids: Arc<RwLock<HashSet<i32>>>,
     /// Last-seen full list of accessible libraries reported by the
-    /// server. Refreshed via [`refresh_libraries`]; the popover renders
+    /// server. Refreshed via [`AppService::refresh_libraries`]; the popover renders
     /// from this snapshot. Shared across clones for the same reason as
     /// `active_library_ids`.
     all_libraries: Arc<RwLock<Vec<Library>>>,
@@ -1934,6 +1934,8 @@ impl AppService {
     /// truncated inside `from_partial`. Callers should gate on a minimum query
     /// length before invoking — this method itself makes five network calls
     /// unconditionally.
+    ///
+    /// [`LibrarySearchResults::from_partial`]: crate::types::library_search::LibrarySearchResults::from_partial
     pub async fn search_library(
         &self,
         query: &str,
@@ -2180,7 +2182,8 @@ impl AppService {
     // =========================================================================
 
     /// Resolve an instant mix for `seeds` against the active libraries,
-    /// leaving out the ids in `exclude`.
+    /// leaving out the ids in `exclude` and, like every mix, the songs rated
+    /// at or under the Skip Low-Rated Songs setting as it is now.
     async fn resolve_seed_mix(
         &self,
         seeds: Vec<crate::types::song::Song>,
@@ -2188,13 +2191,14 @@ impl AppService {
     ) -> Result<Vec<crate::types::song::Song>> {
         use crate::backend::instant_mix::{ServerMixSource, mix_rng, resolve_instant_mix};
         let seeds = Self::song_seeds(seeds);
+        let skip = self.settings_service.skip_low_rated().await;
         let library_ids = self.active_library_ids_vec();
         let orch = self.library_orchestrator();
         let source = ServerMixSource {
             orch: &orch,
             library_ids: &library_ids,
         };
-        resolve_instant_mix(&source, &seeds, exclude, mix_rng()).await
+        resolve_instant_mix(&source, &seeds, exclude, skip, mix_rng()).await
     }
 
     /// Song seeds as the ladder's [`crate::types::batch::BatchItem`]s.
@@ -2208,7 +2212,10 @@ impl AppService {
     /// Resolve an instant mix like the rows the user picked (a row menu's
     /// Instant Mix: one row or a multi-selection, of any kind) against the
     /// active libraries, WITHOUT touching the queue or playback
-    /// ([`resolve_picked_mix`]). The UI plays the songs once they are here
+    /// ([`resolve_picked_mix`]). The picked rows are never filtered by
+    /// rating; the songs found for them leave out the ones rated at or under
+    /// the Skip Low-Rated Songs setting as it is now. The UI plays the songs
+    /// once they are here
     /// ([`Self::play_songs`], or [`Self::continue_with_mix`] when the seed is
     /// the song playing), so the seconds a slow similarity agent takes pass
     /// with the queue, the Playing From header and a playing station as they
@@ -2220,13 +2227,14 @@ impl AppService {
         picked: Vec<crate::types::batch::BatchItem>,
     ) -> Result<Vec<crate::types::song::Song>> {
         use crate::backend::instant_mix::{ServerMixSource, mix_rng, resolve_picked_mix};
+        let skip = self.settings_service.skip_low_rated().await;
         let library_ids = self.active_library_ids_vec();
         let orch = self.library_orchestrator();
         let source = ServerMixSource {
             orch: &orch,
             library_ids: &library_ids,
         };
-        resolve_picked_mix(&source, picked, mix_rng()).await
+        resolve_picked_mix(&source, picked, skip, mix_rng()).await
     }
 
     /// Keep the playing song playing and make `songs` (a resolved mix) the
@@ -2306,13 +2314,16 @@ impl AppService {
     ///    being the play history alone. The seeds are the last
     ///    [`AUTOPLAY_SEEDS`] distinct songs of the trail
     ///    ([`pick_autoplay_seeds`]); every song in the queue or the play
-    ///    history is left out of the batch. The setting is not read here:
+    ///    history is left out of the batch, and so is every song rated at
+    ///    or under the Skip Low-Rated Songs setting, read before each batch
+    ///    resolves, so a change counts from the next batch. The Autoplay
+    ///    setting is not read here:
     ///    the UI asks only while the mode is on, and the toggle's write may
     ///    not have landed yet.
     /// 2. The batch resolves with no lock held (seconds on a slow
     ///    similarity agent).
-    /// 3. Under the queue lock again, the batch is appended only if the
-    ///    setting is on and it is still wanted: the step-1 rule, except that
+    /// 3. Under the queue lock again, the batch is appended only if
+    ///    Autoplay is on and it is still wanted: the step-1 rule, except that
     ///    a fill started with a current row whose queue ran out meanwhile
     ///    (no row current now, Repeat still off, and
     ///    [`Self::queue_ran_out_epoch`] moved since step 1) still appends,
@@ -2365,15 +2376,17 @@ impl AppService {
             return Ok(AutoplayOutcome::NotNeeded);
         }
 
+        let skip = self.settings_service.skip_low_rated().await;
         let songs = {
             let seeds = Self::song_seeds(seeds);
+            let plan = MixPlan::AUTOPLAY.skipping(skip);
             let library_ids = self.active_library_ids_vec();
             let orch = self.library_orchestrator();
             let source = ServerMixSource {
                 orch: &orch,
                 library_ids: &library_ids,
             };
-            resolve_mix(&source, &seeds, &exclude, MixPlan::AUTOPLAY, mix_rng())
+            resolve_mix(&source, &seeds, &exclude, plan, mix_rng())
                 .await?
                 .songs
         };
@@ -2381,9 +2394,10 @@ impl AppService {
         if !self.settings_service.autoplay_enabled().await {
             return Ok(AutoplayOutcome::NotNeeded);
         }
-        let (first_entry_id, count, effect) = {
+        let (first_entry_id, count, ran_out, effect) = {
             let mut qm = queue_manager.lock().await;
-            let ran_out_since = self.playback.queue_ran_out_epoch() != epoch;
+            let now_epoch = self.playback.queue_ran_out_epoch();
+            let ran_out_since = now_epoch != epoch;
             if !wanted(
                 qm.get_queue().repeat_in_effect(),
                 qm.runway(),
@@ -2399,20 +2413,25 @@ impl AppService {
             if fresh.is_empty() {
                 return Ok(AutoplayOutcome::NothingFound);
             }
+            let ran_out = qm.runway().is_none().then_some(now_epoch);
             let appended = qm.append_autoplay_songs(fresh);
             (
                 appended.entry_ids.first().copied(),
                 appended.entry_ids.len(),
+                ran_out,
                 appended.effect,
             )
         };
         // The engine lock is never taken under the queue lock.
         effect.apply_to(&self.audio_engine()).await;
-        debug!("Autoplay added {count} songs (after_run_out={after_run_out})");
+        debug!(
+            "Autoplay added {count} songs (after_run_out={after_run_out}, skip_low_rated={skip})"
+        );
         Ok(match first_entry_id {
             Some(first_entry_id) => AutoplayOutcome::Added {
                 count,
                 first_entry_id,
+                ran_out,
             },
             // A non-empty append always hands out an id.
             None => AutoplayOutcome::NothingFound,
@@ -2557,8 +2576,7 @@ impl AppService {
     /// never has to follow the queue, so this skips
     /// [`crate::services::playback::decide_removal_aftermath`] on purpose:
     /// that plan keys on the navigator's song, which can differ from the
-    /// cursor's (Play Next on the playing row) and would then stop a
-    /// station or reload the engine.
+    /// cursor's and would then stop a station or reload the engine.
     /// Only the gapless prep is reset, since a dropped row may be the
     /// prepared next track.
     pub async fn remove_queue_duplicates(&self) -> Vec<u64> {
@@ -2570,19 +2588,8 @@ impl AppService {
         dropped
     }
 
-    /// Move a queue item from one position to another (drag-and-drop reorder
-    /// or Shift+↑ / Shift+↓ hotkey). Mutates the queue, refreshes the
-    /// reactive projection, and invalidates the audio engine's prepared
-    /// next-track decoder — without that final step, a shuffle+crossfade
-    /// reorder leaves the engine streaming the originally-prepared song
-    /// while the UI highlights whichever row the queue's re-shuffled
-    /// `order[]` now picks as next.
-    pub async fn move_queue_item(&self, from: usize, to: usize) {
-        let effect = self.queue_service.move_item(from, to).await;
-        effect.apply_to(&self.audio_engine()).await;
-    }
-
-    /// Multi-selection drag reorder, addressed by per-row `entry_id`.
+    /// Move queue rows, addressed by per-row `entry_id` (a drag, Shift+↑ /
+    /// Shift+↓, one row or a selection).
     /// Resolves entry_ids → current queue positions under the queue lock,
     /// then reorders atomically. See
     /// [`crate::services::queue::QueueManager::move_batch_by_entry_ids`]
@@ -2600,29 +2607,14 @@ impl AppService {
         effect.apply_to(&self.audio_engine()).await;
     }
 
-    /// "Play Next" batch from the queue context menu: remove the targeted
-    /// rows by `entry_id`, then re-insert their songs right after the
-    /// currently-playing position. Discharges the resulting effect against
-    /// the engine.
+    /// "Play Next" from the queue's row menu: move the rows right after the
+    /// current one ([`crate::services::queue::QueueManager::play_next`]) and
+    /// discharge the resulting effect against the engine.
     pub async fn play_next_in_queue(&self, entry_ids: Vec<u64>) {
         let effect = {
             let qm_arc = self.queue_service.queue_manager();
             let mut qm = qm_arc.lock().await;
-            // Resolve each entry_id → its current song_id → pool clone
-            // *before* the removal so pool entries that would otherwise
-            // be dropped along with the last queue row are still
-            // reachable.
-            let extracted: Vec<_> = entry_ids
-                .iter()
-                .filter_map(|&eid| {
-                    let idx = qm.index_of_entry(eid)?;
-                    let song_id = qm.song_id_at(idx)?.to_owned();
-                    qm.get_song(&song_id).cloned()
-                })
-                .collect();
-            // One reset covers the removal and the re-insert.
-            let removed = qm.remove_entries_by_ids(&entry_ids);
-            removed.and(qm.insert_after_current(extracted))
+            qm.play_next(&entry_ids)
         };
         effect.apply_to(&self.audio_engine()).await;
     }
@@ -2650,6 +2642,17 @@ impl AppService {
             let qm_arc = self.queue_service.queue_manager();
             let mut qm = qm_arc.lock().await;
             qm.sort_queue(mode, ascending)
+        };
+        effect.apply_to(&self.audio_engine()).await;
+    }
+
+    /// Put the queue's rows in `order` (their `entry_id`s). The saved sort
+    /// preference and a shuffled play order stay.
+    pub async fn arrange_queue(&self, order: &[u64]) {
+        let effect = {
+            let qm_arc = self.queue_service.queue_manager();
+            let mut qm = qm_arc.lock().await;
+            qm.arrange_rows(order)
         };
         effect.apply_to(&self.audio_engine()).await;
     }
@@ -2688,10 +2691,7 @@ impl AppService {
             if transport == RemovalTransport::StreamingRadio {
                 ClearQueueOutcome::StationKept
             } else {
-                engine.stop().await;
-                engine
-                    .set_source(String::new(), crate::audio::SourceKind::Track, None, None)
-                    .await;
+                engine.stop_and_unload().await;
                 ClearQueueOutcome::EngineStopped
             }
         };
@@ -2729,7 +2729,7 @@ impl AppService {
     }
 
     /// Snapshot the last-seen full list of libraries reported by the
-    /// server. Empty until [`refresh_libraries`] succeeds at least
+    /// server. Empty until [`Self::refresh_libraries`] succeeds at least
     /// once.
     pub fn all_libraries(&self) -> Vec<Library> {
         self.all_libraries.read().clone()
@@ -2786,7 +2786,7 @@ impl AppService {
     /// Apply a refreshed library list to the in-memory caches, pruning
     /// `active_library_ids` of any IDs no longer present and persisting
     /// the pruned set when the delta is non-empty. Factored out of
-    /// [`refresh_libraries`] so the pruning logic can be exercised by
+    /// [`Self::refresh_libraries`] so the pruning logic can be exercised by
     /// unit tests that don't have a live server.
     pub fn apply_library_refresh(&self, libraries: Vec<Library>) {
         // Compute the pruning delta under the lock — keep this hot
@@ -3685,6 +3685,51 @@ mod tests {
         (app, db_path)
     }
 
+    /// Removing every row leaves the engine with nothing loaded, as Clear Queue
+    /// does: Play resumes whatever the engine still holds, so it would bring
+    /// back the removed song instead of starting what is queued next.
+    #[tokio::test]
+    async fn removing_every_row_unloads_the_removed_song() {
+        let (app, db_path) = app_playing_for_clear("http://127.0.0.1:9/rest/stream?id=a").await;
+        let entries = app.queue_service.queue_manager().lock().await.entry_ids();
+
+        app.remove_queue_entries(&entries, None)
+            .await
+            .expect("remove every row");
+
+        assert!(dispatch_queue_ids(&app).await.is_empty());
+        let (source, playing) = app.playback.engine_source_snapshot().await;
+        assert_eq!((source.as_str(), playing), ("", false));
+
+        drop(app);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// The same after the queue played to its end, where the navigator names
+    /// no song any more but the engine still holds the last one.
+    #[tokio::test]
+    async fn removing_every_row_of_a_finished_queue_unloads_its_last_song() {
+        let (app, db_path) = app_playing_for_clear("http://127.0.0.1:9/rest/stream?id=c").await;
+        app.playback
+            .apply_removal_aftermath(
+                crate::services::playback::RemovalAftermath::RetargetNavigator {
+                    new_song_id: None,
+                },
+            )
+            .await
+            .expect("name no song");
+        app.audio_engine().lock().await.stop().await;
+        let entries = app.queue_service.queue_manager().lock().await.entry_ids();
+
+        app.remove_queue_entries(&entries, None)
+            .await
+            .expect("remove every row");
+        assert_eq!(app.playback.engine_source_snapshot().await.0, "");
+
+        drop(app);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
     /// Clear Queue under a playing station clears only the queue, exactly as
     /// removing every row does: the station stays the engine's source and
     /// keeps playing, and the navigator names no song.
@@ -4153,6 +4198,116 @@ mod tests {
             .count()
     }
 
+    /// An album played out under Consume and queued again plays from its top:
+    /// the row that finished is gone, so the queue holds nothing the engine's
+    /// last song could stand for. A Next past the last song ends the same way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_album_queued_again_after_consume_emptied_the_queue_starts_at_its_top() {
+        for skipped in [false, true] {
+            let (_server, app, db_path) = instant_mix_app("seed").await;
+            queue_of(&app, &["c"], Some(0)).await;
+            let _ = app.playback().toggle_consume().await;
+            app.audio_engine()
+                .lock()
+                .await
+                .load_track_with_rg("http://127.0.0.1:9/rest/stream?id=c&_=1", None, None, None)
+                .await;
+            if skipped {
+                let _ = app.playback().next().await;
+            } else {
+                app.playback().complete_track_for_test().await;
+            }
+            assert!(queue_song_ids(&app).await.is_empty(), "consumed");
+            assert_eq!(app.queue_ran_out_epoch(), 1, "Autoplay still resumes");
+            let songs: Vec<Song> = ["a", "b", "c"]
+                .iter()
+                .map(|id| Song::test_default(id, id))
+                .collect();
+            let effect = app.queue().add_songs(songs).await;
+            effect.apply_to(&app.audio_engine()).await;
+
+            let _ = app.playback().play().await;
+
+            let qm = app.queue().queue_manager();
+            let current = qm.lock().await.get_current_song().map(|song| song.id);
+            assert_eq!(current.as_deref(), Some("a"), "skipped: {skipped}");
+            drop(app);
+            let _ = std::fs::remove_file(&db_path);
+        }
+    }
+
+    /// Consume took the song that ended, and older rows are left: a copy of it
+    /// queued later is not what Play starts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_song_consume_took_does_not_pick_its_later_copy() {
+        for skipped in [false, true] {
+            let (_server, app, db_path) = instant_mix_app("seed").await;
+            queue_of(&app, &["x", "y", "c"], Some(2)).await;
+            let _ = app.playback().toggle_consume().await;
+            app.audio_engine()
+                .lock()
+                .await
+                .load_track_with_rg("http://127.0.0.1:9/rest/stream?id=c&_=1", None, None, None)
+                .await;
+            if skipped {
+                let _ = app.playback().next().await;
+            } else {
+                app.playback().complete_track_for_test().await;
+            }
+            assert_eq!(queue_song_ids(&app).await, ["x", "y"]);
+            let songs: Vec<Song> = ["a", "b", "c"]
+                .iter()
+                .map(|id| Song::test_default(id, id))
+                .collect();
+            app.queue()
+                .add_songs(songs)
+                .await
+                .apply_to(&app.audio_engine())
+                .await;
+            let _ = app.playback().play().await;
+            let qm = app.queue().queue_manager();
+            let current = qm.lock().await.get_current_song().map(|song| song.id);
+            assert_ne!(current.as_deref(), Some("c"), "skipped: {skipped}");
+            drop(app);
+            let _ = std::fs::remove_file(&db_path);
+        }
+    }
+
+    /// Consume emptied the queue: Play has nothing to start, and must not run
+    /// the song the engine still holds with no row to its name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn play_after_consume_emptied_the_queue_starts_nothing() {
+        for (skipped, toggle) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (_server, app, db_path) = instant_mix_app("seed").await;
+            queue_of(&app, &["c"], Some(0)).await;
+            let _ = app.playback().toggle_consume().await;
+            app.audio_engine()
+                .lock()
+                .await
+                .load_track_with_rg("http://127.0.0.1:9/rest/stream?id=c&_=1", None, None, None)
+                .await;
+            if skipped {
+                let _ = app.playback().next().await;
+            } else {
+                app.playback().complete_track_for_test().await;
+            }
+            assert!(queue_song_ids(&app).await.is_empty());
+            // Starting the held song fails on its dead address.
+            let played = if toggle {
+                app.playback().play_pause().await
+            } else {
+                app.playback().play().await
+            };
+            assert!(
+                played.is_ok(),
+                "skipped {skipped}, toggle {toggle}: {played:?}"
+            );
+            assert!(!app.audio_engine().lock().await.playing());
+            drop(app);
+            let _ = std::fs::remove_file(&db_path);
+        }
+    }
+
     /// The UI runs both verbs through `shell_task` (`Send + 'static`).
     #[tokio::test]
     async fn autoplay_verbs_spawn() {
@@ -4190,7 +4345,8 @@ mod tests {
             outcome,
             AutoplayOutcome::Added {
                 count: AUTOPLAY_BATCH,
-                first_entry_id: first
+                first_entry_id: first,
+                ran_out: None,
             }
         );
         let ids = qm.song_ids_snapshot();
@@ -4291,6 +4447,192 @@ mod tests {
         }
     }
 
+    /// A logged-in app whose server answers every `getSimilarSongs2` with
+    /// `r0..r59`: `r{i}` carries `stars_of(i)` stars, 0 meaning unrated (no
+    /// rating sent). Every other request fails, the random rung included.
+    async fn rated_mix_app(
+        stars_of: fn(u32) -> u32,
+    ) -> (
+        crate::services::api::test_server::ScriptedServer,
+        AppService,
+        std::path::PathBuf,
+    ) {
+        use crate::services::api::test_server::{ScriptedServer, subsonic_ok};
+        let songs: Vec<String> = (0..60)
+            .map(|i| {
+                let rating = match stars_of(i) {
+                    0 => String::new(),
+                    stars => format!(r#","userRating":{stars}"#),
+                };
+                format!(r#"{{"id":"r{i}","title":"r{i}","duration":180,"starred":false{rating}}}"#)
+            })
+            .collect();
+        let answer = subsonic_ok(&format!(
+            r#""similarSongs2":{{"song":[{}]}}"#,
+            songs.join(",")
+        ));
+        let server = ScriptedServer::start(move |r| {
+            if r.is("POST", "/rest/getSimilarSongs2") {
+                return (200, answer.clone());
+            }
+            (404, r#"{"error":"not found"}"#.to_owned())
+        })
+        .await;
+        let (app, db_path) = test_app().await;
+        resume_as(&app, &server.base_url, "alice").await;
+        (server, app, db_path)
+    }
+
+    /// The Skip Low-Rated Songs row's write, as the Settings tab sends it.
+    async fn set_skip_low_rated(app: &AppService, label: &str) {
+        use crate::types::setting_value::SettingValue;
+        let manager = app.settings().settings_manager();
+        let mut mgr = manager.lock().await;
+        crate::services::settings_tables::dispatch_playback_tab_setting(
+            "general.skip_low_rated",
+            SettingValue::Enum {
+                val: label.to_owned(),
+                options: Vec::new(),
+            },
+            &mut mgr,
+        )
+        .expect("a playback row")
+        .expect("saved");
+    }
+
+    /// The stars `r{i}` carries when the server rates round the clock.
+    fn round_the_clock(i: u32) -> u32 {
+        i % 6
+    }
+
+    /// The ratings of the queue rows after the first `skip`, when
+    /// [`rated_mix_app`]'s server rates them [`round_the_clock`].
+    async fn queued_ratings_after(app: &AppService, skip: usize) -> Vec<Option<u32>> {
+        queue_song_ids(app).await[skip..]
+            .iter()
+            .map(|id| {
+                let i: u32 = id.trim_start_matches('r').parse().expect("an r-song");
+                Some(round_the_clock(i)).filter(|stars| *stars > 0)
+            })
+            .collect()
+    }
+
+    /// A queue of three-star songs (an album rated three stars) under "3
+    /// stars and below" still seeds a batch, which holds only four- and
+    /// five-star or unrated songs.
+    #[tokio::test]
+    async fn autoplay_batches_follow_the_skip_low_rated_setting() {
+        let (_server, app, db_path) = rated_mix_app(round_the_clock).await;
+        set_autoplay(&app, true).await;
+        // Play the last song of an album rated three stars.
+        let album: Vec<Song> = ["t1", "t2", "t3"]
+            .iter()
+            .map(|id| {
+                let mut song = Song::test_default(id, id);
+                song.rating = Some(3);
+                song
+            })
+            .collect();
+        let effect = app.queue().set_queue(album, Some(2)).await;
+        effect.apply_to(&app.audio_engine()).await;
+        app.playback().resync_navigator_with_queue().await;
+
+        set_skip_low_rated(&app, "3 stars and below").await;
+        let outcome = app.autoplay_top_up(false).await.expect("top up");
+        assert!(
+            matches!(
+                outcome,
+                AutoplayOutcome::Added {
+                    count: AUTOPLAY_BATCH,
+                    ..
+                }
+            ),
+            "three-star seeds still fill the queue: {outcome:?}"
+        );
+        let batch = queued_ratings_after(&app, 3).await;
+        assert_eq!(batch.len(), AUTOPLAY_BATCH);
+        assert!(
+            batch.iter().all(|r| matches!(r, None | Some(4 | 5))),
+            "nothing rated one to three stars: {batch:?}"
+        );
+        drop(app);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// A change while the app runs counts from the next batch. The server
+    /// knows only two-star songs, so the cutoff alone decides: nothing under
+    /// "2 stars and below", a full batch back under "1 star".
+    #[tokio::test]
+    async fn a_skip_low_rated_change_counts_from_the_next_batch() {
+        let (_server, app, db_path) = rated_mix_app(|_| 2).await;
+        set_autoplay(&app, true).await;
+        queue_of(&app, &["a", "seed"], Some(1)).await;
+
+        set_skip_low_rated(&app, "2 stars and below").await;
+        let outcome = app.autoplay_top_up(false).await.expect("top up");
+        assert_eq!(outcome, AutoplayOutcome::NothingFound);
+
+        set_skip_low_rated(&app, "1 star").await;
+        let outcome = app.autoplay_top_up(false).await.expect("top up");
+        assert!(
+            matches!(
+                outcome,
+                AutoplayOutcome::Added {
+                    count: AUTOPLAY_BATCH,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        drop(app);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// The mix Shift+A adds from Harbour follows the setting.
+    #[tokio::test]
+    async fn an_added_mix_follows_the_skip_low_rated_setting() {
+        let (_server, app, db_path) = rated_mix_app(round_the_clock).await;
+        set_skip_low_rated(&app, "2 stars and below").await;
+
+        let added = app
+            .add_instant_mix_to_queue(vec![Song::test_default("seed", "seed")])
+            .await
+            .expect("mix");
+
+        assert_eq!(added, 40, "r0..r59 less the 20 rated one or two stars");
+        let ratings = queued_ratings_after(&app, 0).await;
+        assert!(
+            ratings.iter().all(|r| !matches!(r, Some(1 | 2))),
+            "nothing rated one or two stars: {ratings:?}"
+        );
+        drop(app);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// A row menu's mix follows the setting too, and starts from a song at
+    /// the cutoff: the picked row is the user's choice.
+    #[tokio::test]
+    async fn a_picked_mix_follows_the_skip_low_rated_setting() {
+        use crate::types::batch::BatchItem;
+        let (_server, app, db_path) = rated_mix_app(round_the_clock).await;
+        set_skip_low_rated(&app, "2 stars and below").await;
+        let mut seed = Song::test_default("seed", "seed");
+        seed.rating = Some(2);
+
+        let mix = app
+            .resolve_instant_mix(vec![BatchItem::Song(Box::new(seed))])
+            .await
+            .expect("a mix from a two-star song");
+
+        assert_eq!(mix.len(), 40, "r0..r59 less the 20 rated one or two stars");
+        assert!(
+            mix.iter().all(|song| !matches!(song.rating, Some(1 | 2))),
+            "nothing rated one or two stars"
+        );
+        drop(app);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
     /// Nothing anywhere (every request fails, the random rung too): nothing
     /// found, nothing added, no error.
     #[tokio::test]
@@ -4349,10 +4691,12 @@ mod tests {
         let AutoplayOutcome::Added {
             count,
             first_entry_id,
+            ran_out,
         } = outcome
         else {
             panic!("expected a batch, got {outcome:?}");
         };
+        assert_eq!(ran_out, Some(1), "it goes into a queue that ran out");
         assert_eq!(count, AUTOPLAY_BATCH);
         let qm = app.queue().queue_manager();
         let qm = qm.lock().await;
@@ -4403,7 +4747,8 @@ mod tests {
                     Some(outcome),
                     first.map(|first_entry_id| AutoplayOutcome::Added {
                         count: AUTOPLAY_BATCH,
-                        first_entry_id
+                        first_entry_id,
+                        ran_out: Some(1),
                     })
                 );
                 let ids = queue_song_ids(&app).await;
@@ -4452,6 +4797,62 @@ mod tests {
         let (app, db_path) = test_app().await;
         resume_as(&app, &server.base_url, "alice").await;
         (server, arrived_rx, release_tx, app, db_path)
+    }
+
+    /// Skips can outrun a fill: a Next past the last row under Consume empties
+    /// the queue and stops, which counts as running out, so the resume follows.
+    #[tokio::test]
+    async fn a_skip_past_the_last_song_under_consume_counts_as_running_out() {
+        let (_server, app, db_path) = instant_mix_app("seed").await;
+        set_autoplay(&app, true).await;
+        queue_of(&app, &["seed"], Some(0)).await;
+        let _ = app.playback().toggle_consume().await;
+
+        assert!(!app.playback().next().await.expect("next"), "nothing left");
+
+        assert_eq!(app.queue_ran_out_epoch(), 1);
+        assert!(queue_song_ids(&app).await.is_empty());
+        let outcome = app.autoplay_top_up(true).await.expect("top up");
+        assert!(matches!(outcome, AutoplayOutcome::Added { .. }));
+        drop(app);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// Play after the queue ended starts the last song as a queue row, so the
+    /// app names it. A held song that left the queue gives way to the first
+    /// row there is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn play_after_the_queue_ended_names_the_song_it_starts() {
+        for (after, toggle) in [("b", false), ("b", true), ("c", false)] {
+            let (_server, app, db_path) = instant_mix_app("seed").await;
+            queue_of(&app, &["a", "b"], Some(1)).await;
+            {
+                let engine = app.audio_engine();
+                let mut engine = engine.lock().await;
+                engine
+                    .load_track_with_rg("http://127.0.0.1:9/rest/stream?id=b&_=1", None, None, None)
+                    .await;
+            }
+            app.playback().complete_track_for_test().await;
+            app.audio_engine().lock().await.stop().await;
+            assert_eq!(app.playback().current_song_id().await, None, "ended");
+            if after == "c" {
+                queue_of(&app, &["c", "d"], None).await;
+            }
+
+            // The fixture serves no audio: what is started is under test.
+            let _ = if toggle {
+                app.playback().play_pause().await
+            } else {
+                app.playback().play().await
+            };
+
+            let qm = app.queue().queue_manager();
+            let current = qm.lock().await.get_current_song().map(|song| song.id);
+            assert_eq!(current.as_deref(), Some(after), "toggle: {toggle}");
+            drop(app);
+            let _ = std::fs::remove_file(&db_path);
+        }
     }
 
     /// The ran-out count moves only at a natural queue end: a user Stop

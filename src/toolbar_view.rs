@@ -67,7 +67,9 @@ impl Nokkvi {
     }
 
     /// What every page's toolbar shows, for `shown` of `total` rows: the
-    /// Queue's and every library page's. A page adds its own on top.
+    /// Queue's and every library page's. A page adds its own on top. `shown` is
+    /// the same whether the view is a list or slots, so switching the layout
+    /// doesn't move its button from under the pointer.
     fn page_toolbar_data(
         &self,
         room: ToolbarRoom,
@@ -82,6 +84,7 @@ impl Nokkvi {
             duration_secs: None,
             in_browsing_panel: false,
             columns_at: self.columns_menu_at(view),
+            list: self.list_toolbar_of(view),
             library_picker: self.library_picker(view),
             more_at: self.more_menu_at(view),
             search_in_use: self.search_in_use(view),
@@ -203,6 +206,7 @@ impl Nokkvi {
                 Some(OpenMenu::QueueSync { trigger_bounds }) => Some(*trigger_bounds),
                 _ => None,
             },
+            layout: self.settings.queue_layout,
         }
     }
 

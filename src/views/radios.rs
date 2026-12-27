@@ -6,6 +6,7 @@
 use iced::{Alignment, Element, Length, Task, Widget as _, widget::container};
 use nokkvi_data::{types::radio_station::RadioStation, utils::noun::Noun};
 
+use super::list_menu::{ListMenuMessage, NoColumn};
 use crate::{
     app_message::Message,
     views::ToolbarData,
@@ -31,6 +32,8 @@ pub struct RadiosPage {
 
 /// View data passed from root (borrows from app state)
 pub struct RadiosViewData<'a> {
+    /// The view is drawn as a list, whose columns are fixed; `None` in slots.
+    pub(crate) columns: Option<super::library_row::RowTicks>,
     pub stations: std::borrow::Cow<'a, [RadioStation]>,
     pub window_width: f32,
     pub window_height: f32,
@@ -63,9 +66,8 @@ pub struct RadiosViewData<'a> {
     /// Large station artwork (`station_id -> Handle`) for the artwork panel:
     /// a resolution-sized logo or the live now-playing stream image.
     pub radio_large_art: &'a std::collections::HashMap<String, iced::widget::image::Handle>,
-    /// Over-cover visualizer drawn over the station artwork (Scope always;
-    /// Bars/Lines when their placement is `OverCover`). `None` for bottom-band
-    /// placement or `Off`. Mirrors the Queue view's field.
+    /// Over-cover visualizer drawn over the station artwork, when the mode on
+    /// is placed there. `None` for the other placements or `Off`. Mirrors the Queue view's field.
     pub over_art_visualizer: Option<(
         crate::widgets::visualizer::Visualizer,
         crate::widgets::visualizer::VisualizationMode,
@@ -123,6 +125,9 @@ pub enum RadiosMessage {
     /// `Message::SetOpenMenu`. Intercepted in `handle_radios` before the
     /// page's `update` runs.
     SetOpenMenu(Option<crate::app_message::OpenMenu>),
+    /// The layout button, or a pick in the list's menu: run at the root
+    /// (`Nokkvi::handle_list_menu`), the page never sees it.
+    List(ListMenuMessage<NoColumn>),
 }
 
 /// Actions that bubble up to root for global state mutation
@@ -253,6 +258,7 @@ impl RadiosPage {
             // Routed up to root in `handle_radios` before this match runs;
             // arm exists only for exhaustiveness.
             | RadiosMessage::SetOpenMenu(_)
+            | RadiosMessage::List(_)
             | RadiosMessage::Roulette => (Task::none(), RadiosAction::None),
         }
     }
@@ -278,6 +284,15 @@ impl RadiosPage {
         // Auto-hide toolbar: collapse to a hairline when enabled and not
         // currently revealed (hover / active search / hotkey window).
         let autohide = crate::theme::is_autohide_toolbar();
+        // A station's row has no columns to pick, so only a list has a menu.
+        let rows_menu = data.list.is_list.then(|| {
+            HeaderButton::Menu(data.list.rows_menu(
+                crate::View::Radios,
+                RadiosMessage::List,
+                RadiosMessage::SetOpenMenu,
+                data.columns_at,
+            ))
+        });
 
         ViewHeaderConfig {
             room: data.room,
@@ -296,7 +311,7 @@ impl RadiosPage {
             on_search_change: Box::new(|q| {
                 RadiosMessage::SlotList(SlotListPageMessage::SearchQueryChanged(q))
             }),
-            buttons: vec![
+            buttons: [
                 HeaderButton::SortToggle(RadiosMessage::SlotList(
                     SlotListPageMessage::ToggleSortOrder,
                 )),
@@ -307,7 +322,12 @@ impl RadiosPage {
                     SlotListPageMessage::CenterOnPlaying,
                 )),
                 HeaderButton::Add("Add Station", RadiosMessage::AddRadioStation),
-            ],
+                data.list.button(RadiosMessage::List),
+            ]
+            .into_iter()
+            .chain(rows_menu)
+            .collect(),
+            sort_actions: Vec::new(),
             on_roulette: Some(RadiosMessage::Roulette),
             on_hover_enter: autohide.then_some(RadiosMessage::SlotList(
                 SlotListPageMessage::ToolbarHoverEnter,
@@ -344,10 +364,7 @@ impl RadiosPage {
             self.toolbar(&data)
         });
 
-        use crate::widgets::slot_list::{
-            SLOT_LIST_SLOT_PADDING, SlotListConfig, SlotTextColumn, slot_list_text_column,
-            slot_list_view_with_scroll,
-        };
+        use crate::widgets::slot_list::SlotListConfig;
 
         let slot_list_chrome = data.chrome.height();
 
@@ -385,6 +402,43 @@ impl RadiosPage {
             SlotListConfig::with_dynamic_slots(data.window_height, data.chrome.effective())
                 .with_modifiers(data.modifiers);
 
+        let slot_list_content = match (data.columns, self.common.slot_list.list()) {
+            (Some(_), Some(list)) => self.list(&data, list.viewport(), config),
+            _ => self.slots(&data, &config),
+        };
+
+        // The artwork column, unless the pane layout's Browsing Art pane draws
+        // this panel in the view's place.
+        let open_menu = data.open_menu;
+        let artwork_content = data.chrome.show_artwork.then(|| {
+            let (menu_open, menu_position, on_menu_change) =
+                crate::widgets::context_menu::artwork_panel_open_state(
+                    crate::View::Radios,
+                    open_menu,
+                    RadiosMessage::SetOpenMenu,
+                );
+            self.artwork_panel(
+                data,
+                crate::widgets::base_slot_list_layout::PanelShape::FollowColumnMode,
+            )
+            .with_menu(menu_open, menu_position, on_menu_change)
+        });
+
+        use crate::widgets::base_slot_list_layout::base_slot_list_layout;
+        base_slot_list_layout(&layout_config, header, slot_list_content, artwork_content)
+    }
+
+    /// The view's stations as slots.
+    fn slots<'a>(
+        &'a self,
+        data: &RadiosViewData<'a>,
+        config: &crate::widgets::slot_list::SlotListConfig,
+    ) -> Element<'a, RadiosMessage> {
+        use crate::widgets::slot_list::{
+            SLOT_LIST_SLOT_PADDING, SlotTextColumn, slot_list_text_column,
+            slot_list_view_with_scroll,
+        };
+
         let stations = data.stations.as_ref();
         let open_menu_for_rows = data.open_menu;
         let current_station_id = data.playing_station.map(|s| s.id.as_str());
@@ -393,9 +447,9 @@ impl RadiosPage {
         let slot_list_content = slot_list_view_with_scroll(
             &self.common.slot_list,
             stations,
-            &config,
-            RadiosMessage::SlotList(SlotListPageMessage::ScrollUp),
-            RadiosMessage::SlotList(SlotListPageMessage::ScrollDown),
+            config,
+            RadiosMessage::SlotList(SlotListPageMessage::NavigateUp),
+            RadiosMessage::SlotList(SlotListPageMessage::NavigateDown),
             crate::views::scroll_seek_msg(stations.len(), RadiosMessage::SlotList),
             Some(crate::widgets::slot_list::SlotHoverCallback::for_slot_list(
                 RadiosMessage::SlotList,
@@ -457,11 +511,7 @@ impl RadiosPage {
 
                 // Name as title; stream URL as subtitle (aids identification when
                 // station names are ambiguous or duplicated across sources).
-                let subtitle = station
-                    .home_page_url
-                    .as_deref()
-                    .unwrap_or(&station.stream_url)
-                    .to_owned();
+                let subtitle = station_address(station).to_owned();
 
                 let text_col = slot_list_text_column::<RadiosMessage>(
                     SlotTextColumn {
@@ -506,90 +556,12 @@ impl RadiosPage {
                 // otherwise.
                 let glowing = crate::widgets::slot_list::glow_overlay(slot_button, style, &ctx);
 
-                let cm_id = crate::app_message::ContextMenuId::RadioRow(ctx.item_index);
-                let (cm_open, cm_position) =
-                    crate::widgets::context_menu::open_state_for(open_menu_for_rows, &cm_id);
-                crate::widgets::context_menu::context_menu(
-                    glowing,
-                    crate::widgets::context_menu::radio_entries(
-                        station.logo_cover_art().is_some(),
-                    ),
-                    {
-                        let station_cloned = station.clone();
-                        move |entry, length| {
-                            let s = station_cloned.clone();
-                            crate::widgets::context_menu::radio_entry_view(
-                                entry,
-                                length,
-                                move |a| match a {
-                                    crate::widgets::context_menu::RadioContextEntry::Edit => {
-                                        RadiosMessage::EditStationDialog(s.clone())
-                                    }
-                                    crate::widgets::context_menu::RadioContextEntry::CopyStreamUrl => {
-                                        RadiosMessage::CopyStreamUrl(s.stream_url.clone())
-                                    }
-                                    crate::widgets::context_menu::RadioContextEntry::SetArtwork => {
-                                        RadiosMessage::SetStationArtwork(s.clone())
-                                    }
-                                    crate::widgets::context_menu::RadioContextEntry::ResetArtwork => {
-                                        RadiosMessage::ResetStationArtwork(s.clone())
-                                    }
-                                    crate::widgets::context_menu::RadioContextEntry::RefreshArtwork => {
-                                        RadiosMessage::RefreshStationArtwork(s.clone())
-                                    }
-                                    crate::widgets::context_menu::RadioContextEntry::Delete => {
-                                        RadiosMessage::DeleteStationConfirmation(
-                                            s.id.clone(),
-                                            s.name.clone(),
-                                        )
-                                    }
-                                    // A divider is no button and never asks.
-                                    crate::widgets::context_menu::RadioContextEntry::Separator => {
-                                        RadiosMessage::NoOp
-                                    }
-                                },
-                            )
-                        }
-                    },
-                    cm_open,
-                    cm_position,
-                    move |position| match position {
-                        Some(p) => RadiosMessage::SetOpenMenu(Some(
-                            crate::app_message::OpenMenu::Context {
-                                id: cm_id.clone(),
-                                position: p,
-                            },
-                        )),
-                        None => RadiosMessage::SetOpenMenu(None),
-                    },
-                )
-                .boxed()
+                with_station_menu(station, ctx.item_index, glowing, open_menu_for_rows)
             },
         );
 
         // Wrap in background container
-        use crate::widgets::slot_list::slot_list_background_container;
-        let slot_list_content = slot_list_background_container(slot_list_content);
-
-        // The artwork column, unless the pane layout's Browsing Art pane draws
-        // this panel in the view's place.
-        let open_menu = data.open_menu;
-        let artwork_content = data.chrome.show_artwork.then(|| {
-            let (menu_open, menu_position, on_menu_change) =
-                crate::widgets::context_menu::artwork_panel_open_state(
-                    crate::View::Radios,
-                    open_menu,
-                    RadiosMessage::SetOpenMenu,
-                );
-            self.artwork_panel(
-                data,
-                crate::widgets::base_slot_list_layout::PanelShape::FollowColumnMode,
-            )
-            .with_menu(menu_open, menu_position, on_menu_change)
-        });
-
-        use crate::widgets::base_slot_list_layout::base_slot_list_layout;
-        base_slot_list_layout(&layout_config, header, slot_list_content, artwork_content)
+        crate::widgets::slot_list::slot_list_background_container(slot_list_content)
     }
 
     /// The view's artwork panel: the playing station's logo while one
@@ -598,6 +570,8 @@ impl RadiosPage {
     /// ([`PanelShape::FollowColumnMode`]) and, with the pane layout's
     /// Browsing Art pane on screen, in that pane instead, at the pane's shape.
     /// Takes the view data whole: the visualizer in it is drawn once.
+    ///
+    /// [`PanelShape::FollowColumnMode`]: crate::widgets::base_slot_list_layout::PanelShape::FollowColumnMode
     pub(crate) fn artwork_panel<'a>(
         &'a self,
         data: RadiosViewData<'a>,
@@ -689,6 +663,70 @@ impl RadiosPage {
     }
 }
 
+/// What stands with a station's name: its home page, else its stream. It tells
+/// stations of one name apart.
+pub(super) fn station_address(station: &RadioStation) -> &str {
+    station
+        .home_page_url
+        .as_deref()
+        .unwrap_or(&station.stream_url)
+}
+
+/// A station's row with its menu on it.
+pub(super) fn with_station_menu<'a>(
+    station: &RadioStation,
+    item_index: usize,
+    row: Element<'a, RadiosMessage>,
+    open_menu: Option<&'a crate::app_message::OpenMenu>,
+) -> Element<'a, RadiosMessage> {
+    let cm_id = crate::app_message::ContextMenuId::RadioRow(item_index);
+    let (cm_open, cm_position) = crate::widgets::context_menu::open_state_for(open_menu, &cm_id);
+    crate::widgets::context_menu::context_menu(
+        row,
+        crate::widgets::context_menu::radio_entries(station.logo_cover_art().is_some()),
+        {
+            let station_cloned = station.clone();
+            move |entry, length| {
+                let s = station_cloned.clone();
+                crate::widgets::context_menu::radio_entry_view(entry, length, move |a| match a {
+                    crate::widgets::context_menu::RadioContextEntry::Edit => {
+                        RadiosMessage::EditStationDialog(s.clone())
+                    }
+                    crate::widgets::context_menu::RadioContextEntry::CopyStreamUrl => {
+                        RadiosMessage::CopyStreamUrl(s.stream_url.clone())
+                    }
+                    crate::widgets::context_menu::RadioContextEntry::SetArtwork => {
+                        RadiosMessage::SetStationArtwork(s.clone())
+                    }
+                    crate::widgets::context_menu::RadioContextEntry::ResetArtwork => {
+                        RadiosMessage::ResetStationArtwork(s.clone())
+                    }
+                    crate::widgets::context_menu::RadioContextEntry::RefreshArtwork => {
+                        RadiosMessage::RefreshStationArtwork(s.clone())
+                    }
+                    crate::widgets::context_menu::RadioContextEntry::Delete => {
+                        RadiosMessage::DeleteStationConfirmation(s.id.clone(), s.name.clone())
+                    }
+                    // A divider is no button and never asks.
+                    crate::widgets::context_menu::RadioContextEntry::Separator => {
+                        RadiosMessage::NoOp
+                    }
+                })
+            }
+        },
+        cm_open,
+        cm_position,
+        move |position| match position {
+            Some(p) => RadiosMessage::SetOpenMenu(Some(crate::app_message::OpenMenu::Context {
+                id: cm_id.clone(),
+                position: p,
+            })),
+            None => RadiosMessage::SetOpenMenu(None),
+        },
+    )
+    .boxed()
+}
+
 // ============================================================================
 // ViewPage trait implementation — for hotkey dispatch
 // ============================================================================
@@ -743,7 +781,7 @@ impl super::ViewPage for RadiosPage {
     /// so it takes part in the lowered layout like every other artwork view —
     /// without this the nav bar and the player bar span the full window and
     /// the artwork column stops between them instead of running the window's
-    /// full height. See [`Nokkvi::lowered_player_bar_width`].
+    /// full height. See [`crate::Nokkvi::lowered_player_bar_width`].
     fn uses_horizontal_artwork_column(&self) -> bool {
         true
     }

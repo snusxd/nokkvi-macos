@@ -153,8 +153,9 @@ keyword_table! {
         "hotkey.seek_backward" => &["scrub", "rewind", "skip back", "jump"],
 
         // ── Hotkeys · Navigation ─────────────────────────────────────────────
-        "hotkey.slot_list_up" | "hotkey.slot_list_down" => {
-            &["scroll", "move cursor", "navigate", "arrow"]
+        "hotkey.slot_list_up" => &["scroll", "move cursor", "navigate", "arrow", "slot list up"],
+        "hotkey.slot_list_down" => {
+            &["scroll", "move cursor", "navigate", "arrow", "slot list down"]
         },
         "hotkey.activate" => &["enter", "play", "open", "select"],
         "hotkey.expand_center" => &["open", "unfold", "drill down", "show tracks"],
@@ -193,7 +194,7 @@ keyword_table! {
         // ── Hotkeys · Item Actions ───────────────────────────────────────────
         "hotkey.toggle_star" => &["heart", "favorite", "loved", "like"],
         "hotkey.add_to_queue" => &["enqueue", "append", "play later"],
-        "hotkey.remove_from_queue" => &["delete", "drop", "unqueue"],
+        "hotkey.remove_from_queue" => &["delete", "drop", "unqueue", "playlist"],
         "hotkey.clear_queue" => &["empty", "wipe", "reset queue"],
         "hotkey.increase_rating" | "hotkey.decrease_rating" => &["stars", "rate"],
         "hotkey.get_info" => &["properties", "details", "metadata", "tags"],
@@ -253,7 +254,6 @@ keyword_table! {
             &["home", "one press", "dropdown", "collapse", "recently added", "most played"]
         },
         "general.auto_follow_playing" => &["autoscroll", "jump to current", "center on track"],
-        "general.smooth_trackpad_scroll" => &["inertia", "momentum", "touchpad", "pixel scroll", "glide"],
         "general.stable_viewport" => &["no scroll", "click to select", "anchor", "in place"],
         "general.suppress_library_refresh_toasts" => {
             &["notification", "rescan", "popup", "hide toast"]
@@ -268,16 +268,15 @@ keyword_table! {
         "general.username" => &["login", "account", "user", "credentials"],
         "__action_logout" => &["log out", "sign off", "switch account", "disconnect"],
 
-        // ── Interface · Navigation / Slot List / Player Bar / Font ───────────
+        // ── Interface · Navigation / Lists / Player / Font ─────────────────
         "general.nav_layout" => &["sidebar", "menu position", "tabs"],
         "general.nav_display_mode" => &["labels", "glyphs", "tab style"],
-        "general.now_playing_sidebar" => &["sidebar", "cover", "artwork", "track", "panel"],
         "general.number_keys_follow_tab_order" => {
             &["hotkeys", "shortcuts", "digits", "position", "workspace", "rearrange"]
         },
         "__reset_tab_order" => &["rearrange", "reorder", "move tabs", "sort tabs", "default order"],
-        // The badges are fields INSIDE these ToggleSets (a tab each; the
-        // Harbour button and the library picker), so their words live here.
+        // The badges are fields INSIDE these ToggleSets (a tab each and
+        // Harbour; the library picker), so their words live here.
         "__toggle_nav_tabs" => &[
             "hide tab",
             "show tab",
@@ -285,6 +284,11 @@ keyword_table! {
             "hidden tabs",
             "declutter",
             "queue albums artists songs genres playlists radio",
+            "hide harbour",
+            "move harbour",
+            "harbour position",
+            "home tab",
+            "house",
         ],
         // The player bar's mode buttons: the badges are the modes.
         "__toggle_bar_modes_queue" => &[
@@ -314,12 +318,6 @@ keyword_table! {
             "lyrics",
         ],
         "__toggle_nav_buttons" => &[
-            "hide harbour",
-            "move harbour",
-            "harbour position",
-            "home button",
-            "longship",
-            "boat",
             "library selector",
             "library filter",
             "music folders",
@@ -337,14 +335,33 @@ keyword_table! {
             "top bar",
             "save space",
         ],
+        "general.nav_view_button" => &[
+            "one button",
+            "one tab",
+            "view menu",
+            "view picker",
+            "dropdown",
+            "hide tabs",
+            "fewer tabs",
+            "collapse tabs",
+            "one strip",
+            "less clutter",
+        ],
         "general.nav_menu_at_end" => &[
             "hamburger",
+            "longship",
+            "logo",
+            "boat",
             "menu position",
             "move menu button",
             "right side",
             "bottom of sidebar",
         ],
         "general.player_bar_over_cover" => &[
+            "over the cover style",
+            "card position",
+            "auto hide",
+            "auto-hide",
             "overlay",
             "over cover",
             "float player bar",
@@ -386,6 +403,10 @@ keyword_table! {
         ],
         "general.player_bar_card_surface" => &[
             "tint",
+            "frosted",
+            "blur",
+            "glass",
+            "small cover",
             "background",
             "card colour",
             "card color",
@@ -420,9 +441,36 @@ keyword_table! {
             "blank canvas",
             "now playing",
         ],
-        "general.slot_row_height" => &["compact", "spacing", "list density"],
+        "general.slot_row_height" => &[
+            "row height",
+            "compact",
+            "spacing",
+            "list density",
+            "default",
+            "medium",
+            "slot list",
+        ],
         "general.horizontal_volume" => &["volume layout", "slider orientation"],
         "general.player_bar_style" => &[
+            "player bar style",
+            "player",
+            "standard",
+            "classic bar",
+            "now playing card",
+            "card",
+            "old player",
+            "stars",
+            "rating",
+            "frosted",
+            "card surface",
+            "card corners",
+            "mode buttons",
+            "queue mode buttons",
+            "audio mode buttons",
+            "card mode keys",
+            "rating stars",
+            "visible controls",
+            "horizontal volume controls",
             "mini player",
             "miniplayer",
             "thumbnail",
@@ -457,8 +505,48 @@ keyword_table! {
         "general.autohide_toolbar_height" => &["reveal zone", "strip height", "toolbar size"],
         "general.autohide_toolbar_grip" => &["handle", "grab bar", "pull tab", "toolbar grip"],
         "general.scrollbar_visibility" => &["scroll bar", "gutter", "handle", "thumb", "track"],
-        "general.font_size_px" => &["text size", "scale", "zoom", "bigger text", "smaller text"],
-        "general.font_weight" => &["bold", "light", "thickness", "boldness", "text weight"],
+        "general.queue_layout" => &[
+            "group by album",
+            "album headers",
+            "grouping",
+            "smooth scrolling",
+            "partial rows",
+        ],
+        "general.list_row_height" => &[
+            "row height",
+            "one line",
+            "two lines",
+            "thin rows",
+            "short rows",
+            "tall rows",
+            "compact queue",
+            "dense",
+            "artist beside title",
+            "queue row height",
+        ],
+        "general.list_spacing" => &[
+            "row size",
+            "row spacing",
+            "air",
+            "padding",
+            "cover size",
+            "larger covers",
+            "tight",
+            "medium",
+            "roomy",
+        ],
+        "__toggle_library_lists" => &[
+            "layout",
+            "list layout",
+            "slots",
+            "smooth scrolling",
+            "scroll freely",
+            "songs list",
+            "albums list",
+            "one line",
+            "big covers",
+            "large covers",
+        ],
         "general.icon_set" => &["phosphor", "lucide", "glyphs", "symbols", "iconography"],
         "general.ui_scale" => &[
             "zoom",
@@ -507,15 +595,6 @@ keyword_table! {
             "immersive",
             "auto hide",
         ],
-        "general.cover_beat_strength" => &[
-            "beat",
-            "kick",
-            "bass",
-            "pulse",
-            "bounce",
-            "zoom",
-            "cover visualizer",
-        ],
         "general.theater_window_fullscreen" => &[
             "fullscreen",
             "theatre",
@@ -551,6 +630,7 @@ keyword_table! {
             "visualizer only",
         ],
         "general.slot_text_links" => &[
+            "slot text links",
             "hyperlink",
             "clickable text",
             "jump to artist",
@@ -703,6 +783,23 @@ keyword_table! {
             "radio",
             "queue end",
         ],
+        "general.skip_low_rated" => &[
+            "rating",
+            "stars",
+            "1 star",
+            "2 stars",
+            "3 stars",
+            "one star",
+            "two stars",
+            "three stars",
+            "low rated",
+            "rating cutoff",
+            "disliked",
+            "filter",
+            "exclude",
+            "autoplay",
+            "instant mix",
+        ],
 
         // ── Playback · Streaming Quality ─────────────────────────────────────
         "general.stream_format" => &[
@@ -756,6 +853,64 @@ keyword_table! {
             "vesktop",
             "equibop",
         ],
+        "general.discord_presence_on_pause" => &[
+            "rich presence",
+            "rpc",
+            "show on pause",
+            "pause",
+            "status on pause",
+        ],
+        "general.cover_beat_strength" => &[
+            "beat",
+            "kick",
+            "bass",
+            "pulse",
+            "bounce",
+            "zoom",
+            "cover visualizer",
+        ],
+        "general.font_size_px" => &[
+            "text size",
+            "scale",
+            "zoom",
+            "bigger text",
+            "smaller text",
+        ],
+        "general.font_weight" => &[
+            "bold",
+            "light",
+            "thickness",
+            "boldness",
+            "text weight",
+        ],
+        "general.now_playing_sidebar" => &[
+            "sidebar",
+            "cover",
+            "artwork",
+            "track",
+            "panel",
+        ],
+        "general.smooth_trackpad_scroll" => &[
+            "inertia",
+            "momentum",
+            "touchpad",
+            "pixel scroll",
+            "glide",
+        ],
+        "__dark_theme_picker" => &[
+            "dark theme",
+            "theme",
+            "pick",
+            "palette",
+            "swatch",
+        ],
+        "__light_theme_picker" => &[
+            "light theme",
+            "theme",
+            "pick",
+            "palette",
+            "swatch",
+        ],
         "general.discord_app_id" => &[
             "rich presence",
             "rpc",
@@ -763,19 +918,20 @@ keyword_table! {
             "client id",
             "developer portal",
         ],
-        "general.discord_presence_on_pause" => &[
-            "discord",
-            "rich presence",
-            "rpc",
-            "pause",
-            "paused",
-            "show on pause",
-            "activity",
-        ],
 
         // ── Playback · Scrobbling / Rating ───────────────────────────────────
         "general.scrobbling_enabled" => &["last.fm", "lastfm", "listenbrainz", "play history"],
         "general.scrobble_threshold" => &["last.fm", "lastfm", "play count", "submit point"],
+        "general.sfx_volume" => &[
+            "sfx",
+            "sound effects",
+            "sound effects volume",
+            "clicks",
+            "beeps",
+            "audio feedback",
+            "loudness",
+            "quieter",
+        ],
         "general.song_change_notification" => &[
             "now playing",
             "track change",
@@ -827,14 +983,7 @@ keyword_table! {
         "general.queue_show_default_playlist" => &["badge", "pill", "header chip"],
 
         // ── Theme · Mode / Display / Colors ──────────────────────────────────
-        "general.light_mode" => &[
-            "dark mode",
-            "light mode",
-            "auto",
-            "system",
-            "appearance",
-            "color scheme",
-        ],
+        "general.light_mode" => &["dark mode", "light mode", "appearance", "color scheme"],
         "general.rounded_mode" => &["border radius", "square corners", "shape"],
         "general.opacity_gradient" => &["fade", "dim", "transparency"],
         "general.dynamic_accent" => &[
@@ -847,17 +996,6 @@ keyword_table! {
         // Theme COLORS moved out of the GUI into the theme TOML files, so the
         // picker is now the only row a colour search can land on. It inherits
         // the vocabulary the deleted `accent.primary` / `border` rows carried.
-        "__dark_theme_picker" | "__light_theme_picker" => &[
-            "colors",
-            "palette",
-            "accent",
-            "highlight",
-            "background",
-            "border",
-            "outline",
-            "appearance",
-            "skin",
-        ],
 
         // ── Visualizer · Frame / Signal / Bars / Lines / Scope ───────────────
         "__restore_visualizer" => &["reset", "defaults", "revert", "factory"],
@@ -926,13 +1064,28 @@ keyword_table! {
             "pixels",
         ],
         "visualizer.milkdrop.show_preset_names" => &["milkdrop", "preset", "name", "toast", "title"],
-        "visualizer.bars.placement" | "visualizer.lines.placement" => &[
+        "visualizer.bars.placement" => &[
+            "bars",
+            "bars placement",
             "position",
             "location",
             "where",
             "bottom band",
             "player bar",
             "over cover",
+            "now playing card",
+            "cover art",
+            "album art",
+        ],
+        "visualizer.lines.placement" => &[
+            "lines placement",
+            "position",
+            "location",
+            "where",
+            "bottom band",
+            "player bar",
+            "over cover",
+            "now playing card",
             "cover art",
             "album art",
         ],

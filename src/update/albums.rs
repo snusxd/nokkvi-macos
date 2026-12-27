@@ -3,7 +3,10 @@
 use iced::{Task, widget::image};
 use nokkvi_data::{
     backend::albums::AlbumUIViewData,
-    types::{ItemKind, album::AlbumInfo, batch::BatchItem, paged_buffer::PageSlot},
+    types::{
+        ItemKind, album::AlbumInfo, batch::BatchItem, library_lists::LibraryList,
+        paged_buffer::PageSlot,
+    },
 };
 use tracing::debug;
 
@@ -11,8 +14,18 @@ use crate::{
     Nokkvi, View,
     app_message::{ArtworkMessage, Message, MiniArt, NavigationMessage},
     state::CENTRE_SETTLE,
-    update::{AlbumsTarget, PagedLoad, Reload, components::RowItems},
+    update::{
+        AlbumsTarget, PagedLoad, Reload,
+        components::RowItems,
+        list_loading::missing_rows,
+        list_target::{ListTarget, tree_items},
+        loader_target::LoaderTarget,
+    },
     views::{self, AlbumsAction, AlbumsMessage},
+    widgets::{
+        SlotListPageState,
+        list_layout::{ListItem, ListShape, RowKind},
+    },
 };
 
 /// Whether each ask about a centred row is wanted
@@ -24,6 +37,61 @@ pub(crate) struct CentredAsks {
     /// The Artists view's biography and similar artists
     /// ([`Nokkvi::artist_info_wanted`]).
     artist_info: bool,
+}
+
+impl ListTarget for AlbumsTarget {
+    const VIEW: Option<View> = Some(View::Albums);
+
+    fn common(app: &Nokkvi) -> Option<&SlotListPageState> {
+        Some(&app.albums_page.common)
+    }
+
+    fn common_mut(app: &mut Nokkvi) -> Option<&mut SlotListPageState> {
+        Some(&mut app.albums_page.common)
+    }
+
+    fn shape(app: &Nokkvi) -> Option<ListShape> {
+        app.list_shape(LibraryList::Albums, false)
+    }
+
+    fn revision(app: &Nokkvi) -> (u64, u64) {
+        (
+            app.library.albums.generation(),
+            app.albums_page.expansion.children.revision(),
+        )
+    }
+
+    fn missing(app: &Nokkvi) -> usize {
+        missing_rows::<Self>(app)
+    }
+
+    fn items(app: &Nokkvi) -> Vec<ListItem<'_>> {
+        tree_items(
+            &app.library.albums,
+            &app.albums_page.expansion,
+            |album| &album.id,
+            |album| ListItem {
+                seconds: album.duration.unwrap_or(0.0) as u32,
+                plays: album.play_count.unwrap_or(0),
+                songs: album.song_count,
+                ..ListItem::default()
+            },
+            |song| {
+                let row = ListItem {
+                    kind: RowKind::Nested,
+                    disc: song.disc,
+                    seconds: song.duration,
+                    plays: song.play_count.unwrap_or(0),
+                    ..ListItem::default()
+                };
+                (&song.id, row)
+            },
+        )
+    }
+
+    fn on_show(app: &mut Nokkvi) -> Task<Message> {
+        Task::batch(Self::prefetch_artwork_tasks(app))
+    }
 }
 
 impl Nokkvi {
@@ -277,9 +345,14 @@ impl Nokkvi {
 
     /// Load a subsequent page of albums (triggered by scroll near edge of loaded data)
     pub(crate) fn handle_albums_load_page(&mut self, offset: usize) -> Task<Message> {
-        let slot = self.library.albums.page_slot(offset);
+        self.load_albums_rows(PagedLoad::Page(offset))
+    }
+
+    /// Fetch rows that follow the loaded ones.
+    pub(crate) fn load_albums_rows(&mut self, load: PagedLoad) -> Task<Message> {
+        let slot = self.library.albums.page_slot(load.offset());
         self.load_paged::<AlbumsTarget, _, _, _>(
-            PagedLoad::Page(offset),
+            load,
             move |outcome| {
                 Message::AlbumsLoader(crate::app_message::AlbumsLoaderMessage::PageLoaded {
                     slot,
@@ -296,18 +369,7 @@ impl Nokkvi {
     /// library while the viewport stays at 0 (the user hasn't scrolled
     /// because they're waiting for the target to appear).
     pub(crate) fn force_load_albums_page(&mut self, offset: usize) -> Task<Message> {
-        let slot = self.library.albums.page_slot(offset);
-        self.load_paged::<AlbumsTarget, _, _, _>(
-            PagedLoad::ForcedPage(offset),
-            move |outcome| {
-                Message::AlbumsLoader(crate::app_message::AlbumsLoaderMessage::PageLoaded {
-                    slot,
-                    result: outcome.result,
-                    total_count: outcome.total_count,
-                })
-            },
-            Self::fetch_albums_page,
-        )
+        self.load_albums_rows(PagedLoad::ForcedPage(offset))
     }
 
     pub(crate) fn handle_albums_page_loaded(
@@ -327,7 +389,19 @@ impl Nokkvi {
         anchor_id: Option<String>,
         replace: Option<nokkvi_data::types::paged_buffer::ReplaceTicket>,
     ) -> Task<Message> {
-        self.handle_loaded_with::<AlbumsTarget>(result, total_count, background, anchor_id, replace)
+        let task = self.handle_loaded_with::<AlbumsTarget>(
+            result,
+            total_count,
+            background,
+            anchor_id,
+            replace,
+        );
+        self.albums_page.expansion.close_if_gone(
+            &self.library.albums,
+            |a| &a.id,
+            &mut self.albums_page.common,
+        );
+        task
     }
 
     pub(crate) fn handle_artwork_loaded(
@@ -1003,6 +1077,9 @@ impl Nokkvi {
     pub(crate) fn handle_albums(&mut self, msg: views::AlbumsMessage) -> Task<Message> {
         if let Some(task) = crate::update::dispatch_view_chrome(self, &msg, crate::View::Albums) {
             return task;
+        }
+        if let views::AlbumsMessage::List(pick) = msg {
+            return self.handle_list_menu(pick);
         }
         if let AlbumsMessage::OpenExternalUrl(url) = msg {
             super::components::open_external_url(&url);

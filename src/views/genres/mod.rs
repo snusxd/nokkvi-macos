@@ -5,6 +5,7 @@
 //!
 //! Module layout:
 //! - `mod.rs`: types (Page, Message, Action, ViewData), trait impls, public re-exports
+//! - `list.rs`: the rows while the view is a list
 //! - `update.rs`: `impl GenresPage { fn update, fn resolve_artwork_action }`
 //! - `view.rs`: `impl GenresPage { fn view, fn render_genre_row, fn render_album_row }`
 
@@ -13,15 +14,20 @@ use std::collections::HashMap;
 use iced::widget::image;
 use nokkvi_data::{
     backend::{albums::AlbumUIViewData, genres::GenreUIViewData},
-    types::ItemKind,
+    types::{
+        ItemKind,
+        list_columns::{GenresListColumn, LibraryListColumn as _},
+        name_set::NameSet,
+    },
 };
 
-use super::expansion::ExpansionState;
+use super::{expansion::ExpansionState, list_menu::ListMenuMessage};
 use crate::{
     app_message::Message,
     widgets::{self, SlotListPageState, view_header::SortMode},
 };
 
+mod list;
 mod update;
 mod view;
 
@@ -33,6 +39,8 @@ pub struct GenresPage {
     pub expansion: ExpansionState<AlbumUIViewData>,
     /// Per-column visibility toggles surfaced via the columns-cog dropdown.
     pub column_visibility: GenresColumnVisibility,
+    /// The columns of the view drawn as a list, which are its own.
+    pub list_columns: NameSet,
 }
 
 // Toggleable genres columns. The genre name (title) is always shown; everything
@@ -42,7 +50,7 @@ pub struct GenresPage {
 super::define_view_columns! {
     GenresColumn => GenresColumnVisibility {
         Select("Select"): select = false => set_genres_show_select @ genres_show_select,
-        Index("Index"): index = true => set_genres_show_index @ genres_show_index,
+        Index("Index"): index = false => set_genres_show_index @ genres_show_index,
         Thumbnail("Thumbnail"): thumbnail = true => set_genres_show_thumbnail @ genres_show_thumbnail,
         AlbumCount("Album count"): albumcount = true => set_genres_show_albumcount @ genres_show_albumcount,
         SongCount("Song count"): songcount = true => set_genres_show_songcount @ genres_show_songcount,
@@ -51,6 +59,11 @@ super::define_view_columns! {
 
 /// View data passed from root (read-only, borrows from app state to avoid allocations)
 pub struct GenresViewData<'a> {
+    /// The columns its rows show now as a list, `None` while the view is in
+    /// slots (`Nokkvi::list_ticks`).
+    pub(crate) columns: Option<super::library_row::RowTicks>,
+    /// Those of an open genre's albums there (`Nokkvi::child_album_ticks`).
+    pub(crate) album_columns: super::library_row::RowTicks,
     pub genres: &'a [GenreUIViewData],
     pub genre_artwork: &'a HashMap<String, image::Handle>,
     pub genre_collage_artwork: &'a HashMap<String, Vec<image::Handle>>,
@@ -85,8 +98,9 @@ pub enum GenresMessage {
     // Slot list navigation (consolidated)
     SlotList(crate::widgets::SlotListPageMessage),
 
-    // Mouse click on heart
-    ClickToggleStar(usize), // item_index
+    // Mouse click on an album's star/heart
+    ClickSetRating(usize, usize), // (item_index, rating 1-5)
+    ClickToggleStar(usize),       // item_index
 
     // Context menu
     ContextMenuAction(usize, crate::widgets::context_menu::LibraryContextEntry),
@@ -126,6 +140,9 @@ pub enum GenresMessage {
     ArtworkColumnVerticalDrag(crate::widgets::artwork_split_handle::DragEvent),
     /// Toggle a genres column's visibility (currently only Thumbnail).
     ToggleColumnVisible(GenresColumn),
+    /// The layout button, or a pick in the list's menu: run at the root
+    /// (`Nokkvi::handle_list_menu`), the page never sees it.
+    List(ListMenuMessage<GenresListColumn>),
 }
 
 /// Actions that bubble up to root for global state mutation
@@ -147,6 +164,8 @@ pub enum GenresAction {
     ExpandGenre(String),
     LoadArtwork(String), // genre_id - load artwork for centered genre on slot list scroll
     ToggleStar(String, ItemKind, bool), // (item_id, kind, starred)
+    /// Set an absolute rating on a child album (item_id, kind, rating).
+    SetRating(String, ItemKind, usize),
     /// Persist a column-visibility toggle change. Root forwards to the
     /// settings service so the new value survives across launches.
     ColumnVisibilityChanged(GenresColumn, bool),
@@ -162,6 +181,7 @@ impl Default for GenresPage {
             ),
             expansion: ExpansionState::default(),
             column_visibility: GenresColumnVisibility::default(),
+            list_columns: GenresListColumn::starting(),
         }
     }
 }

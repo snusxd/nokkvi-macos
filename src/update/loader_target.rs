@@ -26,9 +26,13 @@ use nokkvi_data::{
 };
 use tracing::{debug, error};
 
-use super::components::{
-    ArtworkGate, PaginatedFetch, album_prefetch_entry, prefetch_album_artwork_tasks,
-    prefetch_song_artwork_tasks, song_cover_entry,
+use super::{
+    components::{
+        ArtworkGate, PaginatedFetch, album_prefetch_entry, prefetch_album_artwork_tasks,
+        prefetch_song_artwork_tasks, song_cover_entry,
+    },
+    list_loading::{PagedTarget, RowsAsk, missing_rows, rows_to_ask},
+    list_target::ListTarget,
 };
 use crate::{
     Nokkvi,
@@ -49,8 +53,21 @@ pub(crate) enum PagedLoad {
     /// skipped when `needs_fetch` finds nothing due.
     Page(usize),
     /// The page at this offset for a find chain, past the `needs_fetch`
-    /// gate.
+    /// gate; more than a page in a list (`Nokkvi::find_chain_rows`).
     ForcedPage(usize),
+    /// The rows a list lacks (`Nokkvi::lists_load`).
+    Rows(RowsAsk),
+}
+
+impl PagedLoad {
+    /// The first row it fetches.
+    pub(crate) fn offset(self) -> usize {
+        match self {
+            Self::First | Self::Reload(_) => 0,
+            Self::Page(offset) | Self::ForcedPage(offset) => offset,
+            Self::Rows(ask) => ask.from,
+        }
+    }
 }
 
 /// A paged view's background reload (`handle_library_changed`): `rows`
@@ -104,6 +121,31 @@ pub(crate) fn reload_rows(slot_list: &SlotListView, page_size: usize) -> Option<
     (rows <= MAX_RELOAD_ROWS.max(page_size)).then_some(rows)
 }
 
+/// [`reload_rows`] for a list, by the rows on show: it is scrolled apart from
+/// its cursor. The cursor's row comes along while that stays under
+/// [`MAX_RELOAD_ROWS`], so that it is found again by what it is and not only
+/// by its number. The outer `None`: no list.
+fn list_reload_rows<T: LoaderTarget>(app: &Nokkvi, page_size: usize) -> Option<Option<usize>> {
+    let list = &T::page_common(app).slot_list;
+    let view = list.list()?.viewport();
+    let page_size = page_size.max(1);
+    let most = MAX_RELOAD_ROWS.max(page_size);
+    let total = T::library(app).total_count();
+    let rows_through = |row: usize, screen: usize| {
+        let own = view.layout().own_row(row) + 1;
+        rows_to_ask(own, screen, 0, total.max(1), page_size)
+            .map(|ask| ask.rows)
+            .filter(|rows| *rows <= most)
+    };
+    let shown = view.visible_items();
+    let on_show = rows_through(shown.end.saturating_sub(1), shown.len());
+    let cursor = list.cursor();
+    let with_cursor = (cursor < T::flattened_len(app))
+        .then(|| rows_through(cursor.max(shown.end.saturating_sub(1)), shown.len()))
+        .flatten();
+    Some(with_cursor.or(on_show))
+}
+
 /// Per-view hooks driving `handle_loaded_with` and `handle_page_loaded_with`.
 ///
 /// All methods are associated functions (no `&self`) so the generic body can
@@ -139,7 +181,7 @@ fn anchored_viewport_on_load<T: LoaderTarget + ?Sized>(
 ) {
     if !background {
         let sl = T::slot_list_mut(app);
-        sl.viewport_offset = 0;
+        sl.start_over();
         // The whole buffer is replaced and the viewport goes back to 0, so
         // the click-to-focus marker goes with the indices and the anchor:
         // it is an absolute index into the OLD rows, and
@@ -149,14 +191,20 @@ fn anchored_viewport_on_load<T: LoaderTarget + ?Sized>(
         sl.clear_selection_for_refresh();
     } else {
         let current = T::slot_list_mut(app).viewport_offset;
-        let anchor_idx = anchor_id.and_then(|id| {
+        // A list's cursor goes to rows that are not loaded and past those a
+        // reload brings. It keeps its number there: the anchor is the row it
+        // was on when the reload was sent.
+        let as_list = app.loads_as_list::<T>();
+        let anchor_idx = anchor_id.filter(|_| !as_list).and_then(|id| {
             T::library(app)
                 .iter()
                 .position(|item| T::item_id(item) == id)
         });
         // The clamp is against the rows shown, flattened under an
-        // expansion (`reanchor` then lands the viewport exactly).
-        let shown = T::flattened_len(app);
+        // expansion (`reanchor` then lands the viewport exactly). A list shows
+        // the ones that are not loaded too.
+        let missing = if as_list { missing_rows::<T>(app) } else { 0 };
+        let shown = T::flattened_len(app) + missing;
         let new_offset = anchor_idx.unwrap_or_else(|| current.min(shown.saturating_sub(1)));
         let sl = T::slot_list_mut(app);
         sl.viewport_offset = new_offset;
@@ -165,8 +213,8 @@ fn anchored_viewport_on_load<T: LoaderTarget + ?Sized>(
         // absolute indices would point at DIFFERENT items after a
         // reorder / membership change, and a later positional batch op
         // would silently target the wrong songs. Matches the foreground
-        // branch and the queue precedent (gotchas/queue.md "Stale
-        // multi-selection across refreshes"). The anchor-id VIEWPORT
+        // branch and the queue precedent (gotchas/queue.md "The
+        // selection holds positions"). The anchor-id VIEWPORT
         // relocation above is preserved. The highlighted row is then put
         // back by id (`refocus`, from `handle_loaded_with`), so a reload
         // the server's artist refresh triggers no longer drops the row a
@@ -238,6 +286,12 @@ pub(crate) trait LoaderTarget {
     /// The flattened row count. Default: [`Self::library`]'s length.
     fn flattened_len(app: &Nokkvi) -> usize {
         Self::library(app).len()
+    }
+
+    /// The last row of [`Self::library`] that is open, or opens once its own
+    /// rows are here. Default: a view without inline expansion.
+    fn last_open(_app: &Nokkvi) -> Option<usize> {
+        None
     }
 
     /// The highlighted row (the focus marker a click or a find-and-expand pin
@@ -314,8 +368,9 @@ pub(crate) trait LoaderTarget {
         }
         let total = Self::flattened_len(app);
         let list = Self::slot_list_mut(app);
-        let on_screen =
-            (0..list.slot_count).any(|slot| list.slot_to_item_index(slot, total) == Some(flat));
+        // A list's cursor is on a row whether that shows or not.
+        let on_screen = list.list().is_some()
+            || (0..list.slot_count).any(|slot| list.slot_to_item_index(slot, total) == Some(flat));
         if !on_screen {
             return;
         }
@@ -392,6 +447,11 @@ impl LoaderTarget for AlbumsTarget {
         app.albums_page
             .expansion
             .flat_index_of_parent(parent, &app.library.albums, |x| &x.id)
+    }
+
+    fn last_open(app: &Nokkvi) -> Option<usize> {
+        let expansion = &app.albums_page.expansion;
+        expansion.last_open(&app.library.albums, |x| &x.id)
     }
 
     fn flattened_len(app: &Nokkvi) -> usize {
@@ -481,6 +541,11 @@ impl LoaderTarget for ArtistsTarget {
         app.artists_page
             .expansion
             .flat_index_of_parent(parent, &app.library.artists, |x| &x.id)
+    }
+
+    fn last_open(app: &Nokkvi) -> Option<usize> {
+        let expansion = &app.artists_page.expansion;
+        expansion.last_open(&app.library.artists, |x| &x.id)
     }
 
     fn flattened_len(app: &Nokkvi) -> usize {
@@ -624,9 +689,41 @@ impl LoaderTarget for GenresTarget {
         "Genres"
     }
 
-    // Genres are a small, fully-refreshed list — always start at 0.
-    fn apply_viewport_on_load(app: &mut Nokkvi, _background: bool, _anchor_id: Option<&str>) {
-        Self::slot_list_mut(app).viewport_offset = 0;
+    fn flat_to_parent(app: &Nokkvi, flat: usize) -> Option<(usize, usize)> {
+        let expansion = &app.genres_page.expansion;
+        let parents = &app.library.genres;
+        let parent = expansion.owning_parent_index(flat, parents, |x| &x.id)?;
+        let below = flat.checked_sub(expansion.flat_index_of_parent(parent, parents, |x| &x.id))?;
+        Some((parent, below))
+    }
+
+    fn parent_to_flat(app: &Nokkvi, parent: usize) -> usize {
+        app.genres_page
+            .expansion
+            .flat_index_of_parent(parent, &app.library.genres, |x| &x.id)
+    }
+
+    fn flattened_len(app: &Nokkvi) -> usize {
+        app.genres_page.expansion.flattened_len(&app.library.genres)
+    }
+
+    // Genres are a small, fully-refreshed list: a load the user asked for, and
+    // every load of the slots, starts at the top. A list's background reload
+    // stays on its rows (`reload_genres_in_background`).
+    fn apply_viewport_on_load(app: &mut Nokkvi, background: bool, anchor_id: Option<&str>) {
+        if background {
+            anchored_viewport_on_load::<Self>(app, true, anchor_id);
+        } else {
+            Self::slot_list_mut(app).start_over();
+        }
+    }
+
+    /// The reload kept its place, so no click on row 0: warm the collages
+    /// alone. The rows it brought ask for their own (`ListTarget::on_show`).
+    fn background_prefetch_artwork_tasks(_app: &mut Nokkvi) -> Vec<Task<Message>> {
+        vec![Task::done(Message::Artwork(
+            ArtworkMessage::StartCollagePrefetch(CollageTarget::Genre),
+        ))]
     }
 
     fn prefetch_artwork_tasks(app: &mut Nokkvi) -> Vec<Task<Message>> {
@@ -723,7 +820,7 @@ impl LoaderTarget for PlaylistsTarget {
         if background {
             anchored_viewport_on_load::<Self>(app, true, anchor_id);
         } else {
-            Self::slot_list_mut(app).viewport_offset = 0;
+            Self::slot_list_mut(app).start_over();
         }
     }
 
@@ -821,17 +918,19 @@ impl Nokkvi {
         fetch: F,
     ) -> Task<Message>
     where
-        T: LoaderTarget,
+        T: PagedTarget,
         F: FnOnce(AppService, PaginatedFetch) -> Fut + Send + 'static,
         Fut: Future<Output = (Result<Vec<T::Item>, String>, usize)> + Send + 'static,
         M: FnOnce(PagedOutcome<T::Item>) -> Message + Send + 'static,
     {
         let page_size = self.settings.library_page_size.to_usize();
         let viewport_offset = T::page_common(self).slot_list.viewport_offset;
-        let (offset, rows) = match load {
-            PagedLoad::First => (0, page_size),
-            PagedLoad::Reload(rows) => (0, rows),
-            PagedLoad::Page(offset) | PagedLoad::ForcedPage(offset) => (offset, page_size),
+        let offset = load.offset();
+        let rows = match load {
+            PagedLoad::First | PagedLoad::Page(_) => page_size,
+            PagedLoad::Reload(rows) => rows,
+            PagedLoad::ForcedPage(offset) => self.find_chain_rows::<T>(offset),
+            PagedLoad::Rows(ask) => ask.rows,
         };
         // A load that replaces the list takes its place in line, so a newer
         // one (the user's search or sort) outranks it when it lands.
@@ -870,10 +969,13 @@ impl Nokkvi {
         let buffer = T::library_mut(self);
         match load {
             PagedLoad::First => buffer.set_loading(true),
-            PagedLoad::Reload(_) | PagedLoad::Page(_) | PagedLoad::ForcedPage(_) => {
-                buffer.set_loading_quiet();
-            }
+            PagedLoad::Reload(_)
+            | PagedLoad::Page(_)
+            | PagedLoad::ForcedPage(_)
+            | PagedLoad::Rows(_) => buffer.set_loading_quiet(),
         }
+        let slot = (offset > 0).then(|| buffer.page_slot(offset));
+        T::asks(&mut self.list_loading).out = slot;
 
         self.shell_task(
             move |shell| fetch(shell, params),
@@ -949,6 +1051,11 @@ impl Nokkvi {
         load_page: impl FnOnce(&mut Self, usize) -> Task<Message>,
     ) -> Vec<Task<Message>> {
         let mut tasks: Vec<Task<Message>> = T::prefetch_artwork_tasks(self);
+        // A list asks by the rows on show, whatever the cursor does, once this
+        // update is over (`lists_load`).
+        if self.loads_as_list::<T>() {
+            return tasks;
+        }
 
         let page_size = self.settings.library_page_size.to_usize();
         let viewport_offset = T::page_common(self).slot_list.viewport_offset;
@@ -965,7 +1072,7 @@ impl Nokkvi {
     /// rows, count, viewport and error alike, so a background reload of
     /// thousands of rows can't land on top of the search or sort the user
     /// made while it was out. `None` (tests) is never stale.
-    pub(crate) fn handle_loaded_with<T: LoaderTarget>(
+    pub(crate) fn handle_loaded_with<T: LoaderTarget + ListTarget>(
         &mut self,
         result: Result<Vec<T::Item>, String>,
         total_count: usize,
@@ -978,6 +1085,19 @@ impl Nokkvi {
         {
             debug!(
                 " Stale {} load dropped: a newer load replaced the list",
+                T::entity_label()
+            );
+            return Task::none();
+        }
+        // The reload of a server event that outran the sort or search the user
+        // waits for brings its rows: it is the answer to that one.
+        let background = background && !T::library(self).shows_loading();
+        if background
+            && let Ok(items) = &result
+            && self.reload_falls_short::<T>(items.len(), total_count)
+        {
+            debug!(
+                " {} reload put aside: it lacks rows on show now",
                 T::entity_label()
             );
             return Task::none();
@@ -1003,7 +1123,9 @@ impl Nokkvi {
                 } else {
                     (None, None)
                 };
+                let before = T::library(self).page_slot(0);
                 T::library_mut(self).set_first_page(items, total_count);
+                self.list_replaced::<T>(before, background);
                 T::apply_viewport_on_load(self, background, anchor_id.as_deref());
                 if let Some(row) = &viewport {
                     T::reanchor(self, row);
@@ -1035,6 +1157,9 @@ impl Nokkvi {
                 }
                 error!("Error loading {}: {}", T::entity_label(), e);
                 T::library_mut(self).set_loading(false);
+                if !background {
+                    self.list_replace_failed::<T>();
+                }
                 if T::CANCEL_PENDING_ON_ERR {
                     self.cancel_pending_expand();
                 }
@@ -1044,29 +1169,41 @@ impl Nokkvi {
         Task::none()
     }
 
-    /// The background reload of a paged view: [`reload_rows`] from the top
-    /// and the row the viewport is on as the anchor. `None` for a view not
-    /// loaded yet (it fetches fresh on its first visit) or scrolled past
-    /// [`MAX_RELOAD_ROWS`] (it keeps its rows).
-    pub(crate) fn background_reload<T: LoaderTarget>(&self) -> Option<Reload> {
-        let library = T::library(self);
-        if library.is_empty() {
+    /// The background reload of a paged view: [`reload_rows`] from the top, or
+    /// down to the open row where that is further, and the row the viewport is
+    /// on as the anchor. `None` for a view not loaded yet (it fetches fresh on
+    /// its first visit) or scrolled past [`MAX_RELOAD_ROWS`] (it keeps its
+    /// rows).
+    pub(crate) fn background_reload<T: PagedTarget>(&mut self) -> Option<Reload> {
+        if T::library(self).is_empty() || self.reload_waits::<T>() {
             return None;
         }
         let slot_list = &T::page_common(self).slot_list;
-        let rows = reload_rows(slot_list, self.settings.library_page_size.to_usize())?;
+        let page_size = self.settings.library_page_size.to_usize();
+        let rows = match list_reload_rows::<T>(self, page_size) {
+            Some(rows) => rows,
+            None => reload_rows(slot_list, page_size),
+        }?;
+        // An open row far from the view is to come back too, or it would close
+        // as one the server lost (`ExpansionState::close_if_gone`).
+        let page_size = page_size.max(1);
+        let through_open = T::last_open(self)
+            .map(|open| (open + 1).div_ceil(page_size) * page_size)
+            .filter(|rows| *rows <= MAX_RELOAD_ROWS);
+        let rows = rows.max(through_open.unwrap_or(0));
         Some(Reload {
             rows,
             anchor_id: T::viewport_row(self).map(|row| row.id),
         })
     }
 
-    pub(crate) fn handle_page_loaded_with<T: LoaderTarget>(
+    pub(crate) fn handle_page_loaded_with<T: PagedTarget>(
         &mut self,
         slot: PageSlot,
         result: Result<Vec<T::Item>, String>,
         total_count: usize,
     ) -> Task<Message> {
+        let as_list = self.loads_as_list::<T>();
         // A page lands only where it was asked for. When a reload, sort or
         // search replaced the rows since, or another page landed first, it no
         // longer follows the loaded rows: appending it would repeat rows or
@@ -1079,13 +1216,26 @@ impl Nokkvi {
             );
             Task::none()
         };
+        // Rows of an order the user has just had replaced: a list would ask
+        // for more of them the moment they land.
+        if as_list && T::library(self).shows_loading() {
+            return stale(T::entity_label());
+        }
         match result {
             Ok(new_items) => {
                 let count = new_items.len();
                 let loaded_before = T::library(self).loaded_count();
+                // The server counts rows it does not send: the list ends here,
+                // or it would ask for them for ever.
+                let total_count = if as_list && count == 0 {
+                    loaded_before
+                } else {
+                    total_count
+                };
                 if !T::library_mut(self).append_page_at(slot, new_items, total_count) {
                     return stale(T::entity_label());
                 }
+                T::asks(&mut self.list_loading).failed = None;
                 debug!(
                     "📄 {} page loaded: {} new items ({}→{} of {})",
                     T::entity_label(),
@@ -1097,6 +1247,9 @@ impl Nokkvi {
                 if let Some(task) = T::try_resolve_pending_expand(self) {
                     return task;
                 }
+                // Its rows can be on screen already, under a scrollbar that
+                // was dropped at the loaded end.
+                return Task::batch(T::prefetch_artwork_tasks(self));
             }
             Err(e) => {
                 if nokkvi_data::types::error::NokkviError::is_unauthorized_str(&e) {
@@ -1108,6 +1261,7 @@ impl Nokkvi {
                 }
                 error!("Error loading {} page: {}", T::entity_label(), e);
                 T::library_mut(self).set_loading(false);
+                self.rows_failed::<T>();
                 self.cancel_pending_expand();
                 self.toast_error(format!("Failed to load {}: {e}", T::entity_label()));
             }

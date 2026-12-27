@@ -11,10 +11,15 @@ use crate::{
     app_message::{
         LoginFailure, LoginProgress, Message, NavigationMessage, OpenMenu, PlaybackMessage,
     },
-    services, views,
+    services,
+    update::{
+        AlbumSpec, AlbumsTarget, ArtistSpec, ArtistsTarget, GenreSpec, GenresTarget, SongSpec,
+        SongsTarget, list_loading::PagedTarget, pending_expand_resolve::ResolveSpec,
+    },
+    views,
     widgets::{
         self,
-        nav_bar::{NavFocus, NavHidden, NavItem, NavTabOrder, ShownTabs},
+        nav_bar::{NavFocus, NavHidden, NavItem, NavTabOrder, ShownItems, ShownTabs},
     },
 };
 
@@ -67,7 +72,30 @@ fn pending_expand_timeout_toast(app: &mut Nokkvi, expected: &crate::state::Pendi
 ///
 /// Always resets `pending_expand.center_only = false`. CenterOnPlaying
 /// callers re-arm the flag *after* this returns — keep that order.
-pub(crate) fn prime_expand_target(app: &mut Nokkvi, pending: crate::state::PendingExpand) {
+///
+/// Returns whether the rows stayed (`Nokkvi::keep_rows_for_find`): the search
+/// then goes on from them (`Nokkvi::go_on_finding`) instead of a fresh load.
+#[must_use]
+pub(crate) fn prime_expand_target(app: &mut Nokkvi, pending: crate::state::PendingExpand) -> bool {
+    use crate::state::PendingExpand;
+
+    let keeps = match &pending {
+        PendingExpand::Album { .. } => {
+            app.keep_rows_for_find::<AlbumsTarget>(|app| app.albums_page.expansion.clear())
+        }
+        PendingExpand::Artist { .. } => {
+            app.keep_rows_for_find::<ArtistsTarget>(|app| app.artists_page.expansion.clear())
+        }
+        PendingExpand::Genre { .. } => {
+            app.keep_rows_for_find::<GenresTarget>(|app| app.genres_page.expansion.clear())
+        }
+        PendingExpand::Song { .. } => app.keep_rows_for_find::<SongsTarget>(|_| {}),
+    };
+    app.pending_expand.center_only = false;
+    if keeps {
+        app.pending_expand.target = Some(pending);
+        return true;
+    }
     match &pending {
         crate::state::PendingExpand::Album { .. } => {
             app.albums_page.common.search_input_focused = false;
@@ -106,8 +134,8 @@ pub(crate) fn prime_expand_target(app: &mut Nokkvi, pending: crate::state::Pendi
             app.library.songs.clear();
         }
     }
-    app.pending_expand.center_only = false;
     app.pending_expand.target = Some(pending);
+    false
 }
 
 /// What a view switch does about a view opened over the panes of a layout
@@ -228,12 +256,15 @@ async fn finish_login(
     // After the queue claim above, which can find this session's parked queue
     // unreadable.
     let unreadable = nokkvi_data::services::unreadable::take_notices(shell.storage());
+    let settings = shell.settings().settings_manager();
+    let config_notice = settings.lock().await.take_load_notice();
     Ok(crate::app_message::LoginSuccess {
         shell,
         resolved_url,
         username,
         user_id,
         unreadable,
+        config_notice,
     })
 }
 
@@ -330,16 +361,16 @@ impl Nokkvi {
         NavHidden::from_keys(&self.settings.nav_hidden_items)
     }
 
-    /// The tabs both bars draw, in order: the user's order less the hidden
-    /// tabs.
+    /// The tabs that show, in the user's order: what the number keys count.
     pub(crate) fn shown_tabs(&self) -> ShownTabs {
         self.nav_tab_order().shown(&self.nav_hidden())
     }
 
-    /// The items the keyboard highlight walks (Focus Navigation): the shown
-    /// tabs, then the Harbour button while it shows.
-    pub(crate) fn nav_focus_ring(&self) -> Vec<NavFocus> {
-        NavFocus::ring(&self.shown_tabs(), &self.nav_hidden())
+    /// The items the navigation draws and the keyboard highlight walks (Focus
+    /// Navigation), in order: the shown tabs with Harbour at its place among
+    /// them while it shows.
+    pub(crate) fn nav_items(&self) -> ShownItems {
+        self.nav_tab_order().items(&self.nav_hidden())
     }
 
     /// The tabs the number keys count, `None` while each key keeps its view
@@ -351,34 +382,22 @@ impl Nokkvi {
             .then(|| self.shown_tabs())
     }
 
-    /// Move a dragged nav tab to index `to` among the tabs on screen and
-    /// persist the new order.
-    fn handle_move_nav_tab(&mut self, tab: widgets::NavView, to: usize) {
-        let current = self.nav_tab_order();
-        let order = current.moved_shown(tab, to, &self.nav_hidden());
-        if order != current {
-            debug!(" [NAV] {tab:?} moved to {to}: {:?}", order.views());
-            self.save_nav_tab_order(order);
-        }
-    }
-
-    /// A nav item's right-click menu entry (a tab's, the Harbour button's):
+    /// A nav item's right-click menu entry (a tab's, Harbour's):
     /// hide it wherever the navigation is drawn and say where it comes back
     /// from (the menu has no way to show it again).
     fn handle_hide_nav_item(&mut self, item: NavItem) {
         self.set_nav_item_hidden(item, true);
         let what = match item {
             NavItem::Tab(_) => format!("{} tab", item.label()),
-            NavItem::Harbour => format!("{} button", item.label()),
-            NavItem::Libraries => item.label().to_string(),
+            NavItem::Harbour | NavItem::Libraries => item.label().to_string(),
         };
         self.toast_info(format!(
             "{what} hidden. Show it again in Settings → Interface → Navigation."
         ));
     }
 
-    /// Move a nav item dragged in a Navigation pane (a tab, or Harbour) to
-    /// index `to` among the items the pane draws, and persist the new order.
+    /// Move a dragged nav item (a tab, or Harbour) to index `to` among the
+    /// items the navigation draws, and persist the new order.
     fn handle_move_nav_item(&mut self, item: NavFocus, to: usize) {
         let current = self.nav_tab_order();
         let order = current.moved_item(item, to, &self.nav_hidden());
@@ -388,28 +407,14 @@ impl Nokkvi {
         }
     }
 
-    /// A nav button's "Move to Other End". The app menu's flips the setting
-    /// that says which end it sits at, through the Settings row's own path;
-    /// Harbour's moves it to the other end of the order (before every tab,
-    /// or after them all).
-    pub(crate) fn handle_move_nav_button(
-        &mut self,
-        button: crate::widgets::nav_bar::NavButton,
-    ) -> Task<Message> {
-        use crate::{views::settings::items::SettingValue, widgets::nav_bar::NavButton};
+    /// The app menu button's "Move to Other End": flips the setting that says
+    /// which end it sits at, through the Settings row's own path.
+    pub(crate) fn handle_move_menu_button(&mut self) -> Task<Message> {
         self.open_menu = None;
-        match button {
-            NavButton::Menu => self.handle_settings_general(
-                "general.nav_menu_at_end".to_string(),
-                SettingValue::Bool(!self.settings.nav_menu_at_end),
-            ),
-            NavButton::Harbour => {
-                let order = self.nav_tab_order();
-                let leads = order.harbour_leads(&self.nav_hidden());
-                self.save_nav_tab_order(order.with_harbour_leading(!leads));
-                Task::none()
-            }
-        }
+        self.handle_settings_general(
+            "general.nav_menu_at_end".to_string(),
+            crate::views::settings::items::SettingValue::Bool(!self.settings.nav_menu_at_end),
+        )
     }
 
     /// Let go of what hung from a nav item the navigation no longer draws:
@@ -434,7 +439,7 @@ impl Nokkvi {
         }
         if self
             .nav_focus
-            .is_some_and(|focus| !self.nav_focus_ring().contains(&focus))
+            .is_some_and(|focus| !self.nav_items().contains(&focus))
         {
             self.nav_focus = None;
         }
@@ -528,11 +533,10 @@ impl Nokkvi {
             order.keys()
         };
         self.settings.nav_tab_order.clone_from(&keys);
-        // The Hotkeys rows name the tabs the number keys open.
-        if self.settings.number_keys_follow_tab_order {
-            self.settings_page.config_dirty = true;
-            self.refresh_settings_entries_if_dirty();
-        }
+        // The Visible Tabs badges are in this order, and the Hotkeys rows name
+        // the tabs the number keys open.
+        self.settings_page.config_dirty = true;
+        self.refresh_settings_entries_if_dirty();
         self.shell_spawn("persist_nav_tab_order", move |shell| async move {
             shell.settings().set_nav_tab_order(keys).await
         });
@@ -549,10 +553,6 @@ impl Nokkvi {
         use crate::state::PendingExpand;
         match msg {
             NavigationMessage::SwitchView(view) => self.handle_switch_view(view),
-            NavigationMessage::MoveTab { tab, to } => {
-                self.handle_move_nav_tab(tab, to);
-                Task::none()
-            }
             NavigationMessage::MoveNavItem { item, to } => {
                 self.handle_move_nav_item(item, to);
                 Task::none()
@@ -565,7 +565,7 @@ impl Nokkvi {
                 self.handle_hide_nav_item(item);
                 Task::none()
             }
-            NavigationMessage::MoveNavButton(button) => self.handle_move_nav_button(button),
+            NavigationMessage::MoveMenuButton => self.handle_move_menu_button(),
             NavigationMessage::QueueAfterPlay => self.handle_queue_after_play(),
             NavigationMessage::NavigateAndFilter {
                 view,
@@ -688,6 +688,23 @@ impl Nokkvi {
         self.queue_page.clear_drag();
         if let Some(editor) = self.playlist_editor.as_mut() {
             editor.clear_drag();
+        }
+    }
+
+    /// Forget the row under the pointer on every page. A row says that the
+    /// pointer left it (`on_exit`) only while it is drawn, so one that went
+    /// away under a pointer at rest (a view key, another browsing tab, a pane
+    /// closing) stayed hovered, and the next press or drop anywhere took it:
+    /// a drag in the playlist editor added a song pointed at in Songs before.
+    /// Runs in the settle after any message that changed which lists are drawn
+    /// or where (`take_screen_change`). A row that stays under the pointer
+    /// says so again at its next move.
+    pub(crate) fn forget_hovered_rows(&mut self) {
+        for common in self.all_slot_list_commons_mut() {
+            common.slot_list.hovered_slot = None;
+        }
+        if let Some(editor) = self.playlist_editor.as_mut() {
+            editor.common.slot_list.hovered_slot = None;
         }
     }
 
@@ -1175,6 +1192,7 @@ impl Nokkvi {
                     username,
                     user_id,
                     unreadable,
+                    config_notice,
                 } = success;
                 // Persist the RESOLVED server URL (the candidate that actually
                 // connected) so config save, SSE registration, and the resume
@@ -1199,6 +1217,14 @@ impl Nokkvi {
 
                 for problem in unreadable {
                     self.toast_error(problem);
+                }
+                // Each session reads config.toml again: a launch says once
+                // what is wrong with it.
+                if let Some(notice) = config_notice
+                    && self.told_config_notice.as_ref() != Some(&notice)
+                {
+                    self.toast_error(notice.clone());
+                    self.told_config_notice = Some(notice);
                 }
 
                 // The session's tokens are already saved, stamped with their
@@ -1521,11 +1547,12 @@ impl Nokkvi {
             album_id,
             for_browsing_pane: false,
         };
-        self.prime_expand(pending.clone());
+        let kept = self.prime_expand(pending.clone());
         // Clearing `library.albums` above flips `is_empty()` to true, so
         // handle_switch_view's Albums arm dispatches LoadAlbums for us.
         let switch_task = self.handle_switch_view(View::Albums);
-        Task::batch([switch_task, pending_expand_timeout_task(pending)])
+        let find = self.go_on_finding(kept, Task::none());
+        Task::batch([switch_task, find, pending_expand_timeout_task(pending)])
     }
 
     /// Browsing-pane variant of `handle_navigate_and_expand_album` — switches
@@ -1539,15 +1566,12 @@ impl Nokkvi {
             album_id,
             for_browsing_pane: true,
         };
-        self.prime_expand(pending.clone());
+        let kept = self.prime_expand(pending.clone());
         let switch_task = self.handle_browsing_panel_message(
             crate::views::BrowsingPanelMessage::SwitchView(crate::views::BrowsingView::Albums),
         );
-        Task::batch([
-            switch_task,
-            Task::done(Message::LoadAlbums),
-            pending_expand_timeout_task(pending),
-        ])
+        let find = self.go_on_finding(kept, Task::done(Message::LoadAlbums));
+        Task::batch([switch_task, find, pending_expand_timeout_task(pending)])
     }
 
     /// Single source of truth for the navigate-and-expand priming step.
@@ -1555,8 +1579,62 @@ impl Nokkvi {
     /// drops the corresponding library buffer, clears the center-only flag,
     /// and installs `pending` as the active target. Thin wrapper around the
     /// free-function `prime_expand_target` so callers can stay method-chained.
-    fn prime_expand(&mut self, pending: crate::state::PendingExpand) {
-        prime_expand_target(self, pending);
+    fn prime_expand(&mut self, pending: crate::state::PendingExpand) -> bool {
+        prime_expand_target(self, pending)
+    }
+
+    /// Look for the primed target among the rows a list kept, or load on after
+    /// them ([`Self::find_in_kept`]); a load on its way looks when it lands.
+    /// With no rows kept, `fresh` loads them.
+    fn go_on_finding(&mut self, kept: bool, fresh: Task<Message>) -> Task<Message> {
+        if !kept {
+            return fresh;
+        }
+        let Some(target) = &self.pending_expand.target else {
+            return Task::none();
+        };
+        let found = match target {
+            crate::state::PendingExpand::Album { .. } if !self.library.albums.is_loading() => {
+                self.find_in_kept::<AlbumSpec>(Self::reload_for_find::<AlbumsTarget>)
+            }
+            crate::state::PendingExpand::Artist { .. } if !self.library.artists.is_loading() => {
+                self.find_in_kept::<ArtistSpec>(Self::reload_for_find::<ArtistsTarget>)
+            }
+            crate::state::PendingExpand::Genre { .. } if !self.library.genres.is_loading() => {
+                self.find_in_kept::<GenreSpec>(|app| app.load_genres(true))
+            }
+            crate::state::PendingExpand::Song { .. } if !self.library.songs.is_loading() => {
+                self.find_in_kept::<SongSpec>(Self::reload_for_find::<SongsTarget>)
+            }
+            crate::state::PendingExpand::Album { .. }
+            | crate::state::PendingExpand::Artist { .. }
+            | crate::state::PendingExpand::Genre { .. }
+            | crate::state::PendingExpand::Song { .. } => None,
+        };
+        found.unwrap_or_else(Task::none)
+    }
+
+    /// Look among the rows a list kept. When those are all the server had and
+    /// the target is none of them, it may be newer than they are: `reload`
+    /// asks once more, and the answer is looked through as it lands.
+    fn find_in_kept<S: ResolveSpec>(
+        &mut self,
+        reload: fn(&mut Self) -> Task<Message>,
+    ) -> Option<Task<Message>> {
+        let library = S::library(&self.library);
+        let target = S::target_id(self.pending_expand.target.as_ref()?)?;
+        let is_here = |item| S::match_target(item, &target).is_some();
+        if library.fully_loaded() && !library.iter().any(is_here) {
+            return Some(reload(self));
+        }
+        self.try_resolve_pending_expand_with::<S>()
+    }
+
+    /// The rows of a paged list again, on show until the answer; from the top
+    /// where the list is too long for that.
+    fn reload_for_find<T: PagedTarget>(&mut self) -> Task<Message> {
+        let reload = self.background_reload::<T>();
+        T::load_list(self, reload)
     }
 
     /// Drop the in-flight find-and-expand chain (whichever kind) plus any
@@ -1576,9 +1654,10 @@ impl Nokkvi {
             genre_name,
             for_browsing_pane: false,
         };
-        self.prime_expand(pending.clone());
+        let kept = self.prime_expand(pending.clone());
         let switch_task = self.handle_switch_view(View::Genres);
-        Task::batch([switch_task, pending_expand_timeout_task(pending)])
+        let find = self.go_on_finding(kept, Task::none());
+        Task::batch([switch_task, find, pending_expand_timeout_task(pending)])
     }
 
     /// Browsing-pane variant of `handle_navigate_and_expand_genre`.
@@ -1590,15 +1669,12 @@ impl Nokkvi {
             genre_name,
             for_browsing_pane: true,
         };
-        self.prime_expand(pending.clone());
+        let kept = self.prime_expand(pending.clone());
         let switch_task = self.handle_browsing_panel_message(
             crate::views::BrowsingPanelMessage::SwitchView(crate::views::BrowsingView::Genres),
         );
-        Task::batch([
-            switch_task,
-            Task::done(Message::LoadGenres),
-            pending_expand_timeout_task(pending),
-        ])
+        let find = self.go_on_finding(kept, Task::done(Message::LoadGenres));
+        Task::batch([switch_task, find, pending_expand_timeout_task(pending)])
     }
 
     /// Genre-side mirror of `try_resolve_pending_expand_album`. Single-shot:
@@ -1627,9 +1703,10 @@ impl Nokkvi {
             artist_id,
             for_browsing_pane: false,
         };
-        self.prime_expand(pending.clone());
+        let kept = self.prime_expand(pending.clone());
         let switch_task = self.handle_switch_view(View::Artists);
-        Task::batch([switch_task, pending_expand_timeout_task(pending)])
+        let find = self.go_on_finding(kept, Task::none());
+        Task::batch([switch_task, find, pending_expand_timeout_task(pending)])
     }
 
     /// Browsing-pane variant of `handle_navigate_and_expand_artist`.
@@ -1641,15 +1718,12 @@ impl Nokkvi {
             artist_id,
             for_browsing_pane: true,
         };
-        self.prime_expand(pending.clone());
+        let kept = self.prime_expand(pending.clone());
         let switch_task = self.handle_browsing_panel_message(
             crate::views::BrowsingPanelMessage::SwitchView(crate::views::BrowsingView::Artists),
         );
-        Task::batch([
-            switch_task,
-            Task::done(Message::LoadArtists),
-            pending_expand_timeout_task(pending),
-        ])
+        let find = self.go_on_finding(kept, Task::done(Message::LoadArtists));
+        Task::batch([switch_task, find, pending_expand_timeout_task(pending)])
     }
 
     /// Artist-side mirror of `try_resolve_pending_expand_album`. After each
@@ -1706,9 +1780,10 @@ impl Nokkvi {
         pending: crate::state::PendingExpand,
     ) -> Task<Message> {
         let load = pending.load_message();
-        self.prime_expand(pending.clone());
+        let kept = self.prime_expand(pending.clone());
         self.pending_expand.center_only = true;
-        Task::batch([Task::done(load), pending_expand_timeout_task(pending)])
+        let find = self.go_on_finding(kept, Task::done(load));
+        Task::batch([find, pending_expand_timeout_task(pending)])
     }
 
     /// Handles cross-view navigation specifically intercepted from within the right-side browsing pane.

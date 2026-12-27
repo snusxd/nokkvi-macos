@@ -8,6 +8,8 @@
 //! `View::PlaylistEditor`, and routes all mutations and Save through this
 //! buffer — the live play queue is never read or written during a session.
 
+use std::collections::BTreeSet;
+
 use nokkvi_data::{backend::queue::QueueSongUIViewData, types::playlist_edit::PlaylistEditState};
 
 use crate::{views::queue::QueueColumnVisibility, widgets::SlotListPageState};
@@ -74,7 +76,7 @@ pub struct PlaylistEditorState {
     /// Tracks (existing behavior) vs Rules (the smart-playlist editor).
     pub kind: EditorSessionKind,
     /// The editor's own track buffer (reuses the queue row type).
-    pub songs: Vec<QueueSongUIViewData>,
+    pub songs: crate::state::QueueRows,
     /// Shared slot-list state: search, scroll, focus, multi-selection.
     /// Independent of the queue page's slot list — no shared cursor.
     pub common: SlotListPageState,
@@ -106,19 +108,34 @@ pub struct PlaylistEditorState {
     pub drag_target_slot: Option<usize>,
 }
 
+/// The columns a track editor opens with: the place of each song and its album
+/// included, since the order is what gets edited. They are the editor's own,
+/// whatever the Queue shows.
+const EDITOR_COLUMNS: QueueColumnVisibility = QueueColumnVisibility {
+    select: false,
+    index: true,
+    thumbnail: true,
+    stars: true,
+    album: true,
+    genre: false,
+    duration: true,
+    love: true,
+    plays: false,
+};
+
 impl PlaylistEditorState {
     /// Create an editor session from its dirty-detection metadata.
     ///
     /// `songs` starts empty (filled when the async resolve returns via
     /// `EditorMessage::SongsLoaded`), `common` uses the queue's sort-less
-    /// slot-list shape, and `columns` defaults to a fresh queue page's.
+    /// slot-list shape, and `columns` is [`EDITOR_COLUMNS`].
     pub fn new(edit: PlaylistEditState) -> Self {
         Self {
             kind: EditorSessionKind::Tracks,
-            songs: Vec::new(),
+            songs: crate::state::QueueRows::default(),
             common: SlotListPageState::new_without_sort_mode(),
             edit,
-            columns: QueueColumnVisibility::default(),
+            columns: EDITOR_COLUMNS,
             // Starts Loading: the buffer fills once the async resolve returns
             // via `EditorMessage::SongsLoaded` (→ Loaded) or `SongsLoadFailed`
             // (→ Failed). Defaulting inside `new()` keeps every call site (one
@@ -140,10 +157,10 @@ impl PlaylistEditorState {
     pub fn new_create(edit: PlaylistEditState) -> Self {
         Self {
             kind: EditorSessionKind::Tracks,
-            songs: Vec::new(),
+            songs: crate::state::QueueRows::default(),
             common: SlotListPageState::new_without_sort_mode(),
             edit,
-            columns: QueueColumnVisibility::default(),
+            columns: EDITOR_COLUMNS,
             load_state: EditorLoadState::Loaded,
             creating: false,
             drag_source: None,
@@ -161,10 +178,10 @@ impl PlaylistEditorState {
     pub fn new_rules(edit: PlaylistEditState, session: crate::state::RulesSessionUi) -> Self {
         Self {
             kind: EditorSessionKind::Rules(Box::new(session)),
-            songs: Vec::new(),
+            songs: crate::state::QueueRows::default(),
             common: SlotListPageState::new_without_sort_mode(),
             edit,
-            columns: QueueColumnVisibility::default(),
+            columns: EDITOR_COLUMNS,
             load_state: EditorLoadState::Loaded,
             creating: false,
             drag_source: None,
@@ -184,10 +201,34 @@ impl PlaylistEditorState {
         self.kind.rules_mut()
     }
 
-    /// Settle the slot list after rows left the buffer (the editor view
-    /// renders the whole buffer).
-    pub fn settle_slot_list_after_shrink(&mut self) {
-        self.common.settle_after_shrink(self.songs.len());
+    /// Settle the slot list after Remove Duplicates took the rows `gone` (the
+    /// editor view renders the whole buffer). A list's cursor stays on its
+    /// song, or on the one that moved up into its place.
+    pub fn settle_slot_list_after_shrink(&mut self, gone: &BTreeSet<usize>) {
+        let total = self.songs.len();
+        let list = self.common.slot_list.list().is_some();
+        let cursor = self.common.slot_list.cursor();
+        self.common.settle_after_shrink(total);
+        if list {
+            let row = cursor - gone.range(..cursor).count();
+            let slot_list = &mut self.common.slot_list;
+            slot_list.renumber_cursor(row.min(total.saturating_sub(1)));
+        }
+    }
+
+    /// Where a list's cursor goes when `rows` replace the songs: on its own
+    /// song, whichever copy of it that is, else on its row. `None` in slots,
+    /// whose place a reload leaves alone.
+    pub fn cursor_after_reload(&self, rows: &[QueueSongUIViewData]) -> Option<usize> {
+        self.common.slot_list.list()?;
+        let cursor = self.common.slot_list.cursor();
+        let song = self.songs.get(cursor).and_then(|song| {
+            let copies = self.songs[..cursor].iter().filter(|s| s.id == song.id);
+            let same = |(_, row): &(usize, &QueueSongUIViewData)| row.id == song.id;
+            rows.iter().enumerate().filter(same).nth(copies.count())
+        });
+        let row = song.map_or(cursor, |(row, _)| row);
+        Some(row.min(rows.len().saturating_sub(1)))
     }
 
     /// Reset all in-progress within-list drag state. Called on drop; the editor's

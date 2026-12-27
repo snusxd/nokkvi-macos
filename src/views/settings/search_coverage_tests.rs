@@ -102,7 +102,7 @@ fn all_variants() -> Vec<SettingsViewData> {
 
 /// Every row the settings UI can render, across all variants, deduplicated by
 /// key.
-fn all_rows() -> Vec<SettingItem> {
+pub(crate) fn all_rows() -> Vec<SettingItem> {
     let mut seen = std::collections::BTreeMap::new();
     for data in all_variants() {
         for tab in SettingsTab::ALL {
@@ -260,12 +260,34 @@ fn synonyms_reach_rows_whose_text_lacks_the_word() {
         ("transcode", "Stream Format"),
         ("bandwidth", "Max Bitrate"),
         ("endless", "Autoplay"),
+        ("disliked", "Skip Low-Rated Songs"),
+        ("songs list", "Show as a List"),
+        ("larger covers", "List Spacing"),
+        ("queue row height", "List Row Height"),
+        // Names that were on the page before, and the look they stood for.
+        ("default", "Row Density"),
+        ("slot list", "Row Density"),
+        ("slot text links", "Clickable Text Links"),
+        ("slot list up", "List Up"),
+        ("slot list down", "List Down"),
+        ("big covers", "Show as a List"),
+        ("slots", "Queue Layout"),
     ] {
         let hits = search(query);
         assert!(
             hits.iter().any(|l| l == expected),
             "query {query:?} should surface {expected:?}, got {hits:?}"
         );
+    }
+}
+
+/// "Row height" was a name for Row Density alone until the lists got a Row
+/// Height of their own: whoever types it finds both.
+#[test]
+fn row_height_finds_the_slots_and_the_lists() {
+    let hits = search("row height");
+    for expected in ["List Row Height", "Row Density"] {
+        assert!(hits.iter().any(|l| l == expected), "{expected}: {hits:?}");
     }
 }
 
@@ -304,5 +326,130 @@ fn one_strip_is_found_by_what_it_joins() {
                 )),
             "{query:?}"
         );
+    }
+}
+
+#[test]
+fn the_single_view_button_is_found_by_what_it_does() {
+    let data = view_data(
+        InterfaceSettingsData {
+            toolbar_style: "Compact".into(),
+            ..Default::default()
+        },
+        PlaybackSettingsData::default(),
+    );
+    for query in [
+        "single view",
+        "one button",
+        "dropdown",
+        "hide tabs",
+        "clutter",
+    ] {
+        assert!(
+            SettingsPage::search_all_entries(&data, query)
+                .iter()
+                .any(|entry| matches!(
+                    entry,
+                    SettingsEntry::Item(item) if item.key.as_ref() == "general.nav_view_button"
+                )),
+            "{query:?}"
+        );
+    }
+}
+
+/// Four rows are called Placement and nothing else: each is found by its
+/// section's name with that word.
+#[test]
+fn a_placement_is_found_by_its_mode() {
+    let data = view_data(
+        InterfaceSettingsData::default(),
+        PlaybackSettingsData::default(),
+    );
+    for mode in ["bars", "lines"] {
+        let key = format!("visualizer.{mode}.placement");
+        assert!(
+            SettingsPage::search_all_entries(&data, &format!("{mode} placement"))
+                .iter()
+                .any(|entry| matches!(
+                    entry,
+                    SettingsEntry::Item(item) if item.key.as_ref() == key
+                )),
+            "{mode}"
+        );
+    }
+}
+
+/// Which rows the Player section has depends on the player and on Over the
+/// Cover: one that is not there is found by its name all the same, or the row
+/// that brings it is. For the bar's Show Active Mode Buttons the card has a
+/// setting of its own.
+#[test]
+fn a_player_row_is_found_by_its_name_whatever_the_player() {
+    const BRINGS: [&str; 2] = ["general.player_bar_style", "general.player_bar_over_cover"];
+    let mut variants = Vec::new();
+    for style in ["Standard", "Mini Player"] {
+        for (over, over_style) in [(false, "Card"), (true, "Card"), (true, "Bar")] {
+            let interface = InterfaceSettingsData {
+                player_bar_style: style.into(),
+                player_bar_over_cover: over,
+                player_bar_over_cover_style: over_style.into(),
+                ..Default::default()
+            };
+            let data = view_data(interface, PlaybackSettingsData::default());
+            variants.push((format!("{style}, {over}, {over_style}"), data));
+        }
+    }
+    let names: std::collections::BTreeSet<String> = variants
+        .iter()
+        .flat_map(|(_, data)| SettingsPage::build_tab_entries(SettingsTab::Interface, data))
+        .filter_map(|entry| match entry {
+            SettingsEntry::Item(item) if item.category == "Player" => Some(item.label),
+            SettingsEntry::Item(_) | SettingsEntry::Header { .. } => None,
+        })
+        .collect();
+    assert!(names.len() > 2, "{names:?}");
+    let mut lost = Vec::new();
+    for (player, data) in &variants {
+        for name in &names {
+            let found = SettingsPage::search_all_entries(data, &name.to_lowercase());
+            if !found.iter().any(|entry| {
+                matches!(entry, SettingsEntry::Item(item)
+                    if item.label == *name
+                        || BRINGS.contains(&item.key.as_ref())
+                        || (name == "Show Active Mode Buttons"
+                            && item.key == "general.player_bar_card_keys"))
+            }) {
+                lost.push(format!("{name} with {player}"));
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
+/// Show Active Mode Buttons does nothing on the Now Playing card: a search
+/// for it finds the card's own setting too, while a card is in use.
+#[test]
+fn a_search_for_show_active_finds_the_cards_setting() {
+    for (style, key) in [
+        ("Standard", "general.player_bar_show_active_modes"),
+        ("Mini Player", "general.player_bar_show_active_modes"),
+    ] {
+        let data = view_data(
+            InterfaceSettingsData {
+                player_bar_style: style.into(),
+                ..Default::default()
+            },
+            PlaybackSettingsData::default(),
+        );
+        for query in ["show active", "active modes"] {
+            let found = SettingsPage::search_all_entries(&data, query);
+            assert!(
+                found.iter().any(|entry| matches!(
+                    entry,
+                    SettingsEntry::Item(item) if item.key.as_ref() == key
+                )),
+                "{query:?}: {style}: {key}"
+            );
+        }
     }
 }

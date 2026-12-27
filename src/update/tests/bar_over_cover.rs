@@ -889,7 +889,7 @@ mod motion {
         assert!(!app.lifted_bar_target(Instant::now()), "nothing changed");
 
         // A seek, from any producer.
-        let _ = app.update(Message::Playback(PlaybackMessage::Seek(12.0)));
+        let _ = app.update(Message::Playback(PlaybackMessage::SeekRelative(12.0)));
         assert!(app.lifted_bar_target(Instant::now()), "a seek");
     }
 
@@ -1129,7 +1129,7 @@ mod motion {
         assert!(!app.lifted_bar.bar_hovered);
         app.playback.playing = true;
         let _ = app.settle_pane_layout();
-        let _ = app.update(Message::Playback(PlaybackMessage::Seek(12.0)));
+        let _ = app.update(Message::Playback(PlaybackMessage::SeekRelative(12.0)));
         let _ = app.update(Message::CursorMovedCaptured(cover));
         let _ = app.update(Message::CrossPaneDrag(CrossPaneDragMessage::Released));
         assert!(!app.lifted_bar.bar_hovered);

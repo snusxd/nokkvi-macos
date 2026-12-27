@@ -58,6 +58,9 @@ impl AlbumsPage {
             AlbumsMessage::SetOpenMenu,
             data.columns_at,
         );
+        let columns = data
+            .list
+            .menu(columns, &self.list_columns, |_| None, AlbumsMessage::List);
 
         // Auto-hide toolbar: collapse to a hairline when enabled and not
         // currently revealed (hover / active search / hotkey window).
@@ -97,12 +100,15 @@ impl AlbumsPage {
                         crate::widgets::SlotListPageMessage::CenterOnPlaying,
                     )));
                 }
+                btns.extend(data.layout_button(AlbumsMessage::List));
+
                 btns.push(HeaderButton::Menu(columns));
                 btns
             },
             // Roulette lives on the main pane only — browsing-panel
             // dispatch routes plays through add-to-queue, which would
             // turn the slot-machine "play this" into a silent append.
+            sort_actions: Vec::new(),
             on_roulette: if data.in_browsing_panel {
                 None
             } else {
@@ -159,9 +165,8 @@ impl AlbumsPage {
             )
         };
 
-        use crate::widgets::slot_list::{SlotListConfig, slot_list_view_with_scroll};
+        use crate::widgets::slot_list::SlotListConfig;
 
-        let select_header_visible = data.chrome.select_visible;
         let slot_list_chrome = data.chrome.height();
 
         // Create layout config BEFORE empty checks to route empty states through
@@ -182,11 +187,11 @@ impl AlbumsPage {
             return widgets::base_slot_list_empty_state(header, "Loading...", &layout_config);
         }
 
-        // If no albums match search, show message but keep the header
+        // Nothing to show: say why, but keep the header
         if data.albums.is_empty() {
             return widgets::base_slot_list_empty_state(
                 header,
-                "No albums match your search.",
+                self.common.empty_message(Noun::ALBUM),
                 &layout_config,
             );
         }
@@ -197,70 +202,10 @@ impl AlbumsPage {
             SlotListConfig::with_dynamic_slots(data.window_height, data.chrome.effective())
                 .with_modifiers(data.modifiers);
 
-        // Capture values needed in closure
-        let albums = data.albums; // Borrow slice to extend lifetime
-        let album_art = data.album_art;
-        let placeholders = data.placeholders;
-        let current_sort_mode = self.common.current_sort_mode;
-
-        // Build flattened list (albums + injected tracks when expanded)
-        let flattened = self.expansion.build_flattened_list(albums, |a| &a.id);
-
-        // Render slot list using generic component with item renderer closure
-        let slot_list_content = slot_list_view_with_scroll(
-            &self.common.slot_list,
-            &flattened,
-            &config,
-            AlbumsMessage::SlotList(crate::widgets::SlotListPageMessage::ScrollUp),
-            AlbumsMessage::SlotList(crate::widgets::SlotListPageMessage::ScrollDown),
-            crate::views::scroll_seek_msg(flattened.len(), AlbumsMessage::SlotList),
-            Some(crate::widgets::slot_list::SlotHoverCallback::for_slot_list(
-                AlbumsMessage::SlotList,
-            )),
-            |entry, ctx| match entry {
-                SlotListEntry::Parent(album) => {
-                    let row = self.render_album_row(
-                        album,
-                        &ctx,
-                        crate::views::RowCovers {
-                            minis: album_art,
-                            placeholders,
-                        },
-                        current_sort_mode,
-                        data.stable_viewport,
-                        data.open_menu,
-                    );
-                    crate::widgets::slot_list::wrap_with_select_column_for(
-                        select_header_visible,
-                        &ctx,
-                        AlbumsMessage::SlotList,
-                        row,
-                    )
-                }
-                SlotListEntry::Child(song, _parent_album_id) => {
-                    let sub_index_label =
-                        self.expansion
-                            .child_sub_index_label(ctx.item_index, albums, |a| &a.id);
-                    let row = Self::render_track_row(
-                        song,
-                        &ctx,
-                        &sub_index_label,
-                        data.stable_viewport,
-                        data.open_menu,
-                    );
-                    crate::widgets::slot_list::wrap_with_select_column_for(
-                        select_header_visible,
-                        &ctx,
-                        AlbumsMessage::SlotList,
-                        row,
-                    )
-                }
-            },
-        );
-
-        // Wrap slot list content with standard background (prevents color bleed-through)
-        use crate::widgets::slot_list::slot_list_background_container;
-        let slot_list_content = slot_list_background_container(slot_list_content);
+        let slot_list_content = match (data.columns, self.common.slot_list.list()) {
+            (Some(ticks), Some(list)) => self.list(&data, list.viewport(), config, ticks),
+            _ => self.slots(&data, &config),
+        };
 
         // The artwork column, unless the pane layout's Browsing Art pane draws
         // this panel in the view's place.
@@ -288,11 +233,86 @@ impl AlbumsPage {
         )
     }
 
+    /// The view's rows as slots.
+    fn slots<'a>(
+        &'a self,
+        data: &AlbumsViewData<'a>,
+        config: &crate::widgets::slot_list::SlotListConfig,
+    ) -> Element<'a, AlbumsMessage> {
+        use crate::widgets::slot_list::slot_list_view_with_scroll;
+
+        // Capture values needed in closure
+        let albums = data.albums; // Borrow slice to extend lifetime
+        let album_art = data.album_art;
+        let placeholders = data.placeholders;
+        let current_sort_mode = self.common.current_sort_mode;
+
+        // Build flattened list (albums + injected tracks when expanded)
+        let flattened = self.expansion.build_flattened_list(albums, |a| &a.id);
+
+        // Render slot list using generic component with item renderer closure
+        let slot_list_content = slot_list_view_with_scroll(
+            &self.common.slot_list,
+            &flattened,
+            config,
+            AlbumsMessage::SlotList(crate::widgets::SlotListPageMessage::NavigateUp),
+            AlbumsMessage::SlotList(crate::widgets::SlotListPageMessage::NavigateDown),
+            crate::views::scroll_seek_msg(flattened.len(), AlbumsMessage::SlotList),
+            Some(crate::widgets::slot_list::SlotHoverCallback::for_slot_list(
+                AlbumsMessage::SlotList,
+            )),
+            |entry, ctx| match entry {
+                SlotListEntry::Parent(album) => {
+                    let row = self.render_album_row(
+                        album,
+                        &ctx,
+                        crate::views::RowCovers {
+                            minis: album_art,
+                            placeholders,
+                        },
+                        current_sort_mode,
+                        data.stable_viewport,
+                        data.open_menu,
+                    );
+                    crate::widgets::slot_list::wrap_with_select_column_for(
+                        data.chrome.select_visible,
+                        &ctx,
+                        AlbumsMessage::SlotList,
+                        row,
+                    )
+                }
+                SlotListEntry::Child(song, _parent_album_id) => {
+                    let sub_index_label =
+                        self.expansion
+                            .child_sub_index_label(ctx.item_index, albums, |a| &a.id);
+                    let row = Self::render_track_row(
+                        song,
+                        &ctx,
+                        &sub_index_label,
+                        data.stable_viewport,
+                        data.open_menu,
+                    );
+                    crate::widgets::slot_list::wrap_with_select_column_for(
+                        data.chrome.select_visible,
+                        &ctx,
+                        AlbumsMessage::SlotList,
+                        row,
+                    )
+                }
+            },
+        );
+
+        // Wrap slot list content with standard background (prevents color bleed-through)
+        crate::widgets::slot_list::slot_list_background_container(slot_list_content)
+    }
+
     /// The view's artwork panel: the centred album's cover (its parent
     /// album's under an expanded track), the text overlay and the panel's
     /// menu. Drawn in the view's own artwork column
     /// ([`PanelShape::FollowColumnMode`]) and, with the pane layout's
     /// Browsing Art pane on screen, in that pane instead, at the pane's shape.
+    ///
+    /// [`PanelShape::FollowColumnMode`]: crate::widgets::base_slot_list_layout::PanelShape::FollowColumnMode
     pub(crate) fn artwork_panel<'a>(
         &'a self,
         data: &AlbumsViewData<'a>,
@@ -677,7 +697,7 @@ impl AlbumsPage {
 
 /// Dynamic-slot value based on current sort mode. Rating and MostPlayed are
 /// no longer rendered here — they're dedicated, toggleable columns now.
-fn get_extra_column_value(album: &AlbumUIViewData, sort_mode: SortMode) -> String {
+pub(crate) fn get_extra_column_value(album: &AlbumUIViewData, sort_mode: SortMode) -> String {
     match sort_mode {
         SortMode::RecentlyAdded => album
             .created_at

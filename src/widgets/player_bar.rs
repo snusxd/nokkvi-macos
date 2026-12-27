@@ -13,7 +13,10 @@ use iced::{
 
 use crate::{
     theme, widgets,
-    widgets::{hover_overlay::HoverOverlay, progress_bar::CapLabel},
+    widgets::{
+        hover_overlay::HoverOverlay,
+        progress_bar::{CapLabel, Playhead},
+    },
 };
 
 // Player bar dimensions (flat redesign). 72 px in both modes — the design
@@ -245,6 +248,7 @@ pub(crate) fn wheel_volume(delta: ScrollDelta) -> PlayerBarMessage {
     PlayerBarMessage::ScrollVolume(super::volume_slider::wheel_step(delta))
 }
 
+/// The wheel over the Now Playing card's UI Sounds key sets the sounds' own
 /// Base player-bar height: 72 px in both modes (see
 /// `BASE_PLAYER_BAR_HEIGHT` rationale). Kept as a function so future
 /// mode-conditional changes don't need to chase call sites.
@@ -280,23 +284,26 @@ pub(crate) fn player_bar_height() -> f32 {
 }
 
 /// The height [`player_bar_height`] answers for the bar docked, whether or
-/// not it is lifted right now (a lifted Standard bar carries the strip:
-/// `theme::player_bar_strip_edge`). The pane grid measures with this one, so
-/// whether the panes fit never depends on where the bar is drawn.
+/// not that is what is drawn right now (a lifted Standard bar carries the
+/// strip: `theme::player_bar_strip_edge`). The pane grid measures a docked
+/// bar with this one, so whether the panes fit never depends on where the
+/// bar is drawn.
 pub(crate) fn docked_player_bar_height() -> f32 {
     bar_height_with_strip(crate::theme::docked_player_bar_strip_edge().is_some())
 }
 
-/// The room the player bar takes from the content area right now: its
-/// height docked, none while it is lifted over a cover (Over the Cover,
-/// `theme::bar_lifted`). Everything that keeps room for the bar (the slot
+/// The room the player takes from the content area right now
+/// (`theme::player_dock`): the bar's height docked, the band of the Now
+/// Playing card docked in its place, none while it is lifted over a cover
+/// (Over the Cover). Everything that keeps room for the player (the slot
 /// counts, the docked chrome a pane adds back, `chrome_rect`) reads this;
 /// what draws the bar reads [`player_bar_height`].
 pub(crate) fn player_bar_reserve() -> f32 {
-    if crate::theme::bar_lifted() {
-        0.0
-    } else {
-        player_bar_height()
+    match theme::player_dock() {
+        theme::PlayerDock::Bar => player_bar_height(),
+        theme::PlayerDock::Card => super::cover_card::DOCK_BAND,
+        theme::PlayerDock::ShortCard => super::cover_card::SHORT_DOCK_BAND,
+        theme::PlayerDock::Lifted => 0.0,
     }
 }
 
@@ -378,9 +385,9 @@ pub(crate) fn seek_times(position: u32, duration: u32, is_radio: bool) -> (Strin
 /// What the pane layout's Seek Bar panel draws from.
 pub(crate) struct SeekPanelData {
     pub position: u32,
+    /// See [`PlayerBarViewData::playhead`].
+    pub playhead: Playhead,
     pub duration: u32,
-    /// Playing and not paused: the Waveform style's motion.
-    pub playing: bool,
     pub is_radio: bool,
     /// See [`PlayerBarViewData::seekable`].
     pub seekable: bool,
@@ -398,20 +405,15 @@ pub(crate) fn seek_bar_panel<'a>(
     height: f32,
 ) -> Element<'a, PlayerBarMessage> {
     let (elapsed, length) = seek_times(data.position, data.duration, data.is_radio);
-    widgets::progress_bar::progress_bar(
-        data.position as f32,
-        data.duration as f32,
-        PlayerBarMessage::Seek,
-    )
-    .style(theme::active_seekbar_style())
-    .waveform(data.waveform.clone())
-    .is_playing(data.playing)
-    .time_labels(CapLabel::time_only(elapsed), CapLabel::time_only(length))
-    .hide_handle(!data.seekable)
-    .interactive(data.seekable)
-    .width(Length::Fill)
-    .height(height)
-    .boxed()
+    widgets::progress_bar::progress_bar(data.playhead, data.duration as f32, PlayerBarMessage::Seek)
+        .style(theme::active_seekbar_style())
+        .waveform(data.waveform.clone())
+        .time_labels(CapLabel::time_only(elapsed), CapLabel::time_only(length))
+        .hide_handle(!data.seekable)
+        .interactive(data.seekable)
+        .width(Length::Fill)
+        .height(height)
+        .boxed()
 }
 
 /// The narrowest the player bar is ever laid out because it was scaled up
@@ -606,6 +608,8 @@ enum ModeFace {
     Text(&'static str),
 }
 
+impl ModeFace {}
+
 /// Per-render presentation of one mode toggle, the single source for both
 /// the inline button and the kebab row: face, the two label strings (full
 /// tooltip, terse kebab label), the message its press emits, and its
@@ -746,6 +750,7 @@ fn mode_descriptor(mode: ModeId, data: &PlayerBarViewData) -> ModeDescriptor {
         },
         ModeId::Sfx => ModeDescriptor {
             face: ModeFace::Text("SFX"),
+            // The sounds answer a click; a bell is Notifications in Settings.
             // The inline SFX button only renders when SFX is on, so its
             // tooltip is a static "enabled" string — intentionally asymmetric
             // with the kebab label (which flips On/Off). A test pins this so a
@@ -962,12 +967,11 @@ pub(crate) fn app_menu_message(
     }
 }
 
-/// The Now Playing card's ellipsis menu (Over the Cover, style Card): every
-/// mode the card draws no button for, in [`KEBAB_GROUPS`] order, from the
-/// same [`mode_descriptor`] as the bar's kebab. The card draws shuffle and
+/// The Now Playing card's ellipsis menu: every mode it lists
+/// in [`KEBAB_GROUPS`] order, from the same
+/// [`mode_descriptor`] as the bar's kebab. The card draws shuffle and
 /// repeat itself unless `with_shuffle_repeat` (a narrow card folds them in
-/// here); every other mode is here at every width, whatever the bar's own
-/// mode buttons are set to show, because the card has no row of them.
+/// here).
 pub(crate) fn card_mode_rows(
     data: &PlayerBarViewData,
     with_shuffle_repeat: bool,
@@ -1267,7 +1271,11 @@ pub(crate) fn effective_player_bar_layout(base: PlayerBarLayout) -> PlayerBarLay
 /// Pure view data passed from root (no direct VM access)
 #[derive(Debug, Clone)]
 pub(crate) struct PlayerBarViewData {
+    /// The clock the times read, in whole seconds.
     pub playback_position: u32,
+    /// The clock the seek bar draws: the same place, with a seek's part of a
+    /// second, and whether it moves (`Nokkvi::playhead`).
+    pub playhead: Playhead,
     pub playback_duration: u32,
     pub playback_playing: bool,
     pub playback_paused: bool, // Distinguish paused from stopped
@@ -1354,6 +1362,8 @@ pub(crate) struct PlayerBarViewData {
 /// Messages emitted by player bar interactions
 #[derive(Debug, Clone)]
 pub enum PlayerBarMessage {
+    /// The pointer came onto the Now Playing card, or left it.
+    CardHovered(bool),
     Play,
     Pause,
     NextTrack,
@@ -1942,7 +1952,6 @@ pub(crate) fn player_bar<'a>(
 
     // Progress bar section
     let duration = data.playback_duration as f32;
-    let position = data.playback_position as f32;
 
     let (pos_str, dur_str) = seek_times(
         data.playback_position,
@@ -1960,13 +1969,13 @@ pub(crate) fn player_bar<'a>(
     let is_mini_player_mode = theme::is_mini_player();
 
     let bar_style = theme::seekbar_style();
-    let seek_bar = widgets::progress_bar::progress_bar(position, duration, PlayerBarMessage::Seek)
-        .style(bar_style)
-        .waveform(data.waveform.clone())
-        .is_playing(data.playback_playing && !data.playback_paused)
-        .hide_handle(!data.seekable)
-        .interactive(data.seekable)
-        .width(Length::Fill);
+    let seek_bar =
+        widgets::progress_bar::progress_bar(data.playhead, duration, PlayerBarMessage::Seek)
+            .style(bar_style)
+            .waveform(data.waveform.clone())
+            .hide_handle(!data.seekable)
+            .interactive(data.seekable)
+            .width(Length::Fill);
 
     let progress_row: Element<'_, PlayerBarMessage> = if !seek_on_bar {
         // The stretch the seek bar had, so the modes and the volume keep
@@ -2074,10 +2083,13 @@ pub(crate) fn player_bar<'a>(
         .close_to_tray(data.show_close_to_tray)
         .private_mode(data.private_mode)
         .player_bar_style();
-        mode_toggles_row = mode_toggles_row.push(Element::from(
+        mode_toggles_row = mode_toggles_row.push(crate::widgets::menu_chrome::tooltip_unless_open(
             HoverOverlay::new(hamburger)
                 .border_radius(theme::ui_radius_sm_player())
                 .boxed(),
+            "Menu",
+            tooltip::Position::Top,
+            hamburger_open,
         ));
     }
 
@@ -2218,10 +2230,9 @@ pub(crate) fn player_bar<'a>(
                 data.bit_perfect_status,
                 data.bit_perfect_holder.as_deref(),
             );
-            widgets::progress_bar::progress_bar(position, duration, PlayerBarMessage::Seek)
+            widgets::progress_bar::progress_bar(data.playhead, duration, PlayerBarMessage::Seek)
                 .style(theme::mini_player_seekbar_style())
                 .waveform(data.waveform.clone())
-                .is_playing(data.playback_playing && !data.playback_paused)
                 .time_labels(cap_left, cap_right)
                 // Radio and a live transcode are non-seekable.
                 .hide_handle(!data.seekable)
@@ -3276,6 +3287,7 @@ pub(crate) mod mode_descriptor_tests {
         CULL_ORDER, KEBAB_GROUPS, ModeFace, ModeId, PlayerBarLayout, PlayerBarMessage,
         PlayerBarViewData, capsule_scrub_labels, inline_modes, kebab_rows, mode_descriptor,
     };
+    use crate::widgets::progress_bar::{Motion, PlayId, Playhead};
 
     const BP_OFF: crate::state::BitPerfectStatus = crate::state::BitPerfectStatus::Off;
 
@@ -3285,6 +3297,11 @@ pub(crate) mod mode_descriptor_tests {
     pub(crate) fn sample_data() -> PlayerBarViewData {
         PlayerBarViewData {
             playback_position: 0,
+            playhead: Playhead {
+                secs: 0.0,
+                motion: Motion::Resting,
+                play: PlayId::default(),
+            },
             playback_duration: 0,
             playback_playing: false,
             playback_paused: false,
@@ -3582,7 +3599,7 @@ pub(crate) mod mode_descriptor_tests {
     fn text_toggle_modes_have_text_faces_and_distinct_sfx_strings() {
         // EQ off.
         let eq_off = mode_descriptor(ModeId::Eq, &sample_data());
-        assert_eq!(eq_off.face, ModeFace::Text("EQ"));
+        assert!(matches!(eq_off.face, ModeFace::Text("EQ")));
         assert_eq!(eq_off.tooltip, "Equalizer: Disabled");
         assert_eq!(eq_off.kebab_label, "Equalizer: Off");
         // EQ on.
@@ -3594,7 +3611,7 @@ pub(crate) mod mode_descriptor_tests {
 
         // SFX off — tooltip stays the static "enabled" string by design.
         let sfx_off = mode_descriptor(ModeId::Sfx, &sample_data());
-        assert_eq!(sfx_off.face, ModeFace::Text("SFX"));
+        assert!(matches!(sfx_off.face, ModeFace::Text("SFX")));
         assert_eq!(sfx_off.tooltip, "Sound Effects: UI sounds enabled");
         assert_eq!(sfx_off.kebab_label, "UI Sound Effects: Off");
         // SFX on — tooltip unchanged; only the kebab label flips.
@@ -3670,24 +3687,27 @@ pub(crate) mod mode_descriptor_tests {
             .collect()
     }
 
-    /// The Now Playing card's ellipsis lists every mode the card draws no
-    /// button for, at any bar layout (the card has no mode row): all but
-    /// shuffle and repeat, and those too on a narrow card.
+    /// The card's menu rows as their labels, separators as `None`.
+    fn card_rows(data: &PlayerBarViewData, narrow: bool) -> Vec<Option<String>> {
+        use crate::widgets::player_modes_menu::ModeMenuRow;
+        super::card_mode_rows(data, narrow)
+            .into_iter()
+            .map(|row| match row {
+                ModeMenuRow::Item(item) => Some(item.label),
+                ModeMenuRow::Separator => None,
+            })
+            .collect()
+    }
+
+    /// None: the card's ellipsis lists the eight it has no toggle for,
+    /// whatever the bar keeps in its own: shuffle and repeat too on a narrow
+    /// card.
     #[test]
     fn the_cards_menu_lists_every_mode_it_draws_no_button_for() {
-        use crate::widgets::player_modes_menu::ModeMenuRow;
-        let labels = |rows: Vec<ModeMenuRow<PlayerBarMessage>>| -> Vec<Option<String>> {
-            rows.into_iter()
-                .map(|row| match row {
-                    ModeMenuRow::Item(item) => Some(item.label),
-                    ModeMenuRow::Separator => None,
-                })
-                .collect()
-        };
-        // A wide bar with no mode folded into its own kebab.
+        // A wide bar with no mode in its own kebab.
         let mut data = sample_data();
         data.layout = layout_with_kebab(0);
-        let wide = labels(super::card_mode_rows(&data, false));
+        let wide = card_rows(&data, false);
         assert_eq!(
             wide,
             [
@@ -3703,7 +3723,7 @@ pub(crate) mod mode_descriptor_tests {
                 Some("Lyrics: Off".into()),
             ]
         );
-        let narrow = labels(super::card_mode_rows(&data, true));
+        let narrow = card_rows(&data, true);
         assert_eq!(narrow.len(), wide.len() + 2);
         assert_eq!(narrow[0].as_deref(), Some("Shuffle: Off"));
         assert_eq!(narrow[1].as_deref(), Some("Repeat: Off"));

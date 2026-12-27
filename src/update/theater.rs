@@ -365,8 +365,10 @@ impl Nokkvi {
             TheaterMessage::Exit => self.exit_theater(),
             TheaterMessage::Activity => {
                 self.stamp_theater_activity();
+                self.theater.pointer_aims = self.theater.active && self.theater.window_focused;
                 Task::none()
             }
+            TheaterMessage::Wheel => Task::none(),
             TheaterMessage::PriorModeKnown(id, prior) => self.handle_prior_window_mode(id, prior),
             TheaterMessage::CornerHover(hovered) => {
                 if self.theater.active {
@@ -560,15 +562,18 @@ impl Nokkvi {
                 elapsed_s: 0.0,
             });
         }
+        // The layout rules held off while it was up (`settle_auto_layout`).
+        let ruled = self.auto_layout_timer();
         // Restore the window mode Theater Fills the Screen replaced. Taken even
         // without a window, so a stale prior never outlives this exit.
-        match (self.theater.prior_window_mode.take(), self.main_window_id) {
+        let restored = match (self.theater.prior_window_mode.take(), self.main_window_id) {
             (Some(prior), Some(id)) => {
                 self.theater.restore_sent = Some((prior, Instant::now()));
                 iced::window::set_mode(id, prior)
             }
             _ => Task::none(),
-        }
+        };
+        Task::batch([ruled, restored])
     }
 
     /// Keep the bar and the cursor on screen for another [`HIDE_DELAY`].
@@ -637,12 +642,13 @@ impl Nokkvi {
 
     /// [`theater_key_policy`] refined by the hidden state: a toggle whose
     /// target is already on behind theater (Settings' key over a hidden
-    /// Settings view, the split-view key with the split view open) only
-    /// leaves, which reveals that target instead of toggling it away unseen.
+    /// Settings view, the split-view key with the split view open, the layout
+    /// editor's with the editor open) only leaves, which reveals that target instead of toggling it away unseen.
     pub(crate) fn theater_key_policy_here(&self, action: HotkeyAction) -> TheaterKeyPolicy {
         let already_on = match action {
             HotkeyAction::SwitchToSettings => self.current_view == crate::View::Settings,
             HotkeyAction::ToggleBrowsingPanel => self.browsing_panel.is_some(),
+            HotkeyAction::EditLayout => self.layout.editing,
             _ => false,
         };
         match theater_key_policy(action) {

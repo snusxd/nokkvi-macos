@@ -104,7 +104,7 @@ fn song_starred_status_updated_in_queue() {
     let mut app = test_app();
     let mut song = make_queue_song("s1", "Song 1", "Artist", "Album");
     song.starred = false;
-    app.library.queue_songs = vec![song, make_queue_song("s2", "Song 2", "Artist", "Album")];
+    app.library.queue_songs = vec![song, make_queue_song("s2", "Song 2", "Artist", "Album")].into();
 
     let _ = app.handle_song_starred_status_updated("s1".to_string(), true);
     assert!(app.library.queue_songs[0].starred);
@@ -114,7 +114,7 @@ fn song_starred_status_updated_in_queue() {
 #[test]
 fn song_starred_status_no_match_is_noop() {
     let mut app = test_app();
-    app.library.queue_songs = vec![make_queue_song("s1", "Song 1", "Artist", "Album")];
+    app.library.queue_songs = vec![make_queue_song("s1", "Song 1", "Artist", "Album")].into();
 
     let _ = app.handle_song_starred_status_updated("nonexistent".to_string(), true);
     assert!(!app.library.queue_songs[0].starred); // unchanged
@@ -155,7 +155,7 @@ fn song_starred_from_songs_view_updates_both_lists() {
         .set_from_vec(vec![make_song("s1", "Shared Song", "Artist")]);
     let mut queue_song = make_queue_song("s1", "Shared Song", "Artist", "Album");
     queue_song.starred = false;
-    app.library.queue_songs = vec![queue_song];
+    app.library.queue_songs = vec![queue_song].into();
 
     let _ = app.handle_song_starred_status_updated("s1".to_string(), true);
     assert!(
@@ -174,7 +174,7 @@ fn song_starred_from_songs_view_only_in_songs() {
     app.library
         .songs
         .set_from_vec(vec![make_song("s1", "Only In Songs", "Artist")]);
-    app.library.queue_songs = vec![]; // not in queue
+    app.library.queue_songs = vec![].into(); // not in queue
 
     let _ = app.handle_song_starred_status_updated("s1".to_string(), true);
     assert!(app.library.songs[0].is_starred);
@@ -190,7 +190,7 @@ fn song_rating_updated_propagates_to_playlist_expansion_children() {
     // Set up a song in the playlist expansion children
     let mut track = make_song("s1", "Playlist Track", "Artist");
     track.rating = None;
-    app.playlists_page.expansion.children = vec![track];
+    app.playlists_page.expansion.children = vec![track].into();
 
     let _ = app.handle_song_rating_updated("s1".to_string(), 4);
     assert_eq!(app.playlists_page.expansion.children[0].rating, Some(4));
@@ -201,7 +201,7 @@ fn song_rating_updated_propagates_to_albums_expansion_children() {
     let mut app = test_app();
     let mut track = make_song("s1", "Album Track", "Artist");
     track.rating = None;
-    app.albums_page.expansion.children = vec![track];
+    app.albums_page.expansion.children = vec![track].into();
 
     let _ = app.handle_song_rating_updated("s1".to_string(), 3);
     assert_eq!(app.albums_page.expansion.children[0].rating, Some(3));
@@ -212,7 +212,7 @@ fn album_rating_updated_propagates_to_artists_expansion_children() {
     let mut app = test_app();
     let mut album = make_album("a1", "Expanded Album", "Artist");
     album.rating = None;
-    app.artists_page.expansion.children = vec![album.into()];
+    app.artists_page.expansion.children = vec![album.into()].into();
 
     let _ = app.handle_album_rating_updated("a1".to_string(), 5);
     assert_eq!(
@@ -226,7 +226,7 @@ fn album_rating_updated_propagates_to_genres_expansion_children() {
     let mut app = test_app();
     let mut album = make_album("a1", "Genre Album", "Artist");
     album.rating = None;
-    app.genres_page.expansion.children = vec![album];
+    app.genres_page.expansion.children = vec![album].into();
 
     let _ = app.handle_album_rating_updated("a1".to_string(), 2);
     assert_eq!(app.genres_page.expansion.children[0].rating, Some(2));
@@ -241,10 +241,10 @@ fn song_rating_zero_clears_rating_everywhere() {
     app.library.songs.set_from_vec(vec![song]);
     let mut queue_song = make_queue_song("s1", "Rated Song", "Artist", "Album");
     queue_song.rating = Some(3);
-    app.library.queue_songs = vec![queue_song];
+    app.library.queue_songs = vec![queue_song].into();
     let mut track = make_song("s1", "Rated Song", "Artist");
     track.rating = Some(3);
-    app.playlists_page.expansion.children = vec![track];
+    app.playlists_page.expansion.children = vec![track].into();
 
     let _ = app.handle_song_rating_updated("s1".to_string(), 0);
     assert_eq!(app.library.songs[0].rating, None);

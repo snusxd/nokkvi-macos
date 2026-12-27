@@ -50,6 +50,8 @@ const VERTICAL_HEIGHT: f32 = 44.0;
 pub(crate) const HORIZONTAL_LENGTH: f32 = 55.0;
 const HORIZONTAL_TRACK_THICKNESS: f32 = 6.0;
 const HORIZONTAL_HANDLE_SIZE: f32 = 14.0;
+/// The height a horizontal slider is laid out in; its handle reaches past it.
+pub(crate) const HORIZONTAL_THICKNESS: f32 = VERTICAL_WIDTH;
 
 /// Minimum volume change to trigger an update during dragging.
 /// This prevents flooding the audio system with redundant volume commands.
@@ -93,6 +95,8 @@ pub(crate) struct VolumeSlider<'a, Message> {
     horizontal: bool,
     /// The unfilled track's colour; `None` is `theme::bg0()`.
     track: Option<Color>,
+    /// The filled part's colour and the handle's; `None` is the variant's.
+    fill: Option<Color>,
 }
 
 impl<'a, Message> VolumeSlider<'a, Message> {
@@ -110,6 +114,7 @@ impl<'a, Message> VolumeSlider<'a, Message> {
             variant: SliderVariant::default(),
             horizontal: false,
             track: None,
+            fill: None,
         }
     }
 
@@ -154,7 +159,7 @@ impl<'a, Message> VolumeSlider<'a, Message> {
         if horizontal {
             self.horizontal = true;
             self.width = HORIZONTAL_LENGTH;
-            self.height = VERTICAL_WIDTH;
+            self.height = HORIZONTAL_THICKNESS;
         }
         self
     }
@@ -342,7 +347,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for VolumeSlider<'_,
         // visual feedback
         let volume = state.drag.display_value(self.volume);
 
-        let accent = self.variant.accent_color();
+        let accent = self.fill.unwrap_or_else(|| self.variant.accent_color());
         let border = crate::theme::border();
         let track_bg = self.track.unwrap_or_else(crate::theme::bg0);
 

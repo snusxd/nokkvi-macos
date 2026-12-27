@@ -10,7 +10,14 @@ use iced::{
     Alignment, Element, Length, Widget as _,
     widget::{Row, Space, column, container, mouse_area, row},
 };
-use nokkvi_data::utils::noun::Noun;
+use nokkvi_data::{
+    types::{
+        list_columns::{ListColumn, QueueListColumn},
+        name_set::Named as _,
+        player_settings::QueueLayout,
+    },
+    utils::noun::Noun,
+};
 
 use super::{
     PlaylistStripZone, QueueContextEntry, QueueMessage, QueuePage, QueueSortMode, QueueToolbarData,
@@ -22,7 +29,7 @@ use crate::{
     views::song_list_pane::{SongListPaneParams, SongListRowEvent, SongRowLink, song_list_pane},
     widgets::{
         self,
-        checkbox_dropdown::HeaderMenu,
+        checkbox_dropdown::{HeaderMenu, MenuCheck, MenuRows},
         view_header::{HeaderButton, StripWidths, ToolbarRoom, ViewHeaderConfig},
     },
 };
@@ -205,6 +212,7 @@ pub(crate) fn playlist_strip_band_width(inputs: &QueueChromeInputs<'_>) -> f32 {
         show_artwork_column: inputs.show_artwork,
         slot_list_chrome: 0.0,
         header_reserve: None,
+
         bleed: ArtworkBleed::NONE,
         in_pane: inputs.in_pane,
     })
@@ -447,6 +455,73 @@ fn identity_chrome(room: ToolbarRoom, smart: bool) -> f32 {
     PLAYLIST_COVER_INSET + cover_size + name_gap + smart_w + far_side + 1.0
 }
 
+/// Wrap a row, or an album's header, in the queue's menu of `entries`, which
+/// sends `act`'s message for the one picked.
+fn queue_menu<'a>(
+    base: Element<'a, QueueMessage>,
+    entries: Vec<QueueContextEntry>,
+    cm_id: crate::app_message::ContextMenuId,
+    open_menu: Option<&OpenMenu>,
+    act: impl Fn(QueueContextEntry) -> QueueMessage + Clone + 'a,
+) -> Element<'a, QueueMessage> {
+    use crate::widgets::context_menu::{context_menu, menu_button, menu_separator};
+
+    let (cm_open, cm_position) = crate::widgets::context_menu::open_state_for(open_menu, &cm_id);
+    context_menu(
+        base,
+        entries,
+        move |entry, length| match entry {
+            QueueContextEntry::Play => menu_button(
+                Some("assets/icons/circle-play.svg"),
+                "Play",
+                act(QueueContextEntry::Play),
+            ),
+            QueueContextEntry::PlayNext => menu_button(
+                Some("assets/icons/list-end.svg"),
+                "Play Next",
+                act(QueueContextEntry::PlayNext),
+            ),
+            QueueContextEntry::RemoveFromQueue => menu_button(
+                Some("assets/icons/trash-2.svg"),
+                "Remove from Queue",
+                act(QueueContextEntry::RemoveFromQueue),
+            ),
+            QueueContextEntry::RemoveDuplicates => menu_button(
+                Some("assets/icons/squares-unite.svg"),
+                "Remove Duplicates",
+                act(QueueContextEntry::RemoveDuplicates),
+            ),
+            QueueContextEntry::Separator => menu_separator(),
+            QueueContextEntry::SaveAsPlaylist => menu_button(
+                Some("assets/icons/list-music.svg"),
+                "Save Queue as Playlist",
+                act(QueueContextEntry::SaveAsPlaylist),
+            ),
+            QueueContextEntry::OpenBrowsingPanel => menu_button(
+                Some("assets/icons/panel-right-open.svg"),
+                "Library Browser",
+                act(QueueContextEntry::OpenBrowsingPanel),
+            ),
+            QueueContextEntry::Library(entry) => {
+                let act = act.clone();
+                crate::widgets::context_menu::library_entry_view(entry, length, move |entry| {
+                    act(QueueContextEntry::Library(entry))
+                })
+            }
+        },
+        cm_open,
+        cm_position,
+        move |position| match position {
+            Some(p) => QueueMessage::SetOpenMenu(Some(crate::app_message::OpenMenu::Context {
+                id: cm_id.clone(),
+                position: p,
+            })),
+            None => QueueMessage::SetOpenMenu(None),
+        },
+    )
+    .boxed()
+}
+
 impl QueuePage {
     /// Where the toolbar offers the playlist's and the server's commands.
     fn places(data: &QueueToolbarData<'_>) -> CommandPlaces {
@@ -510,6 +585,10 @@ impl QueuePage {
                     QueueMessage::FocusCurrentPlaying(entry_id, true),
                 ));
             }
+            btns.push(HeaderButton::Layout(
+                data.layout,
+                QueueMessage::SetLayout(data.layout.next()),
+            ));
             // Trawl door for mouse users — the anchor is the feature's mark.
             btns.push(HeaderButton::Trawl(QueueMessage::OpenTrawl));
             // Server queue sync (OpenSubsonic indexBasedQueue): one neutral
@@ -541,13 +620,8 @@ impl QueuePage {
                     QueueMessage::OpenDefaultPlaylistPicker,
                 ));
             }
-            btns.push(HeaderButton::Menu(HeaderMenu::view_columns(
-                crate::View::Queue,
-                self.column_visibility.dropdown_entries(),
-                QueueMessage::ToggleColumnVisible,
-                QueueMessage::SetOpenMenu,
-                data.base.columns_at,
-            )));
+            btns.push(HeaderButton::Menu(self.columns_menu(data)));
+
             btns
         };
         ViewHeaderConfig {
@@ -568,6 +642,16 @@ impl QueuePage {
             // Queue has no refresh button; CenterOnPlaying only when there's a
             // currently-playing track in the queue.
             buttons: header_buttons,
+            sort_actions: {
+                let list = self.common.slot_list.list();
+                let grouped = list.is_some_and(|list| list.viewport().layout().grouped());
+                let group = grouped.then_some(("Group Albums", QueueMessage::GroupAlbums));
+                let restore = self
+                    .order_before_sort
+                    .is_some()
+                    .then_some(("Restore Order", QueueMessage::RestoreOrder));
+                group.into_iter().chain(restore).collect()
+            },
             on_roulette: Some(QueueMessage::Roulette),
             on_hover_enter: autohide.then_some({
                 QueueMessage::SlotList(crate::widgets::SlotListPageMessage::ToolbarHoverEnter)
@@ -1013,6 +1097,35 @@ impl QueuePage {
         widgets::view_header::view_header_with_identity(header_config, identity)
     }
 
+    /// The columns menu: Slots' own toggles, or in List and Albums every
+    /// list's Row Height and Spacing over the toggles those two share.
+    fn columns_menu(&self, data: &QueueToolbarData<'_>) -> HeaderMenu<'static, QueueMessage> {
+        let slots = HeaderMenu::view_columns(
+            crate::View::Queue,
+            self.column_visibility.dropdown_entries(),
+            QueueMessage::ToggleColumnVisible,
+            QueueMessage::SetOpenMenu,
+            data.base.columns_at,
+        );
+        match data.layout {
+            QueueLayout::Slots => slots,
+            QueueLayout::List | QueueLayout::Albums => {
+                let checks = QueueListColumn::ALL.iter().map(|&column| MenuCheck {
+                    message: QueueMessage::ToggleListColumn(column),
+                    label: column.label(),
+                    checked: self.list_column_shows(column),
+                    idle: None,
+                });
+                slots.with_rows(MenuRows::ChoicesAndChecks {
+                    choices: (data.base.list)
+                        .choices(QueueMessage::SetRowHeight, QueueMessage::SetSpacing),
+                    group: "Columns in List and Albums",
+                    checks: checks.collect(),
+                })
+            }
+        }
+    }
+
     /// Build the view
     ///
     /// `toolbar` is `None` while something outside the page draws it
@@ -1085,7 +1198,7 @@ impl QueuePage {
         let placeholders = data.placeholders;
         let large_artwork = data.large_artwork;
         let queue_songs = data.queue_songs; // Move ownership to extend lifetime
-        let column_visibility = self.column_visibility;
+        let shown = self.columns_in(data.layout);
 
         // Render the queue's song rows through the shared `song_list_pane`.
         // The queue maps the neutral row-event vocabulary back to the exact
@@ -1099,7 +1212,8 @@ impl QueuePage {
                 songs: &queue_songs,
                 list_config: &config,
                 drop_indicator_slot: data.drop_indicator_slot,
-                columns: column_visibility,
+                columns: shown.columns,
+                artist: shown.artist,
                 sort_mode: applied_sort_mode,
                 album_art,
                 placeholders,
@@ -1125,87 +1239,23 @@ impl QueuePage {
                 SongRowLink::Genre(name) => QueueMessage::NavigateAndExpandGenre(name),
             }),
             move |slot_button, item_idx| {
-                // Wrap in the queue's row context menu (`queue_row_entries`).
-                use crate::widgets::context_menu::{context_menu, menu_button, menu_separator};
-                let entries = super::queue_row_entries();
-
-                let cm_id = crate::app_message::ContextMenuId::QueueRow(item_idx);
-                let (cm_open, cm_position) =
-                    crate::widgets::context_menu::open_state_for(overlay_open_menu, &cm_id);
-                context_menu(
+                queue_menu(
                     slot_button,
-                    entries,
-                    move |entry, length| match entry {
-                        QueueContextEntry::Play => menu_button(
-                            Some("assets/icons/circle-play.svg"),
-                            "Play",
-                            QueueMessage::ContextMenuAction(item_idx, QueueContextEntry::Play),
-                        ),
-                        QueueContextEntry::PlayNext => menu_button(
-                            Some("assets/icons/list-end.svg"),
-                            "Play Next",
-                            QueueMessage::ContextMenuAction(item_idx, QueueContextEntry::PlayNext),
-                        ),
-                        QueueContextEntry::RemoveFromQueue => menu_button(
-                            Some("assets/icons/trash-2.svg"),
-                            "Remove from Queue",
-                            QueueMessage::ContextMenuAction(
-                                item_idx,
-                                QueueContextEntry::RemoveFromQueue,
-                            ),
-                        ),
-                        QueueContextEntry::RemoveDuplicates => menu_button(
-                            Some("assets/icons/squares-unite.svg"),
-                            "Remove Duplicates",
-                            QueueMessage::ContextMenuAction(
-                                item_idx,
-                                QueueContextEntry::RemoveDuplicates,
-                            ),
-                        ),
-                        QueueContextEntry::Separator => menu_separator(),
-                        QueueContextEntry::SaveAsPlaylist => menu_button(
-                            Some("assets/icons/list-music.svg"),
-                            "Save Queue as Playlist",
-                            QueueMessage::ContextMenuAction(
-                                item_idx,
-                                QueueContextEntry::SaveAsPlaylist,
-                            ),
-                        ),
-                        QueueContextEntry::OpenBrowsingPanel => menu_button(
-                            Some("assets/icons/panel-right-open.svg"),
-                            "Library Browser",
-                            QueueMessage::ContextMenuAction(
-                                item_idx,
-                                QueueContextEntry::OpenBrowsingPanel,
-                            ),
-                        ),
-                        QueueContextEntry::Library(entry) => {
-                            crate::widgets::context_menu::library_entry_view(
-                                entry,
-                                length,
-                                move |entry| {
-                                    QueueMessage::ContextMenuAction(
-                                        item_idx,
-                                        QueueContextEntry::Library(entry),
-                                    )
-                                },
-                            )
-                        }
-                    },
-                    cm_open,
-                    cm_position,
-                    move |position| match position {
-                        Some(p) => {
-                            QueueMessage::SetOpenMenu(Some(crate::app_message::OpenMenu::Context {
-                                id: cm_id.clone(),
-                                position: p,
-                            }))
-                        }
-                        None => QueueMessage::SetOpenMenu(None),
-                    },
+                    super::queue_row_entries(),
+                    crate::app_message::ContextMenuId::QueueRow(item_idx),
+                    overlay_open_menu,
+                    move |entry| QueueMessage::ContextMenuAction(item_idx, entry),
                 )
-                .boxed()
             },
+            Some(Box::new(move |header, rows: std::ops::Range<usize>| {
+                queue_menu(
+                    header,
+                    super::queue_album_entries(),
+                    crate::app_message::ContextMenuId::QueueAlbum(rows.start),
+                    overlay_open_menu,
+                    move |entry| QueueMessage::AlbumMenuAction(rows.clone(), entry),
+                )
+            })),
         );
 
         // Get large artwork: prioritize currently playing song, fall back
@@ -1333,13 +1383,13 @@ impl QueuePage {
                 QueueMessage::SetOpenMenu,
             );
         // Over-cover visualizer overlay: render whenever the active mode is set
-        // to draw over the cover (carried by `over_art_visualizer` — Scope
-        // always, Bars/Lines when their placement is OverCover), independent of
-        // play state. This mirrors the bottom-band path (`app_view`), which is
-        // also ungated: when audio pauses, no fresh chunk reaches the FFT worker,
-        // so `display.bars` / the ring waveform hold their last values and the
-        // overlay freezes in place rather than vanishing. Otherwise (bottom-band
-        // placement or `Off`) `over_art_visualizer` is `None` → plain cover.
+        // to draw over the cover (carried by `over_art_visualizer`,
+        // `Nokkvi::visualizer_slots`), independent of play state. This mirrors
+        // the bottom-band path (`app_view`), which is also ungated: when audio
+        // pauses, no fresh chunk reaches the FFT worker, so `display.bars` /
+        // the ring waveform hold their last values and the overlay freezes in
+        // place rather than vanishing. Otherwise (another placement or `Off`)
+        // `over_art_visualizer` is `None` → plain cover.
         let over_art_overlay = data.over_art_visualizer;
         // Surfing boat over the cover — ungated to match the ring above; the boat
         // tick holds `visible` and the frozen position/handle while paused.

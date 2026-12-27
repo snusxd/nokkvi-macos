@@ -46,9 +46,9 @@ define_labeled_enum! {
     pub enum SlotRowHeight {
         /// Maximum density — smallest comfortable rows (50px target)
         Compact { label: "Compact", wire: "compact" },
-        /// Balanced (70px target)
+        /// Balanced (70px target). The variant keeps the name the files store.
         #[default]
-        Default { label: "Default", wire: "default" },
+        Default { label: "Medium", wire: "default" },
         /// Fewer, taller rows (90px target)
         Comfortable { label: "Comfortable", wire: "comfortable" },
         /// Maximum row height (110px target)
@@ -115,6 +115,96 @@ define_labeled_enum! {
     }
 }
 
+define_labeled_enum! {
+    /// How the Queue lays its rows out.
+    ///
+    /// Serializes to snake_case strings for redb storage.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum QueueLayout {
+        /// A plain list: rows of the chosen List Row Height, scrolled freely.
+        List { label: "List", wire: "list" },
+        /// The list, with neighbouring songs of one album under a header.
+        Albums { label: "Albums", wire: "albums" },
+        /// The slot list: equal rows that fill the height, scrolled a row at a
+        /// time with the focused one in the middle.
+        #[default]
+        Slots { label: "Slots", wire: "slots" },
+    }
+}
+
+impl QueueLayout {
+    pub const ALL: [Self; 3] = [Self::List, Self::Albums, Self::Slots];
+
+    /// The one after it, around to the first: the toolbar button's step.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Slots => Self::List,
+            Self::List => Self::Albums,
+            Self::Albums => Self::Slots,
+        }
+    }
+}
+
+define_labeled_enum! {
+    /// How many lines a row takes in every list, the Queue's List and Albums and
+    /// the library views' (one under a header, either way).
+    ///
+    /// Serializes to snake_case strings for redb storage.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ListRowHeight {
+        /// A short row, the artist beside the title.
+        OneLine { label: "One Line", wire: "one_line" },
+        /// A tall row, the artist under the title.
+        #[default]
+        TwoLines { label: "Two Lines", wire: "two_lines" },
+    }
+}
+
+impl ListRowHeight {
+    pub const ALL: [Self; 2] = [Self::OneLine, Self::TwoLines];
+}
+
+define_labeled_enum! {
+    /// The room a row of a list has on top of what its letters need: air and a
+    /// larger cover. The letters stay (Row Density is theirs).
+    ///
+    /// Serializes to snake_case strings for redb storage.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ListSpacing {
+        /// What the letters need: the most rows.
+        #[default]
+        Tight { label: "Tight", wire: "tight" },
+        Medium { label: "Medium", wire: "medium" },
+        /// The largest covers.
+        Roomy { label: "Roomy", wire: "roomy" },
+    }
+}
+
+impl ListSpacing {
+    pub const ALL: [Self; 3] = [Self::Tight, Self::Medium, Self::Roomy];
+
+    /// Pixels a row of one line gains, whatever the density.
+    pub fn one_line_pixels(self) -> u8 {
+        match self {
+            Self::Tight => 0,
+            Self::Medium => 6,
+            Self::Roomy => 12,
+        }
+    }
+
+    /// Pixels a row of two lines gains.
+    pub fn two_line_pixels(self) -> u8 {
+        match self {
+            Self::Tight => 0,
+            Self::Medium => 10,
+            Self::Roomy => 20,
+        }
+    }
+}
+
 impl SlotRowHeight {
     /// Target pixel height for this density level.
     pub fn to_pixels(self) -> u8 {
@@ -123,6 +213,17 @@ impl SlotRowHeight {
             Self::Default => 70,
             Self::Comfortable => 90,
             Self::Spacious => 110,
+        }
+    }
+
+    /// Pixel height of a one-line row at this density
+    /// ([`ListRowHeight::OneLine`]).
+    pub fn one_line_pixels(self) -> u8 {
+        match self {
+            Self::Compact => 28,
+            Self::Default => 40,
+            Self::Comfortable => 50,
+            Self::Spacious => 56,
         }
     }
 }
@@ -210,5 +311,36 @@ mod tests {
         // Settings row's reset both read this label.
         assert_eq!(ScrollbarVisibility::default(), ScrollbarVisibility::Always);
         assert_eq!(ScrollbarVisibility::Always.as_label(), "Always");
+    }
+
+    /// Its second step was called Default until new installs started on
+    /// Compact. The stored word stays, in files old and new.
+    #[test]
+    fn row_density_reads_the_stored_default_as_medium() {
+        let density: SlotRowHeight = serde_json::from_str("\"default\"").unwrap();
+        assert_eq!(density.as_label(), "Medium");
+        assert_eq!(density.to_pixels(), 70);
+        assert_eq!(SlotRowHeight::from_label("Medium"), density);
+        assert_eq!(serde_json::to_string(&density).unwrap(), "\"default\"");
+    }
+
+    #[test]
+    fn queue_layout_label_roundtrip_and_default() {
+        for layout in QueueLayout::ALL {
+            assert_eq!(QueueLayout::from_label(layout.as_label()), layout);
+        }
+        assert_eq!(QueueLayout::default(), QueueLayout::Slots);
+    }
+
+    #[test]
+    fn the_lists_row_height_and_spacing_roundtrip_by_label() {
+        for height in ListRowHeight::ALL {
+            assert_eq!(ListRowHeight::from_label(height.as_label()), height);
+        }
+        assert_eq!(ListRowHeight::default(), ListRowHeight::TwoLines);
+        for spacing in ListSpacing::ALL {
+            assert_eq!(ListSpacing::from_label(spacing.as_label()), spacing);
+        }
+        assert_eq!(ListSpacing::default(), ListSpacing::Tight);
     }
 }

@@ -380,7 +380,8 @@ fn add_to_queue_on_a_list_that_adds_nothing_reports_null() {
         stream_url: "http://example.invalid/stream".into(),
         home_page_url: None,
         cover_art: None,
-    }];
+    }]
+    .into();
 
     let resp = drive_on(&mut app, "add-to-queue");
 
@@ -1197,7 +1198,7 @@ fn volume_rejects_empty_value() {
 #[test]
 fn clear_queue_responds_ok_from_any_view() {
     // `clear-queue` is an `act` verb that bypasses the in-app handler's
-    // "Not in queue view" gate. The IPC contract is: responder fires ok with
+    // queue-view gate. The IPC contract is: responder fires ok with
     // an {"ok":true} acknowledgement regardless of which view the running
     // instance is on. The actual backend wipe is exercised by the
     // playback-handler tests.
@@ -1611,7 +1612,8 @@ fn queue_push_with_capability_and_songs_dispatches() {
     app.library.queue_songs = vec![
         crate::test_helpers::make_queue_song("s1", "Song One", "Artist", "Album"),
         crate::test_helpers::make_queue_song("s2", "Song Two", "Artist", "Album"),
-    ];
+    ]
+    .into();
     let (incoming, rx) = make_incoming("queue-push");
 
     let dispatched = app.update(Message::Ipc(Box::new(incoming)));

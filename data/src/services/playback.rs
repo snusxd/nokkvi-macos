@@ -294,6 +294,8 @@ pub struct Landing {
 /// I/O, no further queue mutation — so the orchestrator can drop the queue
 /// lock before applying the plan via
 /// [`PlaybackController::apply_removal_aftermath`].
+///
+/// [`PlaybackController::apply_removal_aftermath`]: crate::backend::playback_controller::PlaybackController::apply_removal_aftermath
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemovalAftermath {
     /// Either nothing was playing or the playing song survived the removal.
@@ -397,7 +399,7 @@ pub enum ClearQueueOutcome {
 /// already moved the queue play cursor (from which the physical index derives).
 ///
 /// Pure — reads inputs only, no I/O, no mutation. Runs after
-/// `QueueManager::remove_songs_by_ids` so the derived playhead already
+/// `QueueManager::remove_entries_by_ids` so the derived playhead already
 /// names whatever now occupies the playing slot (per the clamp in
 /// `QueueManager::remove_song`).
 ///
@@ -420,6 +422,16 @@ pub fn decide_removal_aftermath(
     removed_ids: &[String],
     transport: RemovalTransport,
 ) -> RemovalAftermath {
+    // The last rows went. After the queue played to its end the navigator
+    // names no song, yet the engine still holds the last one, and Play would
+    // bring it back over what is queued next.
+    if qm.current_index().is_none()
+        && qm.rows().is_empty()
+        && !removed_ids.is_empty()
+        && !matches!(transport, RemovalTransport::StreamingRadio)
+    {
+        return RemovalAftermath::StopEmpty;
+    }
     let was_playing = match was_playing_id {
         Some(id) => id,
         None => return RemovalAftermath::NoCurrentChange,
@@ -476,8 +488,8 @@ pub struct QueueNavigator {
     queue_manager: Arc<Mutex<QueueManager>>,
     // Playback state
     current_song_id: Arc<Mutex<Option<String>>>,
-    /// Bumped each time a track completion ends playback because the queue
-    /// has no next song (the natural queue end). Shared with the
+    /// Bumped each time playback ends because the queue has no next song: a
+    /// track completion, or a Next that drains it under Consume. Shared with the
     /// controller, which reads it without the navigator lock; Autoplay
     /// resumes playback when it moves.
     queue_ran_out: Arc<AtomicU64>,
@@ -724,6 +736,9 @@ impl QueueNavigator {
             // engine lock is already held, so discharge in-line via
             // `apply_locked` before releasing the queue lock.
             let prev_id = self.current_song_id.lock().await.clone();
+            let ended = queue_manager
+                .current_index()
+                .and_then(|idx| queue_manager.entry_id_at(idx));
             let consume_effect = if let Some(ref pid) = prev_id
                 && let Some(idx) = queue_manager.current_index()
             {
@@ -732,7 +747,7 @@ impl QueueNavigator {
                 None
             };
             *self.current_song_id.lock().await = None;
-            let reposition_effect = queue_manager.reposition_to_index(None);
+            let reposition_effect = queue_manager.run_out(ended);
             queue_manager.mark_unsaved(crate::services::queue::saver::Unsaved::All);
             // The natural queue end, counted under the queue lock so a
             // reader holding that lock sees the count and the cleared
@@ -982,7 +997,10 @@ impl QueueNavigator {
             // here, so the entry_id resolves against the live queue.
             if let Some(eid) = consume_entry {
                 let consume_effect = queue_manager.remove_entry_by_id(eid);
-                let reposition_effect = queue_manager.reposition_to_index(None);
+                let reposition_effect = queue_manager.run_out(Some(eid));
+                // Skips can outrun Autoplay's fill: this end counts like a
+                // natural one, or nothing would play the batch on its way.
+                self.queue_ran_out.fetch_add(1, Ordering::SeqCst);
                 drop(queue_manager);
                 *self.current_song_id.lock().await = None;
                 consume_effect.apply_locked(engine).await;

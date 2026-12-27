@@ -140,6 +140,8 @@ pub(crate) struct OnScreen {
     /// Mode is left out: its entry loads what its panel needs, and counted
     /// here it would ask for the lyrics a second time.
     pub lyrics_drawn: bool,
+    /// The browsing panel's active tab, while the split view is on screen.
+    pub browsing_tab: Option<crate::views::BrowsingView>,
 }
 
 impl OnScreen {
@@ -709,6 +711,12 @@ impl LayoutState {
                 | PanelKind::Navigation
                 | PanelKind::Empty => None,
             })
+    }
+
+    /// The pane that holds the player bar as its panel.
+    pub(crate) fn bar_panel(&self) -> Option<(Pane, PanelKind)> {
+        self.pane_of(PanelKind::PlayerBar)
+            .map(|pane| (pane, PanelKind::PlayerBar))
     }
 
     /// Bring the tab `kind` of `pane` up. Returns whether that changed what

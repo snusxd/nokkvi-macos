@@ -32,6 +32,16 @@ pub trait SlotRows<T> {
     fn row(&self, index: usize) -> Option<&T>;
 }
 
+impl<T, R: SlotRows<T> + ?Sized> SlotRows<T> for &R {
+    fn row_count(&self) -> usize {
+        (**self).row_count()
+    }
+
+    fn row(&self, index: usize) -> Option<&T> {
+        (**self).row(index)
+    }
+}
+
 impl<T> SlotRows<T> for [T] {
     fn row_count(&self) -> usize {
         self.len()
@@ -168,6 +178,8 @@ pub(crate) struct SlotListRowContext {
     pub is_center: bool,
     pub is_selected: bool,
     pub has_multi_selection: bool,
+    /// Two rows or more are selected (a click alone selects its one).
+    pub several_selected: bool,
     pub opacity: f32,
     /// Height the row's content is drawn in: the slot's cell minus
     /// `card_padding` top and bottom. Size artwork and text from this.
@@ -181,6 +193,66 @@ pub(crate) struct SlotListRowContext {
     pub modifiers: iced::keyboard::Modifiers,
     /// Pre-computed font and sizing metrics
     pub metrics: SlotListRowMetrics,
+    /// The album header the row sits under, in the list layout that has them
+    /// (`ListLayout::groups`). `None` everywhere else.
+    pub group: Option<usize>,
+}
+
+/// A row's cell and the card drawn in it: what every row of a height shares.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RowChrome {
+    pub height: f32,
+    pub card_padding: iced::Padding,
+    pub card_radius: iced::border::Radius,
+    /// Sized from the card, the cell minus its padding.
+    pub metrics: SlotListRowMetrics,
+}
+
+impl RowChrome {
+    pub(crate) fn new(config: &SlotListConfig, height: f32) -> Self {
+        // Rounded mode's row cards: each row draws inset inside its cell, and
+        // is sized from what is left. The cell itself keeps `height`.
+        let (card_padding, card_radius) = if config.cards {
+            (slot_card_padding(), slot_list_border_radius())
+        } else {
+            (iced::Padding::ZERO, iced::border::Radius::default())
+        };
+        Self {
+            height,
+            card_padding,
+            card_radius,
+            metrics: SlotListRowMetrics::from_row((height - card_padding.y()).max(1.0)),
+        }
+    }
+
+    /// The context `item_index` renders with, at full opacity. `at_cursor`
+    /// says whether it is the focused row when no row is highlighted.
+    pub(crate) fn context(
+        &self,
+        sl: &SlotListView,
+        config: &SlotListConfig,
+        item_index: usize,
+        at_cursor: impl FnOnce(&SlotListView) -> bool,
+    ) -> SlotListRowContext {
+        let disable_fallback_center =
+            config.modifiers.shift() || config.modifiers.command() || sl.selected_indices.len() > 1;
+        SlotListRowContext {
+            item_index,
+            is_center: match sl.selected_offset {
+                Some(selected) => item_index == selected,
+                None => !disable_fallback_center && at_cursor(sl),
+            },
+            is_selected: sl.selected_indices.contains(&item_index),
+            has_multi_selection: !sl.selected_indices.is_empty(),
+            several_selected: sl.selected_indices.len() > 1,
+            opacity: 1.0,
+            row_height: (self.height - self.card_padding.y()).max(1.0),
+            card_padding: self.card_padding,
+            modifiers: config.modifiers,
+            metrics: self.metrics,
+            group: None,
+        }
+    }
 }
 
 impl SlotListRowContext {
@@ -809,6 +881,8 @@ fn compact_view_header_chrome() -> f32 {
 /// thin invisible Hidden catch-zone (no separator), or the Count strip +
 /// separator. Used in place of [`view_header_chrome`] when a view's toolbar is
 /// hidden, so the slot list reclaims the freed height as extra rows.
+///
+/// [`CollapsedAppearance`]: nokkvi_data::types::player_settings::CollapsedAppearance
 pub(crate) fn collapsed_view_header_chrome() -> f32 {
     use nokkvi_data::types::player_settings::CollapsedAppearance;
 
@@ -1115,7 +1189,7 @@ pub(crate) fn slot_list_view_with_drag<'a, T, Message: Clone + 'a>(
     drop_indicator_slot: Option<usize>,
     mut render_item: impl FnMut(&T, SlotListRowContext) -> Element<'a, Message>,
 ) -> Element<'a, Message> {
-    use iced::widget::{Space, Stack, stack};
+    use iced::widget::{Stack, stack};
 
     use crate::widgets::drag_column::DragColumn;
 
@@ -1147,24 +1221,7 @@ pub(crate) fn slot_list_view_with_drag<'a, T, Message: Clone + 'a>(
     if let Some(slot_idx) = drop_indicator_slot {
         let slot_step = row_height + SLOT_SPACING;
         let indicator_y = ((slot_idx as f32 * slot_step) - SLOT_SPACING / 2.0).max(0.0);
-        let line = container(Space::new())
-            .width(Length::Fill)
-            .height(Length::Fixed(2.0))
-            .style(|_theme: &iced::Theme| container::Style {
-                background: Some(theme::accent_bright().into()),
-                border: iced::Border {
-                    radius: 2.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            });
-        let indicator = container(line).width(Length::Fill).padding(iced::Padding {
-            top: indicator_y,
-            left: 0.0,
-            right: 0.0,
-            bottom: 0.0,
-        });
-        content_stack = content_stack.push(indicator.boxed());
+        content_stack = content_stack.push(drop_indicator_line(indicator_y));
     }
     let content: Element<'a, Message> = content_stack.boxed();
     let content = smooth_scroll_wrap(
@@ -1271,15 +1328,8 @@ fn build_slot<'a, T, Message: Clone + 'a>(
         sl.effective_center(total_items, config.slot_count, config.center_slot)
     };
 
-    // Rounded mode's row cards: each row draws inset inside its cell, and is
-    // sized from what is left. The cell itself keeps `row_height`.
-    let (card_padding, card_radius) = if config.cards {
-        (slot_card_padding(), slot_list_border_radius())
-    } else {
-        (iced::Padding::ZERO, iced::border::Radius::default())
-    };
-    let card_height = (row_height - card_padding.y()).max(1.0);
-    let metrics = SlotListRowMetrics::from_row(card_height);
+    let chrome = RowChrome::new(config, row_height);
+    let card_padding = chrome.card_padding;
 
     let opacity = if crate::theme::is_opacity_gradient() {
         SlotListView::calculate_slot_opacity_signed(slot_index, effective_center)
@@ -1326,11 +1376,13 @@ fn build_slot<'a, T, Message: Clone + 'a>(
                 is_center,
                 is_selected,
                 has_multi_selection: !sl.selected_indices.is_empty(),
+                several_selected: sl.selected_indices.len() > 1,
                 opacity,
-                row_height: card_height,
+                row_height: (chrome.height - chrome.card_padding.y()).max(1.0),
                 card_padding,
                 modifiers: config.modifiers,
-                metrics,
+                metrics: chrome.metrics,
+                group: None,
             };
             render_item(item, ctx)
         } else if config.cull_empty {
@@ -1356,7 +1408,7 @@ fn build_slot<'a, T, Message: Clone + 'a>(
 
     let hover_target: Element<'a, Message> =
         crate::widgets::hover_overlay::HoverOverlay::new(slot_element)
-            .border_radius(card_radius)
+            .border_radius(chrome.card_radius)
             .wash_inset(card_padding)
             .flash_at(flash)
             .wash_enabled(config.hover_wash)
@@ -1452,6 +1504,66 @@ fn build_extra_slot<'a, T, Message: Clone + 'a>(
             .height(Length::Fixed(config.row_height()))
             .boxed()
     })
+}
+
+/// A row in its cell, with the chrome every row has: the hover wash and press,
+/// and the messages that say the cursor is over it.
+pub(crate) fn interactive_slot<'a, Message: Clone + 'a>(
+    content: Element<'a, Message>,
+    chrome: RowChrome,
+    flash: Option<Instant>,
+    wash: bool,
+    hover: Option<(&SlotHoverCallback<'a, Message>, HoveredSlot)>,
+) -> Element<'a, Message> {
+    let cell = container(content)
+        .width(Length::Fill)
+        .height(Length::Fixed(chrome.height));
+    let hover_target = crate::widgets::hover_overlay::HoverOverlay::new(cell)
+        .border_radius(chrome.card_radius)
+        .wash_inset(chrome.card_padding)
+        .flash_at(flash)
+        .wash_enabled(wash)
+        .boxed();
+    let Some((callback, hovered)) = hover else {
+        return hover_target;
+    };
+    let enter_msg = (callback.on_enter)(hovered);
+    let exit_msg = (callback.on_exit)(hovered);
+    // `on_move` republishes the enter payload on every CursorMoved while the
+    // cursor is inside the slot. The iced mouse_area diff only fires
+    // `on_enter`/`on_exit` on a bounds- OR position-change crossing, so a
+    // cursor-stationary scroll (viewport_offset shift) would otherwise leave
+    // `hovered_slot` referencing the pre-scroll `item_index`. With `on_move`,
+    // any cursor twitch after the scroll re-bakes the message with the current
+    // render's `item_index` and refreshes state.
+    let move_msg = enter_msg.clone();
+    mouse_area(hover_target)
+        .on_enter(enter_msg)
+        .on_exit(exit_msg)
+        .on_move(move |_pt| move_msg.clone())
+        .boxed()
+}
+
+/// The line that shows where a drag would drop, `y` down from the list's top.
+pub(crate) fn drop_indicator_line<'a, Message: 'a>(y: f32) -> Element<'a, Message> {
+    let line = container(iced::widget::Space::new())
+        .width(Length::Fill)
+        .height(Length::Fixed(2.0))
+        .style(|_theme: &iced::Theme| container::Style {
+            background: Some(theme::accent_bright().into()),
+            border: iced::Border {
+                radius: 2.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    container(line)
+        .width(Length::Fill)
+        .padding(iced::Padding {
+            top: y,
+            ..iced::Padding::ZERO
+        })
+        .boxed()
 }
 
 /// Wrap a slot list view element with scroll event handling.
@@ -1554,6 +1666,25 @@ pub(crate) fn slot_list_labeled_index_column<'a, Message: 'a>(
     .width(Length::Fixed(SLOT_LIST_INDEX_WIDTH))
     .align_x(Alignment::Center)
     .align_y(Alignment::Center)
+    .boxed()
+}
+
+/// A song's track number right before its title, right-aligned so the titles
+/// under one album header start on one line. Empty for a song without one.
+pub(crate) fn slot_list_track_number<'a, Message: 'a>(
+    number: String,
+    font_size: f32,
+    style: SlotListSlotStyle,
+    opacity: f32,
+) -> Element<'a, Message> {
+    container(slot_list_text(
+        number,
+        font_size,
+        slot_list_static_icon_color(style, theme::fg4(), opacity),
+    ))
+    .width(Length::Fixed(font_size * 1.8))
+    .align_x(iced::Alignment::End)
+    .align_y(iced::Alignment::Center)
     .boxed()
 }
 
@@ -2198,8 +2329,8 @@ pub(crate) fn slot_list_text_column_tagged<'a, Message: Clone + 'a + 'static>(
     text_column(text, tags, None, style, portion)
 }
 
-/// A small glyph that leads a row's subtitle line, in the subtitle's ink,
-/// with a tooltip naming what it marks (the Queue's Autoplay rows).
+/// A small glyph that leads a row's subtitle line, or stands right after the
+/// title of a row without one, in the subtitle's ink, with a tooltip naming what it marks (the Queue's Autoplay rows).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SubtitleMark {
     /// The glyph's `assets/icons/*.svg` path.
@@ -2208,7 +2339,8 @@ pub(crate) struct SubtitleMark {
 }
 
 /// [`slot_list_text_column`] whose subtitle line, when `mark` is `Some`,
-/// starts with that glyph. With `None` the column is exactly
+/// starts with that glyph. Without a subtitle the glyph stands right after the
+/// title, which ends early for it. With `None` the column is exactly
 /// [`slot_list_text_column`]'s: no space is reserved.
 pub(crate) fn slot_list_text_column_marked<'a, Message: Clone + 'a + 'static>(
     text: SlotTextColumn<Message>,
@@ -2220,7 +2352,8 @@ pub(crate) fn slot_list_text_column_marked<'a, Message: Clone + 'a + 'static>(
 }
 
 /// The one body behind the slot text columns: title (with optional tags)
-/// over a subtitle (with an optional leading mark).
+/// over a subtitle (with an optional leading mark). Without a subtitle the
+/// title stands alone, the mark after it.
 fn text_column<'a, Message: Clone + 'a + 'static>(
     text: SlotTextColumn<Message>,
     tags: Vec<TitleTag>,
@@ -2238,41 +2371,10 @@ fn text_column<'a, Message: Clone + 'a + 'static>(
         is_bold,
     } = text;
     // When slot text links are disabled, suppress click messages
-    let links_enabled = crate::theme::is_slot_text_links();
-    let title_on_press = if links_enabled { title_on_press } else { None };
-    let subtitle_on_press = if links_enabled {
-        subtitle_on_press
-    } else {
-        None
-    };
-    use iced::{
-        Alignment,
-        widget::text::{Ellipsis, Wrapping},
-    };
+    let subtitle_on_press = subtitle_on_press.filter(|_| crate::theme::is_slot_text_links());
+    use iced::Alignment;
 
-    let title_font = if is_bold {
-        theme::weighted_ui_font(iced::font::Weight::Bold)
-    } else {
-        theme::ui_font()
-    };
-
-    let title_widget: Element<'a, Message> = if let Some(msg) = title_on_press {
-        crate::widgets::link_text::LinkText::new(title)
-            .size(crate::theme::fs(title_size))
-            .color(style.text_color)
-            .hover_color(style.hover_text_color)
-            .font(title_font)
-            .on_press(Some(msg))
-            .boxed()
-    } else {
-        iced::widget::text(title)
-            .size(crate::theme::fs(title_size))
-            .color(style.text_color)
-            .font(title_font)
-            .wrapping(Wrapping::None)
-            .ellipsis(Ellipsis::End)
-            .boxed()
-    };
+    let title_widget = title_line(title, title_on_press, title_size, is_bold, style);
 
     let title_widget: Element<'a, Message> = if tags.is_empty() {
         title_widget
@@ -2292,6 +2394,13 @@ fn text_column<'a, Message: Clone + 'a + 'static>(
     // blank line beneath the title (relevant when callers want a clean
     // single-line layout, e.g. playlists with all metadata columns off).
     if subtitle.is_empty() {
+        let title_widget = match mark {
+            None => title_widget,
+            Some(mark) => crate::widgets::fit_row::FitRow::new(title_widget)
+                .keep(mark_glyph(mark, subtitle_size, style))
+                .spacing((title_size * 0.5).round())
+                .boxed(),
+        };
         return container(title_widget)
             .width(Length::FillPortion(portion))
             .height(Length::Fill)
@@ -2300,53 +2409,325 @@ fn text_column<'a, Message: Clone + 'a + 'static>(
             .boxed();
     }
 
-    let subtitle_widget: Element<'a, Message> = if let Some(msg) = subtitle_on_press {
-        crate::widgets::link_text::LinkText::new(subtitle)
-            .size(crate::theme::fs(subtitle_size))
-            .color(style.subtext_color)
-            .hover_color(style.hover_text_color)
-            .font(theme::ui_font())
-            .on_press(Some(msg))
-            .boxed()
-    } else {
-        slot_list_text(subtitle, subtitle_size, style.subtext_color).boxed()
-    };
-
-    let subtitle_widget = match mark {
-        None => subtitle_widget,
-        Some(mark) => {
-            // Glyph at the subtitle's size, in its ink: the subtitle's own
-            // color already follows the row (dim on a plain row, the forced
-            // ink on the now-playing fill).
-            let ink = style.subtext_color;
-            let glyph = crate::embedded_svg::svg_widget(mark.icon)
-                .width(Length::Fixed(subtitle_size))
-                .height(Length::Fixed(subtitle_size))
-                .style(move |_theme, _status| iced::widget::svg::Style { color: Some(ink) });
-            let glyph = iced::widget::tooltip(
-                glyph,
-                container(
-                    iced::widget::text(mark.tooltip)
-                        .size(11.0)
-                        .font(theme::ui_font()),
-                )
-                .padding(4),
-                iced::widget::tooltip::Position::Top,
-            )
-            .gap(4)
-            .style(theme::container_tooltip);
-            iced::widget::row![glyph, subtitle_widget]
-                .spacing((subtitle_size * 0.3).round())
-                .align_y(Alignment::Center)
-                .boxed()
-        }
-    };
+    let subtitle_widget = subtitle_line(subtitle, subtitle_on_press, subtitle_size, mark, style);
 
     container(column![title_widget, subtitle_widget].spacing(SLOT_LIST_COL_SPACING))
         .width(Length::FillPortion(portion))
         .height(Length::Fill)
         .clip(true)
         .align_y(Alignment::Center)
+        .boxed()
+}
+
+/// A row's title: a link while slot text links are on, else plain text.
+fn title_line<'a, Message: Clone + 'a + 'static>(
+    title: String,
+    on_press: Option<Message>,
+    size: f32,
+    is_bold: bool,
+    style: SlotListSlotStyle,
+) -> Element<'a, Message> {
+    use iced::widget::text::{Ellipsis, Wrapping};
+
+    let font = if is_bold {
+        theme::weighted_ui_font(iced::font::Weight::Bold)
+    } else {
+        theme::ui_font()
+    };
+    match on_press.filter(|_| crate::theme::is_slot_text_links()) {
+        Some(msg) => crate::widgets::link_text::LinkText::new(title)
+            .size(size)
+            .color(style.text_color)
+            .hover_color(style.hover_text_color)
+            .font(font)
+            .on_press(Some(msg))
+            .boxed(),
+        None => iced::widget::text(title)
+            .size(size)
+            .color(style.text_color)
+            .font(font)
+            .wrapping(Wrapping::None)
+            .ellipsis(Ellipsis::End)
+            .boxed(),
+    }
+}
+
+/// A small text on the baseline of the bigger one beside it: both are centred
+/// on their line, which leaves the smaller one standing higher.
+pub(crate) fn on_baseline<'a, Message: 'a>(
+    text: impl iced::Widget<Message, iced::Theme, iced::Renderer> + 'a,
+    size: f32,
+    beside: f32,
+) -> Element<'a, Message> {
+    // Half of an ascent less a descent, in most faces.
+    let drop = ((beside - size) * 0.35).round().max(0.0);
+    container(text)
+        .padding(iced::Padding {
+            top: 2.0 * drop,
+            ..iced::Padding::ZERO
+        })
+        .boxed()
+}
+
+/// Where a name's second one stands.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum SecondName {
+    /// Right after it, on one line the two share.
+    Beside(LineShares),
+    /// On a line of its own.
+    Under,
+}
+
+/// How a name and the second one after it share a line ([`FitRow::rest`]).
+///
+/// [`FitRow::rest`]: crate::widgets::fit_row::FitRow::rest
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LineShares {
+    /// The least room the second name is cut to.
+    pub(crate) second: f32,
+    /// What a name too long to leave it that is cut to for it. `None` where
+    /// the second leaves the line instead.
+    pub(crate) name: Option<f32>,
+}
+
+/// What a list row's name says ([`slot_list_name`]).
+pub(crate) struct SlotListName<Message> {
+    pub(crate) title: String,
+    pub(crate) title_on_press: Option<Message>,
+    pub(crate) title_size: f32,
+    /// The second name, in parts with a page each ("9 albums · 100 songs").
+    /// Empty for none.
+    pub(crate) second: Vec<(String, Option<Message>)>,
+    pub(crate) second_size: f32,
+    /// The tags leave a narrow row before the second name does.
+    pub(crate) second_first: bool,
+    pub(crate) is_bold: bool,
+    /// Glyphs after the title that always show.
+    pub(crate) marks: Vec<SubtitleMark>,
+    /// Tags after those that show where they fit whole.
+    pub(crate) tags: Vec<TitleTag>,
+}
+
+/// Between the parts of a second name.
+pub(crate) const NAME_PARTS: &str = " · ";
+
+/// A list row's name with its marks and tags, and the second name.
+pub(crate) fn slot_list_name<'a, Message: Clone + 'a + 'static>(
+    name: SlotListName<Message>,
+    second: SecondName,
+    style: SlotListSlotStyle,
+) -> Element<'a, Message> {
+    use iced::Alignment;
+
+    let SlotListName {
+        title,
+        title_on_press,
+        title_size,
+        second: parts,
+        second_size: subtitle_size,
+        second_first,
+        is_bold,
+        marks,
+        tags,
+    } = name;
+    let gap = (title_size * 0.75).round();
+    let close = (title_size * 0.5).round();
+    let name = title_line(title, title_on_press, title_size, is_bold, style);
+    let mut line = crate::widgets::fit_row::FitRow::new(name).spacing(close);
+    if !marks.is_empty() {
+        let marks = marks
+            .into_iter()
+            .map(|mark| mark_glyph(mark, subtitle_size, style));
+        let marks = iced::widget::Row::with_children(marks)
+            .spacing((subtitle_size * 0.3).round())
+            .align_y(Alignment::Center);
+        line = line.keep(marks.boxed());
+    }
+    let tag_size = (title_size * 0.72).round();
+    for tag in tags {
+        line = line.push(title_tag_chip(tag, tag_size, style, style.text_color.a));
+    }
+    let content: Element<'a, Message> = if parts.iter().all(|(text, _)| text.is_empty()) {
+        line.boxed()
+    } else {
+        let subtitle = second_line(parts, subtitle_size, style);
+        match second {
+            SecondName::Beside(shares) => {
+                let subtitle = on_baseline(subtitle, subtitle_size, title_size);
+                let line = line
+                    .rest(subtitle, shares.second, gap)
+                    .lead_least(shares.name);
+                if second_first {
+                    line.rest_first().boxed()
+                } else {
+                    line.boxed()
+                }
+            }
+            SecondName::Under => column![line, subtitle]
+                .spacing(SLOT_LIST_COL_SPACING)
+                .boxed(),
+        }
+    };
+    container(content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .align_y(Alignment::Center)
+        .boxed()
+}
+
+/// The `parts` of a second name as one line, each a link of its own while slot
+/// text links are on. Without them it is one text, cut by one ellipsis.
+fn second_line<'a, Message: Clone + 'a + 'static>(
+    mut parts: Vec<(String, Option<Message>)>,
+    size: f32,
+    style: SlotListSlotStyle,
+) -> Element<'a, Message> {
+    let links = crate::theme::is_slot_text_links();
+    if !links || parts.len() < 2 {
+        let on_press = parts.first_mut().and_then(|(_, open)| open.take());
+        let texts: Vec<_> = parts.into_iter().map(|(text, _)| text).collect();
+        let on_press = on_press.filter(|_| links);
+        return subtitle_line(texts.join(NAME_PARTS), on_press, size, None, style);
+    }
+    let mut line = iced::widget::Row::new();
+    for (i, (text, open)) in parts.into_iter().enumerate() {
+        if i > 0 {
+            line = line.push(slot_list_text(NAME_PARTS, size, style.subtext_color).boxed());
+        }
+        line = line.push(subtitle_line(text, open, size, None, style));
+    }
+    line.boxed()
+}
+
+/// [`slot_list_text_column_marked`] on one line: the subtitle right after the
+/// title. The two share the line by `shares`. The mark stands between them and
+/// always shows.
+pub(crate) fn slot_list_text_beside<'a, Message: Clone + 'a + 'static>(
+    text: SlotTextColumn<Message>,
+    mark: Option<SubtitleMark>,
+    style: SlotListSlotStyle,
+    shares: LineShares,
+) -> Element<'a, Message> {
+    let SlotTextColumn {
+        title,
+        title_on_press,
+        title_size,
+        subtitle,
+        subtitle_on_press,
+        subtitle_size,
+        is_bold,
+    } = text;
+    let gap = (title_size * 0.75).round();
+    let mut line = crate::widgets::fit_row::FitRow::new(title_line(
+        title,
+        title_on_press,
+        title_size,
+        is_bold,
+        style,
+    ))
+    .spacing(gap);
+    if let Some(mark) = mark {
+        line = line.keep(mark_glyph(mark, subtitle_size, style));
+    }
+    if !subtitle.is_empty() {
+        let on_press = subtitle_on_press.filter(|_| crate::theme::is_slot_text_links());
+        let subtitle = subtitle_line(subtitle, on_press, subtitle_size, None, style);
+        let after = if mark.is_some() {
+            (subtitle_size * 0.3).round()
+        } else {
+            gap
+        };
+        line = line
+            .rest(
+                on_baseline(subtitle, subtitle_size, title_size),
+                shares.second,
+                after,
+            )
+            .lead_least(shares.name);
+    }
+    container(line)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .align_y(iced::Alignment::Center)
+        .boxed()
+}
+
+/// The dim second line of a row's text, led by its `mark` when it has one.
+fn subtitle_line<'a, Message: Clone + 'a + 'static>(
+    text: String,
+    on_press: Option<Message>,
+    size: f32,
+    mark: Option<SubtitleMark>,
+    style: SlotListSlotStyle,
+) -> Element<'a, Message> {
+    use iced::Alignment;
+
+    let subtitle_widget: Element<'a, Message> = if let Some(msg) = on_press {
+        crate::widgets::link_text::LinkText::new(text)
+            .size(size)
+            .color(style.subtext_color)
+            .hover_color(style.hover_text_color)
+            .font(theme::ui_font())
+            .on_press(Some(msg))
+            .boxed()
+    } else {
+        slot_list_text(text, size, style.subtext_color).boxed()
+    };
+
+    match mark {
+        None => subtitle_widget,
+        Some(mark) => iced::widget::row![mark_glyph(mark, size, style), subtitle_widget]
+            .spacing((size * 0.3).round())
+            .align_y(Alignment::Center)
+            .boxed(),
+    }
+}
+
+/// A row's mark with its tooltip. The glyph is `size` px in the subtitle's
+/// ink, which already follows the row (dim on a plain row, the forced ink on
+/// the now-playing fill).
+fn mark_glyph<'a, Message: 'a>(
+    mark: SubtitleMark,
+    size: f32,
+    style: SlotListSlotStyle,
+) -> Element<'a, Message> {
+    let ink = style.subtext_color;
+    let glyph = crate::embedded_svg::svg_widget(mark.icon)
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .style(move |_theme, _status| iced::widget::svg::Style { color: Some(ink) });
+    iced::widget::tooltip(
+        glyph,
+        container(
+            iced::widget::text(mark.tooltip)
+                .size(11.0)
+                .font(theme::ui_font()),
+        )
+        .padding(4),
+        iced::widget::tooltip::Position::Top,
+    )
+    .gap(4)
+    .style(theme::container_tooltip)
+    .boxed()
+}
+
+/// That line as a column of its own, for a row that is a single line high.
+pub(crate) fn slot_list_line_marked<'a, Message: Clone + 'a + 'static>(
+    text: String,
+    on_press: Option<Message>,
+    size: f32,
+    mark: Option<SubtitleMark>,
+    style: SlotListSlotStyle,
+    portion: u16,
+) -> Element<'a, Message> {
+    let on_press = on_press.filter(|_| crate::theme::is_slot_text_links());
+    container(subtitle_line(text, on_press, size, mark, style))
+        .width(Length::FillPortion(portion))
+        .height(Length::Fill)
+        .clip(true)
+        .align_y(iced::Alignment::Center)
         .boxed()
 }
 
@@ -2391,7 +2772,7 @@ pub(crate) fn slot_list_metadata_column<'a, Message: Clone + 'a + 'static>(
 /// between the row's `.spacing()` and [`star_row_intrinsic_width`] so the cap
 /// stays in lockstep with the actual layout — a drift here would mis-size the
 /// row and reintroduce uneven star scaling.
-const STAR_ROW_SPACING: f32 = 2.0;
+pub(crate) const STAR_ROW_SPACING: f32 = 2.0;
 
 /// Natural (full-size) width of the five-star rating row: five `icon_size`-wide
 /// stars plus the four inter-star gaps.
@@ -2403,7 +2784,7 @@ const STAR_ROW_SPACING: f32 = 2.0;
 /// keeps a 5/5 rating legible as five equal stars at any width (the previous
 /// `Fixed`-per-star layout let only the last star shrink, so 5/5 could read as
 /// 4/5).
-fn star_row_intrinsic_width(icon_size: f32, spacing: f32) -> f32 {
+pub(crate) fn star_row_intrinsic_width(icon_size: f32, spacing: f32) -> f32 {
     5.0 * icon_size + 4.0 * spacing
 }
 
@@ -2796,12 +3177,11 @@ pub(crate) fn primary_slot_button<'a, M: Clone + 'a>(
     stable_viewport: bool,
     wrap: impl Fn(SlotListPageMessage) -> M,
 ) -> Element<'a, M> {
-    let msg = primary_slot_click_message(
-        ctx.item_index,
-        ctx.is_center,
-        ctx.modifiers,
-        stable_viewport,
-    );
+    // A header's click ticks its songs and puts the cursor on the first, which
+    // nothing marks out from the rest: a click there takes that song, as on
+    // any other of them, rather than play it.
+    let is_center = ctx.is_center && !(ctx.group.is_some() && ctx.several_selected);
+    let msg = primary_slot_click_message(ctx.item_index, is_center, ctx.modifiers, stable_viewport);
     make_slot_button(content, wrap(msg), ctx.card_padding)
 }
 
@@ -2850,7 +3230,7 @@ pub(crate) fn child_slot_button<'a, M: Clone + 'a>(
 // still clicks its row. Splitting the visual chrome out of the dispatch
 // helpers keeps one source of truth so a future style tweak lands in both
 // ladders.
-fn make_slot_button<'a, M: Clone + 'a>(
+pub(crate) fn make_slot_button<'a, M: Clone + 'a>(
     content: impl iced::Widget<M> + 'a,
     on_press: M,
     card_padding: iced::Padding,
@@ -2883,6 +3263,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::theme::RoundedModeGuard;
 
     /// Stars and hearts follow the cover accent, and on a loud-fill row
     /// (now playing, expanded parent, drag ghost) they take the row's ink, so
@@ -3002,8 +3383,8 @@ mod tests {
         assert_eq!(row_height, 40.0); // Should clamp to minimum
     }
 
-    /// The shipped default target row height (`SlotRowHeight::Default`)
-    /// the slot-count math tests pin, so a settings test writing the live
+    /// The 70 px target row height (`SlotRowHeight::Default`, Medium in
+    /// Settings) the slot-count math tests pin, so a settings test writing the live
     /// setting in parallel can't move their expected counts.
     fn default_target() -> f32 {
         f32::from(nokkvi_data::types::player_settings::SlotRowHeight::Default.to_pixels())
@@ -3738,11 +4119,13 @@ mod tests {
             is_center,
             is_selected: false,
             has_multi_selection: false,
+            several_selected: false,
             opacity: 1.0,
             row_height: 70.0,
             card_padding: iced::Padding::ZERO,
             modifiers,
             metrics: SlotListRowMetrics::from_row(70.0),
+            group: None,
         }
     }
 
@@ -3867,11 +4250,13 @@ mod tests {
             is_center,
             is_selected,
             has_multi_selection,
+            several_selected: false,
             opacity,
             row_height: 70.0,
             card_padding: iced::Padding::ZERO,
             modifiers: Modifiers::default(),
             metrics: SlotListRowMetrics::from_row(70.0),
+            group: None,
         }
     }
 
@@ -3946,24 +4331,6 @@ mod tests {
     // ========================================================================
     // Row cards (rounded mode)
     // ========================================================================
-
-    /// Sets the rounded mode for one test and puts the old one back on drop.
-    /// Hold `THEME_MODE_LOCK` for as long as this lives.
-    struct RoundedModeGuard(nokkvi_data::types::player_settings::RoundedMode);
-
-    impl RoundedModeGuard {
-        fn set(mode: nokkvi_data::types::player_settings::RoundedMode) -> Self {
-            let saved = crate::theme::rounded_mode();
-            crate::theme::set_rounded_mode(mode);
-            Self(saved)
-        }
-    }
-
-    impl Drop for RoundedModeGuard {
-        fn drop(&mut self) {
-            crate::theme::set_rounded_mode(self.0);
-        }
-    }
 
     /// Render a five-row list through the real builder and hand back the
     /// context every row was drawn with.

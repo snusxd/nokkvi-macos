@@ -26,10 +26,10 @@ use crate::{
 };
 
 /// Whether MilkDrop should animate: MilkDrop mode, playing and not paused, on
-/// the Home screen, with a panel that shows it on screen. Only the Queue and
-/// Radios artwork panels and Theater Mode render the over-cover slot, so on any
-/// other view nothing advances, switches or builds; the renderer is kept (not
-/// released) so returning shows the frozen frame at once.
+/// the Home screen, with a surface that shows it on screen
+/// (`Nokkvi::milkdrop_panel_visible`). With none, nothing advances, switches
+/// or builds; the renderer is kept (not released) so returning shows the
+/// frozen frame at once.
 pub(crate) fn milkdrop_running(
     mode: VisualizationMode,
     playing: bool,
@@ -97,15 +97,20 @@ pub(crate) enum AdvanceReason {
     Manual,
 }
 
+/// What Never Show This Preset says of `name`.
+fn hidden_toast(name: &str) -> String {
+    format!("MilkDrop: {name} won't show again")
+}
+
 impl Nokkvi {
     pub(crate) fn milkdrop_mode_active(&self) -> bool {
         self.settings.visualization_mode == VisualizationMode::Milkdrop
     }
 
-    /// A MilkDrop panel is on screen: the window is open, the view is one that
-    /// renders the over-cover slot, and the panel's `prepare` actually ran
-    /// lately (the Queue without an artwork column, a narrow window or a
-    /// split view draw none).
+    /// A MilkDrop panel is on screen: the window is open, a cover or a card
+    /// that can draw it is up, and its `prepare` actually ran lately (the
+    /// Queue without an artwork column, a narrow window, a split view and a
+    /// card slid out of sight draw none).
     fn milkdrop_panel_visible(&self) -> bool {
         self.main_window_id.is_some()
             && (self.theater.active
@@ -230,6 +235,7 @@ impl Nokkvi {
         self.milkdrop.current_themed = false;
         self.milkdrop.current_uses_light = false;
         self.milkdrop.recolouring = false;
+        self.milkdrop.just_hidden = None;
         self.milkdrop.build_in_flight = None;
         self.milkdrop.awaiting_gpu = None;
         self.milkdrop.next_switch_at = None;
@@ -515,7 +521,7 @@ impl Nokkvi {
         }
         info!(preset = %name, "milkdrop: preset hidden");
         self.milkdrop_save_curation();
-        self.toast_info(format!("MilkDrop: {name} won't show again"));
+        self.toast_info(hidden_toast(&name));
         // A hidden preset never belongs in Previous's history.
         self.milkdrop.history.retain(|n| *n != name);
 
@@ -526,6 +532,7 @@ impl Nokkvi {
             self.toast_warn("MilkDrop: every preset is hidden");
             return Task::none();
         }
+        self.milkdrop.just_hidden = Some(name);
         self.milkdrop.consecutive_failures = 0;
         self.milkdrop.next_switch_at = None;
         if self.milkdrop_is_running() {
@@ -957,12 +964,16 @@ impl Nokkvi {
                 info!(preset = %name, "milkdrop: preset on screen");
                 self.milkdrop.on_screen = Some(name.clone());
                 let recolour = std::mem::take(&mut self.milkdrop.recolouring);
+                let hidden = self.milkdrop.just_hidden.take();
                 // The open picker already shows the name it is previewing.
                 if !recolour
                     && self.milkdrop.picker.is_none()
                     && self.milkdrop_config().show_preset_names
                 {
-                    self.toast_info(name);
+                    self.toast_info(match hidden {
+                        Some(hidden) => format!("{}. Now: {name}", hidden_toast(&hidden)),
+                        None => name,
+                    });
                 }
             }
         }

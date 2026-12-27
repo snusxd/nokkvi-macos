@@ -52,6 +52,7 @@ fn press(app: &mut crate::Nokkvi, key: Key, unnamed: Option<u32>) {
         Modifiers::default(),
         Status::Ignored,
         false,
+        None,
     ));
 }
 
@@ -169,6 +170,7 @@ fn a_repeat_never_lands_in_a_hotkey_capture() {
         Modifiers::default(),
         Status::Ignored,
         true,
+        None,
     ));
     assert_eq!(
         app.settings_page.capturing_hotkey,
@@ -229,8 +231,7 @@ mod nav_focus {
 
     /// The highlight's ring for `order` with nothing hidden.
     fn ring(order: &NavTabOrder) -> Vec<NavFocus> {
-        let hidden = NavHidden::default();
-        NavFocus::ring(&order.shown(&hidden), &hidden)
+        order.items(&NavHidden::default()).to_vec()
     }
 
     /// Hides `items` in both bars, as their Settings badges do.
@@ -290,7 +291,7 @@ mod nav_focus {
     }
 
     #[test]
-    fn enter_on_the_longship_opens_harbour() {
+    fn enter_on_harbours_item_opens_harbour() {
         with_layout(NavLayout::Top, || {
             let mut app = home_app(View::Radios);
             menu(&mut app);
@@ -341,6 +342,7 @@ mod nav_focus {
                     iced::keyboard::Modifiers::default(),
                     iced::event::Status::Ignored,
                     repeat,
+                    None,
                 ));
             }
             assert_eq!(app.nav_focus, Some(NavFocus::Tab(NavView::Artists)));
@@ -498,8 +500,11 @@ mod nav_focus {
     #[test]
     fn the_highlight_walks_the_tabs_in_their_dragged_order() {
         // Radio dragged to the front: Radio, Queue, Albums, …, Playlists.
-        let order =
-            ring(&NavTabOrder::default().moved_shown(NavView::Radios, 0, &NavHidden::default()));
+        let order = ring(&NavTabOrder::default().moved_item(
+            NavFocus::Tab(NavView::Radios),
+            0,
+            &NavHidden::default(),
+        ));
         assert_eq!(
             NavFocus::Tab(NavView::Radios).step(true, &order),
             NavFocus::Tab(NavView::Queue)
@@ -514,7 +519,7 @@ mod nav_focus {
         );
     }
 
-    /// Albums and the Harbour button hidden: the arrows step over Albums, and
+    /// Albums and Harbour hidden: the arrows step over Albums, and
     /// the last tab is the end of the bar.
     #[test]
     fn the_arrows_skip_hidden_tabs_and_a_hidden_harbour() {
@@ -550,7 +555,7 @@ mod nav_focus {
             named(&mut app, Named::ArrowRight);
             assert_eq!(app.nav_focus, Some(NavFocus::Tab(NavView::Queue)));
 
-            // The Harbour view with its button hidden.
+            // The Harbour view with its item hidden.
             let mut app = home_app(View::Harbour);
             hide(&mut app, &[NavItem::Harbour]);
             menu(&mut app);
@@ -565,7 +570,7 @@ mod nav_focus {
     }
 
     #[test]
-    fn with_every_tab_hidden_the_highlight_is_the_harbour_button() {
+    fn with_every_tab_hidden_the_highlight_is_harbours() {
         with_layout(NavLayout::Side, || {
             let mut app = home_app(View::Albums);
             hide(&mut app, &NavView::ALL.map(NavItem::Tab));
@@ -591,7 +596,7 @@ mod nav_focus {
             assert_eq!(
                 toast.as_deref(),
                 Some(
-                    "Nothing to highlight: every tab and the Harbour button are hidden \
+                    "Nothing to highlight: every tab and Harbour are hidden \
                      (Settings → Interface → Navigation)"
                 )
             );
@@ -675,6 +680,7 @@ mod remote_back {
             Modifiers::default(),
             status,
             false,
+            None,
         ));
     }
 
@@ -764,6 +770,7 @@ mod remote_back {
                 Modifiers::default(),
                 Status::Ignored,
                 true,
+                None,
             ));
             assert_eq!(app.nav_focus, None);
         });

@@ -41,7 +41,7 @@ impl MacroRows {
     /// Panics with `"missing macro row for {key}"` if no row matches —
     /// matching the original inline closure's behavior. This is the correct
     /// abort semantic for builder code: a missing macro row means the
-    /// `define_settings!` table and the items_<tab>.rs display order drifted,
+    /// `define_settings!` table and the `items_<tab>.rs` display order drifted,
     /// which would otherwise show up as a silently missing row in the UI.
     pub(crate) fn take(&mut self, key: &str) -> SettingsEntry {
         let pos = self
@@ -349,7 +349,8 @@ mod tests {
         );
 
         // Single coarse backstop: the per-section pins above sum to
-        // 7 + 4 + 26 + 5 + 5 + 17 + 18 + 6 = 88. Catches an item landing OUTSIDE
+        // 9 + 4 + 26 + 5 + 5 + 17 + 19 + 7 = 92, minus 4 excluded card
+        // visualizer rows = 88. Catches an item landing OUTSIDE
         // the pinned sections (which the section asserts cannot see).
         assert_eq!(count_items(&entries), 88);
     }
@@ -473,11 +474,11 @@ mod tests {
 
     #[test]
     fn visualizer_items_defaults_match_config() {
-        let config = VisualizerConfig::default();
+        let config = VisualizerConfig::shipped();
         let theme = nokkvi_data::types::theme_file::ThemeFile::default();
         let entries = build_visualizer_items(&config, &theme, "everforest");
 
-        // When built from defaults, value should equal default for every item
+        // When built from what a new install has, value should equal default for every item
         // (skip __ sentinel keys — they're action buttons, not config values)
         for entry in &entries {
             if let SettingsEntry::Item(item) = entry {
@@ -488,11 +489,58 @@ mod tests {
                 let default_display = item.default.display();
                 assert_eq!(
                     val_display, default_display,
-                    "Setting '{}' value ({}) != default ({}) when built from VisualizerConfig::default()",
+                    "Setting '{}' value ({}) != default ({}) when built from VisualizerConfig::shipped()",
                     item.key, val_display, default_display
                 );
             }
         }
+    }
+
+    /// Reset to Default on a Theme row gives what a new install has.
+    #[test]
+    fn theme_rows_reset_to_the_shipped_values() {
+        let shipped = nokkvi_data::services::settings_tables::shipped_live_settings();
+        let entries = build_theme_items(
+            "default",
+            "default",
+            nokkvi_data::types::player_settings::ThemeMode::Dark,
+            shipped.rounded_mode,
+            shipped.opacity_gradient,
+            shipped.dynamic_accent,
+            shipped.dynamic_visualizer,
+        );
+        for entry in &entries {
+            if let SettingsEntry::Item(item) = entry {
+                assert_eq!(item.default.display(), item.value.display(), "{}", item.key);
+            }
+        }
+    }
+
+    /// Browse Themes says which of a theme's colors the album art stands in
+    /// for, as long as a switch is on: a pick changes neither switch.
+    #[test]
+    fn browse_themes_says_what_the_album_art_colors() {
+        let note = |accent, visualizer| {
+            build_theme_items(
+                "default",
+                "default",
+                nokkvi_data::types::player_settings::ThemeMode::Dark,
+                nokkvi_data::types::player_settings::RoundedMode::Off,
+                false,
+                accent,
+                visualizer,
+            )
+            .into_iter()
+            .find_map(|entry| match entry {
+                SettingsEntry::Item(item) if item.key == "__dark_theme_picker" => {
+                    item.subtitle.map(|text| text.to_string())
+                }
+                _ => None,
+            })
+            .expect("the Dark Theme row")
+        };
+        assert!(!note(false, false).is_empty());
+        assert!(!note(true, true).is_empty());
     }
 
     #[test]
@@ -632,8 +680,8 @@ mod tests {
             header_labels(&entries),
             vec![
                 "Navigation",
-                "Slot List",
-                "Player Bar",
+                "Lists",
+                "Player",
                 "Font & Icons",
                 "Metadata Strip",
                 "Artwork Overlays",
@@ -648,6 +696,7 @@ mod tests {
             vec![
                 "general.nav_layout",
                 "general.nav_one_strip",
+                "general.nav_view_button",
                 "general.nav_display_mode",
                 "__toggle_nav_tabs",
                 "__toggle_nav_buttons",
@@ -657,17 +706,21 @@ mod tests {
                 "__reset_tab_order",
                 "__edit_layout",
                 "general.lock_pane_sizes",
+                "general.queue_layout",
+                "__toggle_library_lists",
                 "general.slot_row_height",
+                "general.list_row_height",
+                "general.list_spacing",
                 "general.slot_text_links",
                 "general.scrollbar_visibility",
                 "general.toolbar_style",
                 "general.player_bar_style",
-                "general.player_bar_over_cover",
                 "general.horizontal_volume",
-                "general.seekbar_style",
                 "__toggle_bar_modes_queue",
                 "__toggle_bar_modes_audio",
                 "general.player_bar_show_active_modes",
+                "general.seekbar_style",
+                "general.player_bar_over_cover",
                 "general.ui_scale",
                 "font_family",
                 "general.font_size_px",
@@ -738,6 +791,7 @@ mod tests {
                 "Streaming Quality",
                 "Scrobbling",
                 "Radio Scrobbling",
+                "UI Sounds",
                 "Notifications",
                 "Rating Reminder",
                 "Playlists",
@@ -764,6 +818,7 @@ mod tests {
                 "general.bit_perfect",
                 "general.rewind_on_previous",
                 "general.autoplay_enabled",
+                "general.skip_low_rated",
                 // Fading (the fade enables / skip mode default off, so their
                 // duration rows are gated out here — see the enabled-variant
                 // test).
@@ -788,6 +843,7 @@ mod tests {
                 "__set_lastfm_credentials",
                 "__connect_lastfm",
                 "__disconnect_lastfm",
+                "general.sfx_volume",
                 "general.song_change_notification",
                 "general.rating_reminder_enabled",
                 "general.rating_change_notification_enabled",

@@ -310,8 +310,6 @@ impl Nokkvi {
 
     /// The box a floating bar sits at the bottom of: the content column,
     /// down to the window's bottom edge, or to the top of a navigation bar
-    /// that runs along it (docked on the window's bottom edge, or on the
-    /// bottom of a pane that reaches it), so the navigation stays in reach.
     pub(crate) fn floating_bar_rect(&self) -> Rectangle {
         let span = self.bottom_chrome_span();
         let nav = self.chrome_rect(Chrome::NavBar);
@@ -507,11 +505,10 @@ impl Nokkvi {
     /// record, so an app that never lifts the bar never writes the flag.
     pub(crate) fn sync_bar_host(&mut self) -> bool {
         self.forget_hover_on_a_new_box();
-        self.show_a_move_to_or_from_the_edge();
         self.show_a_new_card_position();
         self.close_the_cards_menus_once_it_goes();
         let lifted = self.bar_lift_eligible();
-        if lifted == self.layout.bar_lifted {
+        if lifted == self.layout.bar_lifted && lifted == crate::theme::bar_lifted() {
             return false;
         }
         debug!(" [LAYOUT] the player bar is lifted over the cover: {lifted}");
@@ -523,7 +520,12 @@ impl Nokkvi {
             self.open_menu = None;
         }
         self.layout.bar_lifted = lifted;
-        theme::set_bar_lifted(lifted);
+        crate::theme::set_bar_lifted(lifted);
+        crate::theme::set_player_dock(if lifted {
+            crate::theme::PlayerDock::Lifted
+        } else {
+            crate::theme::PlayerDock::Bar
+        });
         // The bar moved between its dock and a cover: whatever the pointer
         // was on, it is not this bar until the next move says so, and a press
         // held on the card was on another surface.
@@ -565,7 +567,7 @@ impl Nokkvi {
             Some(OpenMenu::Context {
                 id: ContextMenuId::Strip,
                 ..
-            }) => self.layout.bar_lifted,
+            }) => crate::theme::player_dock() == crate::theme::PlayerDock::Lifted,
             _ => false,
         };
         if (card_menu && self.cover_card_place().is_none())
@@ -573,26 +575,6 @@ impl Nokkvi {
         {
             self.open_menu = None;
         }
-    }
-
-    /// The lifted bar moved between a cover and the bottom edge (the cover
-    /// went behind a tab or came back, the window narrowed past the bar's
-    /// width): show where it went for [`HIDE_DELAY`], as the lift does.
-    /// Floating, the bar is otherwise out of sight with nothing on screen to
-    /// say it is there. A move between two covers, or the Browsing Art edge
-    /// flipping with the view, is no such move: the user knows the cover.
-    fn show_a_move_to_or_from_the_edge(&mut self) {
-        let floating = match self.bar_place() {
-            BarPlace::Docked => None,
-            BarPlace::OverCover(_) => Some(false),
-            BarPlace::Floating => Some(true),
-        };
-        if let (Some(was), Some(now)) = (self.lifted_bar.last_floating, floating)
-            && was != now
-        {
-            self.stamp_lifted_bar_activity();
-        }
-        self.lifted_bar.last_floating = floating;
     }
 
     /// The Card Position setting changed while the card sits on a cover, by
@@ -603,9 +585,9 @@ impl Nokkvi {
     /// change between two recorded values: the settle runs on the shipped
     /// settings before the user's load, so a first value would read Bottom
     /// and show a Top card at launch, and a change under the Bar style
-    /// would bring the bar up. The card coming back to a cover shows itself
-    /// (`show_a_move_to_or_from_the_edge`), and Browsing Art's edge
-    /// flipping with the view is no new setting.
+    /// would bring the bar up. The card lifted onto a cover shows itself
+    /// ([`Self::sync_bar_host`]), and Browsing Art's edge flipping with the
+    /// view is no new setting.
     fn show_a_new_card_position(&mut self) {
         let position = self
             .cover_card_place()
@@ -627,8 +609,15 @@ impl Nokkvi {
         let position = self.cover_card_place().map(|place| place.position);
         let drawn = self
             .lifted_bar_box()
-            .map(|(rect, edge)| (rect, edge == LiftEdge::Top, position));
+            .map(|(rect, edge)| crate::state::LiftedBox {
+                area: rect,
+                top: edge == LiftEdge::Top,
+                card: position,
+            });
         if drawn != self.lifted_bar.last_box {
+            if drawn.is_some() && self.lifted_bar.last_box.is_some() {
+                self.stamp_lifted_bar_activity();
+            }
             self.lifted_bar.bar_hovered = false;
             self.lifted_bar.last_box = drawn;
         }
@@ -690,7 +679,7 @@ pub(crate) fn bar_slid_rect(host: Rectangle, edge: LiftEdge, offset: f32) -> Rec
 /// Per-frame step (from the frame tick): flip the lifted bar when its target
 /// changed. The only place it flips.
 pub(crate) fn tick(app: &mut Nokkvi, now: Instant) {
-    if !app.layout.bar_lifted {
+    if !(crate::theme::player_dock() == crate::theme::PlayerDock::Lifted) {
         return;
     }
     let target = app.lifted_bar_target(now);
@@ -764,7 +753,8 @@ impl Nokkvi {
     /// style only: the Bar style keeps its behaviour.
     pub(crate) fn lifted_bar_pressed(&mut self) {
         let now = Instant::now();
-        self.lifted_bar.card_pressed = self.layout.bar_lifted
+        self.lifted_bar.card_pressed = crate::theme::player_dock()
+            == crate::theme::PlayerDock::Lifted
             && self.lifted_bar.chrome.is_shown()
             && self.cover_card_style()
             && self.lifted_bar.pointer.is_some_and(|pointer| {
@@ -805,27 +795,9 @@ impl Nokkvi {
         match menu {
             OpenMenu::PlayerModes => true,
             OpenMenu::Hamburger => self.bar_has_app_menu(),
-            OpenMenu::Context { id, .. } => match id {
-                ContextMenuId::PlayerBar
-                // The Now Playing card's own menu and its song row's.
-                | ContextMenuId::CoverCard
-                | ContextMenuId::CoverCardSong => true,
-                ContextMenuId::Strip => theme::player_bar_strip_edge().is_some(),
-                // The navigation's items and the content's rows and panels.
-                ContextMenuId::NavTab(_)
-                | ContextMenuId::NavButton(_)
-                | ContextMenuId::NavPaneItem(_)
-                | ContextMenuId::LibraryRow { .. }
-                | ContextMenuId::QueueRow(_)
-                | ContextMenuId::EditorRow(_)
-                | ContextMenuId::RadioRow(_)
-                | ContextMenuId::SimilarRow(_)
-                | ContextMenuId::ArtworkPanel(_)
-                | ContextMenuId::TheaterPanel
-                | ContextMenuId::LayoutPanel(_) => false,
-            },
+            OpenMenu::NavViews { .. }
             // The navigation's library picker and the views' header menus.
-            OpenMenu::LibrarySelector { .. }
+            | OpenMenu::LibrarySelector { .. }
             | OpenMenu::NavPaneMenu
             | OpenMenu::CheckboxDropdown { .. }
             | OpenMenu::CheckboxDropdownSimilar { .. }
@@ -834,6 +806,27 @@ impl Nokkvi {
             | OpenMenu::QueueSync { .. }
             | OpenMenu::QueuePlaylist { .. }
             | OpenMenu::ToolbarMore { .. } => false,
+            OpenMenu::Context { id, .. } => match id {
+                ContextMenuId::PlayerBar
+                // The Now Playing card's own menu and its song row's.
+                | ContextMenuId::CoverCard
+                | ContextMenuId::CoverCardSong => true,
+                ContextMenuId::Strip => theme::player_bar_strip_edge().is_some(),
+                // The navigation's items and the content's rows and panels.
+                ContextMenuId::NavTab(_)
+                | ContextMenuId::NavMenuButton
+                | ContextMenuId::NavPaneItem(_)
+                | ContextMenuId::LibraryRow { .. }
+                | ContextMenuId::QueueRow(_)
+                | ContextMenuId::QueueAlbum(_)
+                | ContextMenuId::SongsAlbum(_)
+                | ContextMenuId::EditorRow(_)
+                | ContextMenuId::RadioRow(_)
+                | ContextMenuId::SimilarRow(_)
+                | ContextMenuId::ArtworkPanel(_)
+                | ContextMenuId::TheaterPanel
+                | ContextMenuId::LayoutPanel(_) => false,
+            },
         }
     }
 
@@ -1010,7 +1003,7 @@ impl Nokkvi {
         self.lifted_bar.pointer = Some(position);
         // This move's test answers for the captured ones before it.
         self.lifted_bar.captured_moves = false;
-        if !self.layout.bar_lifted {
+        if !(crate::theme::player_dock() == crate::theme::PlayerDock::Lifted) {
             self.lifted_bar.bar_hovered = false;
             return;
         }
@@ -1034,10 +1027,10 @@ impl Nokkvi {
                 && position.y >= floor - CATCH_STRIP
                 && position.y <= floor;
             if in_catch || on_bar {
-                self.lifted_bar.stamp_pointer(now, LEAVE_DELAY);
+                self.lifted_bar.stamp_pointer_for(now, LEAVE_DELAY);
             }
         } else if host.contains(position) {
-            self.lifted_bar.stamp_pointer(now, HIDE_DELAY);
+            self.lifted_bar.stamp_pointer(now);
         } else {
             self.lifted_bar.cut_pointer(now, LEAVE_DELAY);
         }
@@ -1071,7 +1064,7 @@ impl Nokkvi {
     /// comes back on the next real activity, not on focus alone.
     pub(crate) fn lifted_bar_unfocused(&mut self) {
         self.lifted_bar.release();
-        if self.layout.bar_lifted && self.bar_menu_open() {
+        if crate::theme::player_dock() == crate::theme::PlayerDock::Lifted && self.bar_menu_open() {
             self.open_menu = None;
         }
     }
@@ -1154,7 +1147,7 @@ impl Nokkvi {
     /// Whether the lifted bar is sliding or due to flip: a term of the
     /// frame demand (`frame.rs`).
     pub(crate) fn lifted_bar_in_motion(&self, now: Instant) -> bool {
-        self.layout.bar_lifted
+        crate::theme::player_dock() == crate::theme::PlayerDock::Lifted
             && self.lifted_bar_box().is_some()
             && self.lifted_bar.in_motion(self.lifted_bar_target(now), now)
     }

@@ -12,7 +12,9 @@
 //! from a drag yet: a press and release on one child publishes `on_select`, so
 //! dragging a tab never opens it. A child takes a press only where it shows the
 //! pointer cursor, so the gaps inside a cell stay dead. While a drag is live
-//! the children get no pointer events, so nothing under the moving tab hovers.
+//! the children get no pointer events, so nothing under the moving tab hovers,
+//! and an empty overlay holds the pointer ([`HeldPointer`]), so nothing beside
+//! the strip does either.
 //! Escape (which publishes `on_cancel`), losing the window or losing the touch
 //! drops the child back where it was.
 //!
@@ -493,9 +495,16 @@ where
         });
 
         // A live drag keeps the pointer from the children. Everything else
-        // reaches them: redraws, keys, and every event outside a drag.
+        // reaches them: redraws, keys, and every event outside a drag. A
+        // redraw then comes with no cursor, or each child the dragged one
+        // passes over would open its tooltip.
         let is_pointer = matches!(event, Event::Mouse(_) | Event::Touch(_));
         if !(dragging && is_pointer) {
+            let cursor = if dragging {
+                mouse::Cursor::Unavailable
+            } else {
+                cursor
+            };
             self.forward(tree, event, layout, cursor, renderer, shell, viewport);
         }
 
@@ -542,9 +551,13 @@ where
             // A press while the same pointer holds a child means its release
             // never came: start over.
             (Phase::Press, _) => {
-                if dragging {
+                // The drag's own overlay lifted the cursor off the strip.
+                let cursor = if dragging {
                     shell.request_redraw();
-                }
+                    cursor.land()
+                } else {
+                    cursor
+                };
                 let pressed = if shell.is_event_captured() && !dragging {
                     None
                 } else {
@@ -759,8 +772,10 @@ where
         translation: Vector,
         window: Size,
     ) -> Vec<overlay::Element<'b, Message, Theme, Renderer>> {
-        tree.state.downcast_mut::<State<K>>().translation = translation;
-        overlay::from_children(
+        let state = tree.state.downcast_mut::<State<K>>();
+        state.translation = translation;
+        let dragging = matches!(state.drag, Drag::Dragging { .. });
+        let mut shown = overlay::from_children(
             &mut self.children,
             tree,
             layout,
@@ -768,13 +783,48 @@ where
             viewport,
             translation,
             window,
-        )
+        );
+        if dragging {
+            shown.push(overlay::Element::new(Box::new(HeldPointer)));
+        }
+        shown
+    }
+}
+
+/// A live drag's claim on the pointer: it draws nothing, and iced gives the
+/// widgets under an overlay that shows a cursor of its own no pointer, so
+/// nothing beside the strip lights or opens a tooltip as the child passes
+/// over it. The strip reads the drag from the events.
+struct HeldPointer;
+
+impl<Message, Renderer> overlay::Overlay<Message, Theme, Renderer> for HeldPointer
+where
+    Renderer: iced::advanced::Renderer,
+{
+    fn draw(
+        &self,
+        _renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        _cursor: mouse::Cursor,
+    ) {
+    }
+
+    fn mouse_interaction(
+        &self,
+        _cursor: mouse::Cursor,
+        _renderer: &Renderer,
+    ) -> mouse::Interaction {
+        mouse::Interaction::Grabbing
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     use iced::{
         Widget as _,
@@ -802,6 +852,9 @@ mod tests {
         gap: f32,
         log: Log,
         captures: bool,
+        /// Set by a redraw that finds the cursor on the child, which is when
+        /// a tooltip opens.
+        tip: Rc<Cell<bool>>,
     }
 
     impl iced::advanced::widget::Meta for Probe {}
@@ -822,13 +875,18 @@ mod tests {
             &mut self,
             _tree: &mut Tree,
             event: &Event,
-            _layout: Layout,
-            _cursor: mouse::Cursor,
+            layout: Layout,
+            cursor: mouse::Cursor,
             _renderer: &(),
             shell: &mut Shell<'_, Out>,
             _viewport: &Rectangle,
         ) {
             self.log.borrow_mut().push(event.clone());
+            if matches!(event, Event::Window(window::Event::RedrawRequested(_)))
+                && cursor.is_over(layout.bounds())
+            {
+                self.tip.set(true);
+            }
             if self.captures {
                 shell.publish(Out::Child);
                 shell.capture_event();
@@ -883,6 +941,7 @@ mod tests {
         gap: f32,
         captures: bool,
         log: Log,
+        tip: Rc<Cell<bool>>,
         tree: Tree,
         cursor: mouse::Cursor,
         /// How far a list the strip sits in is scrolled along the axis: the
@@ -900,6 +959,7 @@ mod tests {
                 gap: 0.0,
                 captures: false,
                 log: Log::default(),
+                tip: Rc::default(),
                 tree: Tree::empty(),
                 cursor: mouse::Cursor::Unavailable,
                 scroll: 0.0,
@@ -930,6 +990,7 @@ mod tests {
                     gap: self.gap,
                     log: self.log.clone(),
                     captures: self.captures,
+                    tip: self.tip.clone(),
                 };
                 strip = strip.push(*key, probe.boxed());
             }
@@ -1265,6 +1326,25 @@ mod tests {
         assert_eq!(strip.seen(), vec![wheel()]);
     }
 
+    /// A tooltip opens on any redraw that finds the cursor over it, and a drag
+    /// redraws on every move: the children it passes would each say their name.
+    #[test]
+    fn no_child_opens_a_tooltip_under_a_dragged_one() {
+        let redraw = Event::Window(window::Event::RedrawRequested(iced::time::Instant::now()));
+        let mut strip = Mounted::new(StripAxis::Horizontal);
+        strip.move_to(50.0);
+        strip.send(&redraw);
+        assert!(strip.tip.take(), "at rest the child under the cursor does");
+        strip.press(50.0);
+        strip.move_to(80.0);
+        strip.move_to(200.0);
+        strip.send(&redraw);
+        assert!(!strip.tip.take());
+        strip.release();
+        strip.send(&redraw);
+        assert!(strip.tip.take(), "and again after the drop");
+    }
+
     #[test]
     fn the_order_changing_mid_drag_moves_the_child_that_was_grabbed() {
         let mut strip = Mounted::new(StripAxis::Horizontal);
@@ -1335,7 +1415,9 @@ mod tests {
         let mut strip = Mounted::new(StripAxis::Horizontal);
         strip.press(430.0);
         strip.move_to(20.0);
-        assert!(strip.press(150.0).redraw);
+        // The drag's own overlay is still up when the press lands.
+        strip.cursor = mouse::Cursor::Available(strip.at(150.0)).levitate();
+        assert!(strip.send(&left(true)).redraw);
         assert_eq!(strip.release(), vec![Out::Select('b')]);
     }
 

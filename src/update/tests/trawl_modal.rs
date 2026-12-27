@@ -51,6 +51,7 @@ fn send_raw_key(
         modifiers,
         iced::event::Status::Ignored,
         false,
+        None,
     ))
 }
 
@@ -733,6 +734,7 @@ fn send_raw_key_captured(
         modifiers,
         iced::event::Status::Captured,
         false,
+        None,
     ))
 }
 
@@ -1706,4 +1708,27 @@ fn a_bare_arrow_over_the_trawl_modal_cycles_the_tray_and_never_seeks() {
         TrawlBlend::ALL[1],
         "the seek key yields to the tray while the modal is open"
     );
+}
+
+#[test]
+fn escape_that_closed_a_filters_menu_leaves_trawl_open() {
+    use iced::keyboard::{Key, Modifiers, key::Named};
+    let mut app = test_app();
+    app.screen = crate::Screen::Home;
+    app.trawl.modal = Some(TrawlModalState::default());
+    let mut escape = || {
+        let _ = app.update(crate::app_message::Message::RawKeyEvent(
+            Key::Named(Named::Escape),
+            None,
+            Modifiers::default(),
+            iced::event::Status::Captured,
+            false,
+            None,
+        ));
+        app.trawl.modal.is_some()
+    };
+
+    crate::widgets::menu_dismiss::note_escape_taken();
+    assert!(escape(), "the menu took this one");
+    assert!(!escape(), "the next closes Trawl");
 }

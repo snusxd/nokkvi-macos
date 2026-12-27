@@ -129,12 +129,18 @@ impl QueuePage {
                 self.queue_sort_mode = sort_mode;
                 (Task::none(), QueueAction::SortModeChanged(sort_mode))
             }
+            QueueMessage::GroupAlbums => (Task::none(), QueueAction::GroupAlbums),
+            QueueMessage::RestoreOrder => (Task::none(), QueueAction::RestoreOrder),
             QueueMessage::ToggleColumnVisible(col) => {
                 let new_value = self.column_visibility.toggle(col);
                 (
                     Task::none(),
                     QueueAction::ColumnVisibilityChanged(col, new_value),
                 )
+            }
+            QueueMessage::ToggleListColumn(column) => {
+                let shown = self.toggle_list_column(column);
+                (Task::none(), QueueAction::ListColumnChanged(column, shown))
             }
 
             // Routed up to root in `handle_queue` before this match runs;
@@ -234,16 +240,13 @@ impl QueuePage {
 
                         match source {
                             // Multi-selection batch drag.
-                            Some(ids) if ids.len() > 1 => {
-                                self.common.clear_multi_selection();
-                                (
-                                    Task::none(),
-                                    QueueAction::MoveBatch {
-                                        entry_ids: ids,
-                                        target: to,
-                                    },
-                                )
-                            }
+                            Some(ids) if ids.len() > 1 => (
+                                Task::none(),
+                                QueueAction::MoveBatch {
+                                    entry_ids: ids,
+                                    target: to,
+                                },
+                            ),
                             // Single-row drag.
                             Some(ids) => match ids.first() {
                                 Some(&source_entry_id) => (
@@ -271,9 +274,19 @@ impl QueuePage {
                         // renders with, so it maps to the row under the cursor.
                         // The entry_id snapshot then survives any later viewport
                         // shift.
-                        if let Some(item_index) =
-                            self.common.slot_list.slot_to_item_index(index, total_items)
+                        if let Some(items) =
+                            self.common.slot_list.items_at_slot(index, total_items)
                         {
+                            let item_index = items.start;
+                            // A header drags its whole album.
+                            let selected = &self.common.slot_list.selected_indices;
+                            if items.len() > 1 && !items.clone().all(|i| selected.contains(&i)) {
+                                self.common.handle_range_click(
+                                    items,
+                                    total_items,
+                                    iced::keyboard::Modifiers::empty(),
+                                );
+                            }
                             // A multi-selection drag moves the whole batch only
                             // when the picked row is one of the selected rows.
                             let is_batch = self.common.slot_list.selected_indices.len() > 1
@@ -289,7 +302,9 @@ impl QueuePage {
                                 self.drag_source = (!ids.is_empty()).then_some(ids);
                             } else {
                                 // Single drag: highlight only this row and
-                                // capture its identity.
+                                // capture its identity. Ticks elsewhere go,
+                                // or the drop would leave them on other songs.
+                                self.common.clear_multi_selection();
                                 self.common.slot_list.set_selected(item_index, total_items);
                                 self.drag_source =
                                     queue_songs.row(item_index).map(|s| vec![s.entry_id]);
@@ -354,6 +369,30 @@ impl QueuePage {
                     self.library_menu_action(clicked_idx, entry, queue_songs),
                 ),
             },
+            QueueMessage::AlbumMenuAction(items, entry) => {
+                // The row menu acts on the selection when the clicked row is in
+                // it, so the album is selected and the entry runs on its first
+                // row. Play starts that row and leaves the selection alone.
+                let selected = &self.common.slot_list.selected_indices;
+                if !matches!(entry, QueueContextEntry::Play)
+                    && !items.clone().all(|i| selected.contains(&i))
+                {
+                    self.common.handle_range_click(
+                        items.clone(),
+                        total_items,
+                        iced::keyboard::Modifiers::empty(),
+                    );
+                }
+                self.update(
+                    QueueMessage::ContextMenuAction(items.start, entry),
+                    queue_songs,
+                )
+            }
+            QueueMessage::SetLayout(layout) => (Task::none(), QueueAction::SetLayout(layout)),
+            QueueMessage::SetRowHeight(height) => {
+                (Task::none(), QueueAction::SetRowHeight(height))
+            }
+            QueueMessage::SetSpacing(spacing) => (Task::none(), QueueAction::SetSpacing(spacing)),
             QueueMessage::EditPlaylist => (Task::none(), QueueAction::EditPlaylist),
             QueueMessage::QuickSavePlaylist => (Task::none(), QueueAction::SaveAsPlaylist),
             QueueMessage::EnterTheater => (Task::none(), QueueAction::EnterTheater),
@@ -422,7 +461,7 @@ mod tests {
             QueueMessage::ToggleColumnVisible(QueueColumn::Album),
             &songs,
         );
-        assert!(!page.column_visibility.album);
+        assert!(page.column_visibility.album);
 
         // Genre default is off → toggle ON, message carries Genre+true.
         let (_t, action) = page.update(
@@ -461,6 +500,9 @@ mod tests {
             artist_id: "ai".into(),
             album: "al".into(),
             album_id: "alid".into(),
+            album_artist: None,
+            disc: None,
+            track: None,
             own_cover: None,
             artwork_url: String::new(),
             updated_at: None,

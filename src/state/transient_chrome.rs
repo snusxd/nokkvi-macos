@@ -78,6 +78,18 @@ impl TransientChrome for super::TheaterState {
     }
 }
 
+/// Where the lifted bar or card is drawn (`LiftedBarState::last_box`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiftedBox {
+    /// The box it sits in.
+    pub area: iced::Rectangle,
+    /// Whether it hangs from that box's top edge.
+    pub top: bool,
+    /// The card's position in force; `None` for the Bar style. Its size
+    /// follows from the box.
+    pub card: Option<nokkvi_data::types::player_settings::CoverCardPosition>,
+}
+
 /// The player bar lifted over a cover (`Nokkvi.lifted_bar`, Over the
 /// Cover): when it shows (`update/bar_over_cover.rs`). Transient, never
 /// persisted. It starts hidden: the bar comes up on the pointer, a playback
@@ -89,8 +101,7 @@ pub struct LiftedBarState {
     pub activity_until: Option<Instant>,
     /// Until when the pointer keeps the bar up: [`HIDE_DELAY`] after its
     /// last move over the host (the video-player rule), cut to
-    /// `LEAVE_DELAY` once it leaves the host; floating, `LEAVE_DELAY` after
-    /// the catch strip or the bar.
+    /// `LEAVE_DELAY` once it leaves the host.
     pub pointer_until: Option<Instant>,
     /// The pointer is on the bar itself, from the cursor position against
     /// the bar's rectangle (never a widget's enter / exit, which goes stale
@@ -105,22 +116,16 @@ pub struct LiftedBarState {
     /// a play, a pause, a mode turned on or off or the volume brings the bar
     /// up, from whatever route did it.
     pub face: Option<BarFace>,
-    /// The box the bar was drawn in at the last settle, whether it hung
-    /// from that box's top edge, and where the card sat on it (its position
-    /// in force; `None` for the Bar style): when any changes (another host,
-    /// the editor's title bars, a tab brought up over the cover, a new Card
-    /// Position) the pointer is not on the bar until its next move says so.
-    pub last_box: Option<(
-        iced::Rectangle,
-        bool,
-        Option<nokkvi_data::types::player_settings::CoverCardPosition>,
-    )>,
-    /// Whether the lifted bar floated at the bottom edge (`true`) or sat
-    /// over a cover (`false`) at the last settle; `None` while docked. A
-    /// move between the two shows where the bar went, as the lift does.
-    pub last_floating: Option<bool>,
+    /// The visualizer's mode at the last settle. A new one shows the card
+    /// while the old or the new one plays on it (`note_bar_changes`).
+    pub visualizer: Option<nokkvi_data::types::player_settings::VisualizationMode>,
+    /// Where the bar was drawn at the last settle: when it moves (another
+    /// host, the editor's title bars, a tab brought up over the cover, a new
+    /// Card Position) the pointer is not on the bar until its next move says
+    /// so.
+    pub last_box: Option<LiftedBox>,
     /// The Card Position setting at the last settle while a card sat on a
-    /// cover; `None` otherwise (docked, floating, the Bar style, withheld).
+    /// cover; `None` otherwise (docked, the Bar style, withheld).
     /// A change between two recorded values shows the card where it went
     /// (`show_a_new_card_position`).
     pub last_card_position: Option<nokkvi_data::types::player_settings::CoverCardPosition>,
@@ -138,6 +143,19 @@ pub struct LiftedBarState {
     /// `pointer` (`lifted_bar_released`).
     pub captured_moves: bool,
 }
+
+/// The pointer resting on the Now Playing card (`Nokkvi.card_hold`), and
+/// the keys that stand still under it (`Nokkvi::hold_the_cards_keys`).
+#[derive(Debug, Default)]
+pub struct CardHold {
+    /// The pointer is on the card, by the card's own enter and leave. A card
+    /// that unmounts sends no leave: each settle without one clears this.
+    pub over: bool,
+    /// A left press that began on the card is held down.
+    pub pressed: bool,
+}
+
+impl CardHold {}
 
 /// What the lifted bar's controls show: the transport, the modes and the
 /// volume. A change of any of them brings the bar up to show it.
@@ -166,8 +184,8 @@ impl Default for LiftedBarState {
             },
             item: None,
             face: None,
+            visualizer: None,
             last_box: None,
-            last_floating: None,
             last_card_position: None,
             pointer: None,
             card_pressed: false,
@@ -182,8 +200,13 @@ impl LiftedBarState {
         self.activity_until = Some(later(self.activity_until, now + hold));
     }
 
-    /// Keep the bar up until at least `now + hold` by the pointer.
-    pub(crate) fn stamp_pointer(&mut self, now: Instant, hold: Duration) {
+    /// The pointer moved: it keeps the bar up for [`HIDE_DELAY`] from now.
+    pub(crate) fn stamp_pointer(&mut self, now: Instant) {
+        self.stamp_pointer_for(now, HIDE_DELAY);
+    }
+
+    /// The pointer moved: it keeps the bar up for `hold` from now.
+    pub(crate) fn stamp_pointer_for(&mut self, now: Instant, hold: Duration) {
         self.pointer_until = Some(later(self.pointer_until, now + hold));
     }
 

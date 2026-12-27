@@ -5,6 +5,16 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use iced::{
+    Event, Point, Rectangle, Size,
+    advanced::{
+        Layout, Shell, Widget as _,
+        layout::Limits,
+        shell::{Bus, Waker},
+        widget::Tree,
+    },
+    mouse, window,
+};
 use nokkvi_data::{
     backend::{
         albums::AlbumUIViewData, artists::ArtistUIViewData, genres::GenreUIViewData,
@@ -13,7 +23,11 @@ use nokkvi_data::{
     utils::search::build_searchable_lower,
 };
 
-use crate::Nokkvi;
+use crate::{
+    Nokkvi,
+    app_message::Message,
+    widgets::{HoveredSlot, SlotListView},
+};
 
 /// Monotonic process-wide counter handing out unique per-row queue entry
 /// IDs to test factories. Distinct factory calls — even with the same
@@ -41,9 +55,16 @@ pub(crate) fn test_db_path(prefix: &str) -> std::path::PathBuf {
 }
 
 /// Create a default `Nokkvi` for testing.
-/// No network calls are made; `app_service` is `None`.
+/// No network calls are made; `app_service` is `None`. Its player is the bar,
+/// which every page's room is written down for here: a test of the card picks
+/// it, or puts it in a pane. Its views are slots, with Two Lines and Tight for
+/// the ones a test turns into a list; the queue is Albums, as shipped.
 pub(crate) fn test_app() -> Nokkvi {
-    Nokkvi::default()
+    let mut app = Nokkvi::default();
+    app.settings.library_lists = Default::default();
+    app.settings.list_row_height = Default::default();
+    app.settings.list_spacing = Default::default();
+    app
 }
 
 /// [`test_app`] inside a session: on the home screen, where a fresh app is on
@@ -79,6 +100,9 @@ pub(crate) fn make_queue_song(
         artist_id: format!("artist_{id}"),
         album: album.to_string(),
         album_id: format!("album_{id}"),
+        album_artist: None,
+        disc: None,
+        track: None,
         own_cover: None,
         artwork_url: String::new(),
         updated_at: None,
@@ -129,6 +153,9 @@ pub(crate) fn make_queue_song_full(
         artist_id: format!("artist_{id}"),
         album: album.to_string(),
         album_id: format!("album_{id}"),
+        album_artist: None,
+        disc: None,
+        track: None,
         own_cover: None,
         artwork_url: String::new(),
         updated_at: None,
@@ -311,7 +338,8 @@ pub(crate) fn make_playlist(
 pub(crate) fn similar_focused_over_a_queue() -> Nokkvi {
     let mut app = home_app();
     app.current_view = crate::View::Queue;
-    app.library.queue_songs = vec![make_queue_song("q1", "Queue Song", "Queue Artist", "Al")];
+    app.library.queue_songs =
+        vec![make_queue_song("q1", "Queue Song", "Queue Artist", "Al")].into();
     app.browsing_panel = Some(crate::views::BrowsingPanel {
         active_view: crate::views::BrowsingView::Similar,
     });
@@ -320,7 +348,7 @@ pub(crate) fn similar_focused_over_a_queue() -> Nokkvi {
         serde_json::from_value(serde_json::json!({ "id": "sim1", "title": "Similar One" }))
             .expect("minimal Song JSON should deserialize");
     app.similar_songs = Some(crate::state::SimilarSongsState {
-        songs: vec![song],
+        songs: vec![song].into(),
         source: crate::state::SimilarSource::SimilarTo("Seed".into()),
         loading: false,
     });
@@ -450,7 +478,7 @@ pub(crate) fn songs_indexed(n: usize) -> Vec<SongUIViewData> {
 pub(crate) fn expand_albums_with(app: &mut Nokkvi, id: &str, children: Vec<SongUIViewData>) {
     app.albums_page.expansion.expanded_id = Some(id.into());
     app.albums_page.expansion.parent_offset = 0;
-    app.albums_page.expansion.children = children;
+    app.albums_page.expansion.children = children.into();
 }
 
 /// Set up an Artists expansion with the given id and child albums.
@@ -464,14 +492,14 @@ pub(crate) fn expand_artists_with(app: &mut Nokkvi, id: &str, children: Vec<Albu
 pub(crate) fn expand_genres_with(app: &mut Nokkvi, id: &str, children: Vec<AlbumUIViewData>) {
     app.genres_page.expansion.expanded_id = Some(id.into());
     app.genres_page.expansion.parent_offset = 0;
-    app.genres_page.expansion.children = children;
+    app.genres_page.expansion.children = children.into();
 }
 
 /// Set up a Playlists expansion with the given id and child tracks.
 pub(crate) fn expand_playlists_with(app: &mut Nokkvi, id: &str, children: Vec<SongUIViewData>) {
     app.playlists_page.expansion.expanded_id = Some(id.into());
     app.playlists_page.expansion.parent_offset = 0;
-    app.playlists_page.expansion.children = children;
+    app.playlists_page.expansion.children = children.into();
 }
 
 // ============================================================================
@@ -509,6 +537,30 @@ pub(crate) async fn software_renderer() -> iced::Renderer {
         .expect("the software renderer needs no GPU")
 }
 
+/// The picture `element` draws in `size`, as rgba.
+pub(crate) fn picture<M>(
+    renderer: &mut iced::Renderer,
+    mut element: iced::Element<'_, M>,
+    size: iced::Size<u32>,
+) -> Vec<u8> {
+    use iced::advanced::{Layout, Renderer as _, Widget as _, renderer};
+    let room = iced::Size::new(size.width as f32, size.height as f32);
+    let tree = mount(renderer, &mut element, room);
+    renderer.reset(iced::Rectangle::with_size(room));
+    element.draw(
+        &tree,
+        renderer,
+        &iced::Theme::Dark,
+        &renderer::Style {
+            text_color: iced::Color::WHITE,
+        },
+        Layout::new(tree.size),
+        iced::mouse::Cursor::Unavailable,
+        &iced::Rectangle::with_size(room),
+    );
+    renderer::Headless::screenshot(renderer, size, 1.0, iced::Color::BLACK)
+}
+
 /// The size `element` takes in at most `max`.
 pub(crate) fn laid_out<M>(
     renderer: &iced::Renderer,
@@ -528,31 +580,133 @@ pub(crate) struct Pressed<M> {
 /// Press the left button at `(x, y)` on `element`, laid out in at most `max`.
 pub(crate) fn press<M>(
     renderer: &iced::Renderer,
+    element: iced::Element<'_, M>,
+    max: iced::Size,
+    at: (f32, f32),
+) -> Pressed<M> {
+    let click = iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
+    send(renderer, element, max, &click, at)
+}
+
+/// A left press the window's [`PressShield`] holds back, with its
+/// `CrossPaneDragMessage::Pressed` still to come.
+///
+/// [`PressShield`]: crate::widgets::press_shield::PressShield
+pub(crate) async fn press_held_back() {
+    use iced::Widget as _;
+
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let shield = crate::widgets::press_shield::PressShield::new(Some(until));
+    let renderer = software_renderer().await;
+    let size = iced::Size::new(80.0, 24.0);
+    let pressed = press::<()>(&renderer, shield.boxed(), size, (10.0, 10.0));
+    assert!(pressed.captured);
+}
+
+/// What a click, the left button down and up again at `(x, y)`, sends from
+/// `element`, laid out in at most `max`.
+pub(crate) fn click<M>(
+    renderer: &iced::Renderer,
     mut element: iced::Element<'_, M>,
     max: iced::Size,
     (x, y): (f32, f32),
-) -> Pressed<M> {
+) -> Vec<M> {
     use iced::{
-        advanced::{
-            Layout, Shell, Widget as _,
-            shell::{Bus, Waker},
+        advanced::{Layout, Widget as _},
+        mouse::{
+            Button, Cursor,
+            Event::{ButtonPressed, ButtonReleased},
         },
-        mouse, window,
     };
-    static HEADLESS: window::Headless = window::Headless;
     let mut tree = mount(renderer, &mut element, max);
+    let laid_out = Layout::new(tree.size);
+    let mut sent = Vec::new();
+    // An answer each: the release is a new event, taken or not.
+    for event in [ButtonPressed(Button::Left), ButtonReleased(Button::Left)] {
+        let answered = answer(|shell| {
+            element.update(
+                &mut tree,
+                &iced::Event::Mouse(event),
+                laid_out,
+                Cursor::Available(iced::Point::new(x, y)),
+                renderer,
+                shell,
+                &iced::Rectangle::with_size(max),
+            );
+        });
+        sent.extend(answered.sent);
+    }
+    sent
+}
+
+/// A finger's `event` at `(x, y)`.
+pub(crate) fn finger(
+    event: fn(iced::touch::Finger, iced::Point) -> iced::touch::Event,
+    (x, y): (f32, f32),
+) -> iced::Event {
+    iced::Event::Touch(event(iced::touch::Finger(0), iced::Point::new(x, y)))
+}
+
+/// Hand `event` to `element`, laid out in at most `max`, with the pointer at
+/// `(x, y)` (a finger moves it too).
+pub(crate) fn send<M>(
+    renderer: &iced::Renderer,
+    mut element: iced::Element<'_, M>,
+    max: iced::Size,
+    event: &iced::Event,
+    (x, y): (f32, f32),
+) -> Pressed<M> {
+    use iced::advanced::{Layout, Widget as _};
+    let mut tree = mount(renderer, &mut element, max);
+    let laid_out = Layout::new(tree.size);
+    answer(|shell| {
+        element.update(
+            &mut tree,
+            event,
+            laid_out,
+            iced::mouse::Cursor::Available(iced::Point::new(x, y)),
+            renderer,
+            shell,
+            &iced::Rectangle::with_size(max),
+        );
+    })
+}
+
+/// Hand `event` to the topmost overlay `element` shows (an open menu) in a
+/// `window`, with the pointer at `(x, y)`.
+pub(crate) fn send_to_overlay<M>(
+    renderer: &iced::Renderer,
+    mut element: iced::Element<'_, M>,
+    window: iced::Size,
+    event: &iced::Event,
+    (x, y): (f32, f32),
+) -> Pressed<M> {
+    use iced::advanced::{Layout, Widget as _};
+    let mut tree = mount(renderer, &mut element, window);
+    let laid_out = Layout::new(tree.size);
+    let mut overlays = element.overlay(
+        &mut tree,
+        laid_out,
+        renderer,
+        &iced::Rectangle::with_size(window),
+        iced::Vector::ZERO,
+        window,
+    );
+    let menu = overlays.last_mut().expect("an overlay").as_overlay_mut();
+    let cursor = iced::mouse::Cursor::Available(iced::Point::new(x, y));
+    answer(|shell| menu.update(event, cursor, renderer, shell))
+}
+
+/// What a widget sent through the shell `update` hands it.
+pub(crate) fn answer<M>(update: impl FnOnce(&mut iced::advanced::Shell<'_, M>)) -> Pressed<M> {
+    use iced::advanced::{
+        Shell,
+        shell::{Bus, Waker},
+    };
+    static HEADLESS: iced::window::Headless = iced::window::Headless;
     let mut bus = Bus::new();
     let mut shell = Shell::new(&HEADLESS, Waker::noop(), &mut bus);
-    let laid_out = Layout::new(tree.size);
-    element.update(
-        &mut tree,
-        &iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        laid_out,
-        mouse::Cursor::Available(iced::Point::new(x, y)),
-        renderer,
-        &mut shell,
-        &iced::Rectangle::with_size(max),
-    );
+    update(&mut shell);
     let captured = shell.is_event_captured();
     Pressed {
         sent: bus.drain().map(|(message, _)| message).collect(),
@@ -599,6 +753,159 @@ impl Drop for FullToolbar {
     fn drop(&mut self) {
         // Runs before the lock field is released.
         crate::theme::set_toolbar_style(nokkvi_data::types::player_settings::ToolbarStyle::Compact);
+    }
+}
+
+/// splitmix64: random enough, and the same on every run, so a failure names a
+/// seed to run again.
+pub(crate) struct Dice(pub u64);
+
+impl Dice {
+    pub(crate) fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// A number below `n` (0 for an empty range).
+    pub(crate) fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+
+    pub(crate) fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len())]
+    }
+}
+
+/// The whole window with a pointer in it, so a test meets a list through the
+/// widgets that draw it.
+pub(crate) struct Ui {
+    pub app: Nokkvi,
+    /// The list the pointer is over.
+    slot_list: fn(&Nokkvi) -> &SlotListView,
+    tree: Option<Tree>,
+    renderer: iced::Renderer,
+    id: window::Id,
+    /// Bars and rows are measured across several events, and other tests change
+    /// their process-wide sizes. `None` where the test holds the lock itself.
+    _sizes: Option<parking_lot::MutexGuard<'static, ()>>,
+}
+
+impl Ui {
+    pub(crate) async fn new(app: Nokkvi, slot_list: fn(&Nokkvi) -> &SlotListView) -> Self {
+        let renderer = software_renderer().await;
+        let sizes = crate::theme::THEME_MODE_LOCK.lock();
+        Self::with(app, slot_list, renderer, Some(sizes))
+    }
+
+    /// [`Self::new`] for a test that holds `THEME_MODE_LOCK` itself, over the
+    /// Queue's list, on a [`software_renderer`] of its own.
+    pub(crate) fn under_held_lock(app: Nokkvi, renderer: iced::Renderer) -> Self {
+        Self::with(app, |app| &app.queue_page.common.slot_list, renderer, None)
+    }
+
+    fn with(
+        mut app: Nokkvi,
+        slot_list: fn(&Nokkvi) -> &SlotListView,
+        renderer: iced::Renderer,
+        sizes: Option<parking_lot::MutexGuard<'static, ()>>,
+    ) -> Self {
+        // The bars take their form as the app settles, which moves the list.
+        settle(&mut app);
+        app.resync_slot_counts();
+        Self {
+            app,
+            slot_list,
+            tree: None,
+            renderer,
+            id: window::Id::unique(),
+            _sizes: sizes,
+        }
+    }
+
+    /// The window's widget tree as the last event left it.
+    pub(crate) fn tree(&self) -> &Tree {
+        self.tree.as_ref().expect("an event was sent")
+    }
+
+    /// Send `event` with the pointer at `at`, act on what comes of it, and say
+    /// what that was.
+    pub(crate) fn send(&mut self, event: Event, at: Point) -> Vec<String> {
+        let messages = self.sent_by(&event, at);
+        let sent = messages.iter().map(|m| format!("{m:?}")).collect();
+        for message in messages {
+            let _ = self.app.update(message);
+        }
+        sent
+    }
+
+    /// What the window sends for `event`, without acting on it.
+    pub(crate) fn sent_by(&mut self, event: &Event, at: Point) -> Vec<Message> {
+        static HEADLESS: window::Headless = window::Headless;
+        let size = Size::new(self.app.window.width, self.app.window.height);
+        let mut root = self.app.view(self.id);
+        let mut tree = self.tree.take().unwrap_or_else(|| Tree::new(&root));
+        tree.diff(&mut root);
+        root.layout(&mut tree, &self.renderer, &Limits::new(Size::ZERO, size));
+        let mut bus = Bus::new();
+        let mut shell = Shell::new(&HEADLESS, Waker::noop(), &mut bus);
+        let layout = Layout::new(tree.size);
+        root.update(
+            &mut tree,
+            event,
+            layout,
+            mouse::Cursor::Available(at),
+            &self.renderer,
+            &mut shell,
+            &Rectangle::with_size(size),
+        );
+        drop(root);
+        self.tree = Some(tree);
+        bus.drain().map(|(message, _)| message).collect()
+    }
+
+    pub(crate) fn move_to(&mut self, y: f32) {
+        let position = Point::new(150.0, y);
+        self.send(
+            Event::Mouse(mouse::Event::CursorMoved { position }),
+            position,
+        );
+    }
+
+    pub(crate) fn press(&mut self, y: f32) {
+        self.move_to(y);
+        let press = mouse::Event::ButtonPressed(mouse::Button::Left);
+        self.send(Event::Mouse(press), Point::new(150.0, y));
+    }
+
+    pub(crate) fn release(&mut self, y: f32) -> Vec<String> {
+        let release = mouse::Event::ButtonReleased(mouse::Button::Left);
+        self.send(Event::Mouse(release), Point::new(150.0, y))
+    }
+
+    pub(crate) fn redraw(&mut self, y: f32) {
+        let now = std::time::Instant::now();
+        self.send(
+            Event::Window(window::Event::RedrawRequested(now)),
+            Point::new(150.0, y),
+        );
+    }
+
+    pub(crate) fn hovered(&self) -> Option<HoveredSlot> {
+        (self.slot_list)(&self.app).hovered_slot
+    }
+
+    /// The list's top edge in the window: the first height with a row under it.
+    pub(crate) fn top(&mut self) -> f32 {
+        (0..700)
+            .map(|y| y as f32)
+            .find(|y| {
+                self.move_to(y + 0.5);
+                self.hovered().is_some()
+            })
+            .expect("a list on screen")
     }
 }
 

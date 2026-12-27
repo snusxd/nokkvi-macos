@@ -3,10 +3,19 @@
 use std::collections::HashSet;
 
 use iced::Task;
-use nokkvi_data::{backend::playlists::PlaylistUIViewData, types::batch::BatchItem};
+use nokkvi_data::{
+    backend::playlists::PlaylistUIViewData,
+    types::{ItemKind, batch::BatchItem, library_lists::LibraryList},
+};
 use tracing::{debug, error, info};
 
-use super::components::{RowItems, session_expired_message};
+use super::{
+    components::{
+        ArtworkGate, RowItems, children_on_show, session_expired_message, song_cover_entry,
+        song_cover_tasks,
+    },
+    list_target::{ListTarget, tree_items},
+};
 use crate::{
     Nokkvi, View,
     app_message::{
@@ -16,6 +25,10 @@ use crate::{
     state::{AppendPlan, DuplicatePolicy, PendingAppend, plan_append},
     update::PlaylistsTarget,
     views::{self, PlaylistsAction, PlaylistsMessage},
+    widgets::{
+        SlotListPageState,
+        list_layout::{ListItem, ListShape, RowKind},
+    },
 };
 
 /// What an add to a playlist did.
@@ -29,6 +42,66 @@ enum AppendOutcome {
         song_ids: Vec<String>,
         present: Vec<String>,
     },
+}
+
+impl ListTarget for PlaylistsTarget {
+    const VIEW: Option<View> = Some(View::Playlists);
+
+    fn common(app: &Nokkvi) -> Option<&SlotListPageState> {
+        Some(&app.playlists_page.common)
+    }
+
+    fn common_mut(app: &mut Nokkvi) -> Option<&mut SlotListPageState> {
+        Some(&mut app.playlists_page.common)
+    }
+
+    fn shape(app: &Nokkvi) -> Option<ListShape> {
+        app.list_shape(LibraryList::Playlists, false)
+    }
+
+    fn revision(app: &Nokkvi) -> (u64, u64) {
+        (
+            app.library.playlists.generation(),
+            app.playlists_page.expansion.children.revision(),
+        )
+    }
+
+    fn items(app: &Nokkvi) -> Vec<ListItem<'_>> {
+        tree_items(
+            &app.library.playlists,
+            &app.playlists_page.expansion,
+            |playlist| &playlist.id,
+            |playlist| ListItem {
+                seconds: playlist.duration as u32,
+                songs: playlist.song_count,
+                ..ListItem::default()
+            },
+            |song| {
+                let row = ListItem {
+                    kind: RowKind::Nested,
+                    seconds: song.duration,
+                    plays: song.play_count.unwrap_or(0),
+                    ..ListItem::default()
+                };
+                (&song.id, row)
+            },
+        )
+    }
+
+    fn on_show(app: &mut Nokkvi) -> Task<Message> {
+        let playlists = &app.library.playlists;
+        let page = &app.playlists_page;
+        let cursor = page
+            .common
+            .get_center_item_index(page.expansion.flattened_len(playlists))
+            .and_then(|row| {
+                page.expansion
+                    .owning_parent_index(row, playlists, |p| &p.id)
+            });
+        cursor.map_or_else(Task::none, |playlist| {
+            app.load_playlist_viewport_artwork(playlist)
+        })
+    }
 }
 
 impl Nokkvi {
@@ -187,6 +260,12 @@ impl Nokkvi {
         self.load_playlists(true)
     }
 
+    /// Load the list again after an edit of one of its playlists: a list stays
+    /// on its rows, the slots start again at the top.
+    pub(crate) fn reload_playlists_after_edit(&mut self) -> Task<Message> {
+        self.load_playlists(self.loads_as_list::<PlaylistsTarget>())
+    }
+
     fn load_playlists(&mut self, background: bool) -> Task<Message> {
         debug!(" Loading playlists (background: {background})...");
         let view_str = views::PlaylistsPage::sort_mode_to_api_string(
@@ -265,6 +344,11 @@ impl Nokkvi {
             None,
             replace,
         );
+        self.playlists_page.expansion.close_if_gone(
+            &self.library.playlists,
+            |p| &p.id,
+            &mut self.playlists_page.common,
+        );
         // The restored banner context can be stale (persisted at last play);
         // re-sync it against the freshly loaded metadata so count / duration /
         // updated-date / visibility always reflect the server.
@@ -274,10 +358,27 @@ impl Nokkvi {
         Task::batch([task, self.prefetch_active_playlist_custom_cover()])
     }
 
+    /// The songs under an open playlist whose covers its list wants now: those
+    /// on show, where Songs' list has a thumbnail.
+    pub(crate) fn playlist_songs_on_show(
+        &self,
+    ) -> Vec<&nokkvi_data::backend::songs::SongUIViewData> {
+        if !self.child_song_ticks().cover {
+            return Vec::new();
+        }
+        let page = &self.playlists_page;
+        let playlists = &self.library.playlists;
+        children_on_show(&page.common.slot_list, &page.expansion, playlists, |p| {
+            &p.id
+        })
+        .collect()
+    }
+
     /// Load the artwork of the playlist rows on screen: the full collage
     /// for the playlist at `center_index` (an index into the playlist
     /// buffer, the row the artwork panel shows), a mini for every other
-    /// visible row, plus their quad tiles and custom covers.
+    /// visible row, plus their quad tiles and custom covers, and the covers of
+    /// the open playlist's songs on show ([`Self::playlist_songs_on_show`]).
     pub(crate) fn load_playlist_viewport_artwork(&mut self, center_index: usize) -> Task<Message> {
         use crate::services::collage_artwork::{self, CollageArtworkContext};
 
@@ -288,6 +389,7 @@ impl Nokkvi {
         if total == 0 {
             return Task::none();
         }
+        let albums_vm = shell.albums().clone();
 
         // Centered playlist gets the full collage fetch (mini +
         // 9 tiles for the right-side panel); every other visible
@@ -350,6 +452,17 @@ impl Nokkvi {
             )));
         }
 
+        let songs = self.playlist_songs_on_show();
+        if !songs.is_empty() {
+            let mode = self.settings.track_artwork;
+            let (queued, covers) =
+                song_cover_tasks(songs, &ArtworkGate::new(&self.artwork), albums_vm, |song| {
+                    song_cover_entry(song, &song.updated_at, mode)
+                });
+            self.claim_minis(queued);
+            tasks.extend(covers);
+        }
+
         Task::batch(tasks)
     }
 
@@ -375,6 +488,9 @@ impl Nokkvi {
     pub(crate) fn handle_playlists(&mut self, msg: views::PlaylistsMessage) -> Task<Message> {
         if let Some(task) = crate::update::dispatch_view_chrome(self, &msg, View::Playlists) {
             return task;
+        }
+        if let views::PlaylistsMessage::List(pick) = msg {
+            return self.handle_list_menu(pick);
         }
         let (cmd, action) =
             self.playlists_page
@@ -495,12 +611,13 @@ impl Nokkvi {
                 return self.toggle_star_with_revert_task(item_id, kind, star);
             }
             PlaylistsAction::SetRating(item_id, kind, new_rating) => {
-                let current = Self::find_current_rating(
-                    &self.library.playlists,
-                    &item_id,
-                    |p| &p.id,
-                    |p| p.rating,
-                );
+                let current = if kind == ItemKind::Song {
+                    let songs = &self.playlists_page.expansion.children;
+                    Self::find_current_rating(songs, &item_id, |s| &s.id, |s| s.rating)
+                } else {
+                    let playlists = &self.library.playlists;
+                    Self::find_current_rating(playlists, &item_id, |p| &p.id, |p| p.rating)
+                };
                 return self.set_item_rating_task(item_id, kind, new_rating, current);
             }
             PlaylistsAction::RemoveTrackFromPlaylist {
@@ -583,7 +700,7 @@ impl Nokkvi {
                     },
                     "reload playlist tracks",
                 );
-                return Task::batch([Task::done(Message::LoadPlaylists), refetch]);
+                return Task::batch([self.reload_playlists_after_edit(), refetch]);
             }
             PlaylistsAction::EditRules(playlist_id) => {
                 return self.handle_enter_rules_mode(crate::app_message::RulesEntryTarget::Edit {

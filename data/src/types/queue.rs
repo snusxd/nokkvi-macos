@@ -38,8 +38,8 @@ impl QueueSortPreferences {
 ///
 /// `entry_id` is RUNTIME-ONLY — never serialized (see the custom
 /// `Encode`/`Decode` on [`Queue`]). Two rows sharing a `song_id` (duplicate
-/// adds, "Play Next" of an already-queued song) get distinct `entry_id`s so
-/// per-row removal/drag targets exactly one row. Ids reseed `0..len` on
+/// adds) get distinct `entry_id`s so per-row removal/drag targets exactly one
+/// row, and a row that moves keeps its own. Ids reseed `0..len` on
 /// every load and are handed out monotonically by
 /// `QueueManager::next_entry_id` afterwards.
 #[derive(Debug, Clone, PartialEq)]
@@ -507,8 +507,10 @@ pub enum MoveBatchTarget {
     /// against the entry's current position before the descending-removal
     /// pass — i.e. the moved block lands where that entry sat.
     AboveEntry(u64),
-    /// Append the moved rows at the end of the queue.
-    End,
+    /// Insert the moved rows right below the row with this `entry_id`: past the
+    /// last row shown, which need not be the queue's last (a page of a large
+    /// play lands in the backend first).
+    BelowEntry(u64),
 }
 
 #[cfg(test)]

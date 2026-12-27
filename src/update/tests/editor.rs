@@ -36,7 +36,8 @@ fn entering_edit_mode_does_not_touch_queue() {
     app.library.queue_songs = vec![
         make_queue_song("q1", "Queue One", "Artist A", "Album A"),
         make_queue_song("q2", "Queue Two", "Artist B", "Album B"),
-    ];
+    ]
+    .into();
     let before = app.queue_song_ids();
 
     enter_edit(&mut app, "pl_1");
@@ -253,7 +254,8 @@ fn create_new_playlist_edit_does_not_clear_queue() {
         make_queue_song("q1", "Queue One", "Artist A", "Album A"),
         make_queue_song("q2", "Queue Two", "Artist B", "Album B"),
         make_queue_song("q3", "Queue Three", "Artist C", "Album C"),
-    ];
+    ]
+    .into();
     let before = app.queue_song_ids();
 
     enter_edit(&mut app, "pl_new_empty");
@@ -279,6 +281,114 @@ fn seeded_editor(app: &mut crate::Nokkvi) {
         make_queue_song("b", "Song B", "Artist", "Album"),
         make_queue_song("c", "Song C", "Artist", "Album"),
     ])));
+}
+
+/// Ctrl+D takes the editor's highlighted song, or its ticked ones, while the
+/// editor has the keyboard; the live queue is never touched.
+#[test]
+fn the_remove_key_takes_songs_from_the_edited_playlist() {
+    use crate::widgets::SlotListPageMessage as L;
+    let _sizes = crate::theme::THEME_MODE_LOCK.lock();
+    let key = || Message::Hotkey(crate::app_message::HotkeyMessage::RemoveFromQueue);
+    let app = || {
+        let mut app = test_app();
+        app.current_view = crate::View::PlaylistEditor;
+        app.library.queue_songs = vec![make_queue_song("q", "Q", "A", "B")].into();
+        seeded_editor_with(&mut app, &["a", "b", "c", "d"]);
+        app
+    };
+    let send = |app: &mut crate::Nokkvi, message| {
+        let _ = app.update(Message::Editor(EditorMessage::SlotList(message)));
+    };
+
+    let mut one = app();
+    let click = L::SetOffset(2, iced::keyboard::Modifiers::empty());
+    send(&mut one, click);
+    let _ = one.update(key());
+    assert_eq!(editor_ids(&one), ["a", "b", "d"]);
+    assert_eq!(one.library.queue_songs.len(), 1, "the queue is left alone");
+    assert!(one.toast.toasts.is_empty(), "no refusal");
+
+    let mut ticks = app();
+    for row in [1, 3] {
+        send(&mut ticks, L::SelectionToggle(row));
+    }
+    let _ = ticks.update(key());
+    assert_eq!(editor_ids(&ticks), ["a", "c"]);
+
+    // The search's rows, not the buffer's.
+    let mut search = app();
+    send(&mut search, L::SearchQueryChanged("Song c".into()));
+    let _ = search.update(key());
+    assert_eq!(editor_ids(&search), ["a", "b", "d"]);
+
+    // The library pane beside it has the keyboard: nothing goes.
+    let mut browsing = app();
+    browsing.browsing_panel = Some(crate::views::BrowsingPanel::new());
+    browsing.pane_focus = crate::state::PaneFocus::Browser;
+    assert!(browsing.focused_browsing_tab().is_some());
+    let _ = browsing.update(key());
+    assert_eq!(editor_ids(&browsing), ["a", "b", "c", "d"]);
+    assert_eq!(
+        browsing.toast.toasts.len(),
+        1,
+        "it says where the key works"
+    );
+
+    // A rules playlist shows a preview: its songs are not the editor's to take.
+    let mut rules = app();
+    let edit = rules.playlist_editor.take().expect("an editor").edit;
+    let session = crate::state::RulesSessionUi::open(
+        nokkvi_data::types::rules_session::RulesTarget::Create,
+        nokkvi_data::types::smart_criteria::SmartRules::new_empty(),
+        nokkvi_data::types::smart_criteria::ServerCaps::default(),
+    );
+    rules.playlist_editor = Some(PlaylistEditorState::new_rules(edit, session));
+    let _ = rules.update(key());
+    let said = rules
+        .toast
+        .toasts
+        .back()
+        .map(|toast| toast.message.as_str());
+    assert_eq!(said, Some("This playlist's songs come from its rules"));
+}
+
+/// A second Ctrl+D takes the neighbour that moved up, never the first row in
+/// view: in the middle, at the end, under a search and for ticked songs.
+#[test]
+fn a_second_remove_press_takes_the_next_editor_song() {
+    use iced::keyboard::Modifiers;
+
+    use crate::widgets::SlotListPageMessage as L;
+    let _sizes = crate::theme::THEME_MODE_LOCK.lock();
+    let ids: Vec<String> = (10..40).map(|n| n.to_string()).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let run = |before: Vec<L>| {
+        let mut app = test_app();
+        app.current_view = crate::View::PlaylistEditor;
+        seeded_editor_with(&mut app, &ids);
+        for message in before {
+            let _ = app.update(Message::Editor(EditorMessage::SlotList(message)));
+        }
+        for _ in 0..2 {
+            let key = crate::app_message::HotkeyMessage::RemoveFromQueue;
+            let _ = app.update(Message::Hotkey(key));
+        }
+        let left = editor_ids(&app);
+        let gone = ids.iter().filter(|id| !left.iter().any(|l| l == *id));
+        gone.copied().collect::<Vec<_>>()
+    };
+    let click = |row| L::SetOffset(row, Modifiers::empty());
+    let tick = |row| L::SetOffset(row, Modifiers::COMMAND);
+    assert_eq!(run(vec![click(3)]), ["13", "14"]);
+    assert_eq!(run(vec![click(29)]), ["38", "39"], "at the end");
+    // Shows 15, 25 and 35.
+    let search = L::SearchQueryChanged("5".into());
+    assert_eq!(run(vec![search, click(1)]), ["25", "35"], "search");
+    let ticked = vec![click(2), tick(4), tick(6)];
+    assert_eq!(run(ticked), ["12", "13", "14", "16"], "ticked");
+    let boxes = vec![L::SelectionToggle(5), L::SelectionToggle(3)];
+    assert_eq!(run(boxes), ["13", "14", "15"], "boxes");
 }
 
 #[test]
@@ -589,8 +699,53 @@ fn editor_drag_reorder_moves_row() {
     );
 }
 
+/// Shift+Up/Down moves the ticked rows together, and they stay ticked.
+#[test]
+fn editor_move_takes_the_ticked_rows_together() {
+    let mut app = test_app();
+    seeded_editor(&mut app);
+    app.current_view = crate::View::PlaylistEditor;
+    for row in [1, 2] {
+        let toggle = crate::widgets::SlotListPageMessage::SelectionToggle(row);
+        let _ = app.update(Message::Editor(EditorMessage::SlotList(toggle)));
+    }
+    let _ = app.handle_move_track(true);
+    assert_eq!(editor_ids(&app), vec!["b", "c", "a"]);
+    let editor = app.playlist_editor.as_ref().expect("an editor");
+    assert_eq!(editor.common.activation_batch(), Some(vec![0, 1]));
+}
+
+/// A row dragged outside the selection becomes the selection: a tick left
+/// behind would name another song after the drop.
+#[test]
+fn editor_drag_outside_the_ticks_lets_them_go() {
+    let mut app = test_app();
+    seeded_editor(&mut app);
+    let toggle = crate::widgets::SlotListPageMessage::SelectionToggle(0);
+    let _ = app.update(Message::Editor(EditorMessage::SlotList(toggle)));
+    let ticks = |app: &crate::Nokkvi| {
+        let editor = app.playlist_editor.as_ref().expect("an editor");
+        editor.common.activation_batch()
+    };
+    assert_eq!(ticks(&app), Some(vec![0]));
+
+    for event in [
+        DragEvent::Picked { index: 2 },
+        DragEvent::Dropped {
+            index: 2,
+            target_index: 0,
+        },
+    ] {
+        let _ = app.update(Message::Editor(EditorMessage::DragReorder(event)));
+    }
+    assert_eq!(editor_ids(&app), vec!["c", "a", "b"]);
+    assert_eq!(ticks(&app), None);
+}
+
 #[test]
 fn editor_drop_moves_pick_time_row_after_midwait_viewport_shift() {
+    // Every update recounts the slots from the live nav layout and row height.
+    let _sizes = crate::theme::THEME_MODE_LOCK.lock();
     // Regression: the editor drop must move the row grabbed at PICK time, not
     // whatever the frozen pick slot re-resolves to after a mid-drag viewport
     // shift (reachable today via a mid-drag wheel scroll). Mirror of the queue's
@@ -622,13 +777,11 @@ fn editor_drop_moves_pick_time_row_after_midwait_viewport_shift() {
         DragEvent::Picked { index: 3 },
     )));
 
-    // Mid-drag the viewport shifts (auto-follow re-center / wheel scroll).
-    app.playlist_editor
-        .as_mut()
-        .unwrap()
-        .common
-        .slot_list
-        .set_offset(11, 20);
+    // Mid-drag the viewport shifts (auto-follow re-center / wheel scroll). The
+    // pick's update recounted the slots, so the window is pinned again.
+    let editor = app.playlist_editor.as_mut().unwrap();
+    editor.common.slot_list.slot_count = 9;
+    editor.common.slot_list.set_offset(11, 20);
 
     // Release over slot 7. At offset 11: slot 7 → item 14 (destination follows
     // the live cursor). The frozen pick slot 3 would map to item 10 — the bug.
@@ -800,8 +953,10 @@ fn editor_reorder_under_active_search_is_guarded() {
 
 #[test]
 fn editor_batch_drag_moves_whole_selection() {
+    // Every update recounts the slots from the live nav layout and row height.
+    let _sizes = crate::theme::THEME_MODE_LOCK.lock();
     // Batch drag: two rows selected, pick one of them, drop before a later row.
-    // The whole selection moves as a contiguous block and the selection clears.
+    // The whole selection moves as a contiguous block and stays ticked there.
     // Covers the new batch capture (Picked) + reorder (Dropped) path.
     use crate::widgets::SlotListPageMessage;
 
@@ -850,16 +1005,9 @@ fn editor_batch_drag_moves_whole_selection() {
         vec!["s2", "s3", "s0", "s1", "s4", "s5"],
         "batch drag must move the whole selection as a contiguous block before the target"
     );
-    assert!(
-        app.playlist_editor
-            .as_ref()
-            .unwrap()
-            .common
-            .slot_list
-            .selected_indices
-            .is_empty(),
-        "selection must be cleared after a batch drag"
-    );
+    let common = &app.playlist_editor.as_ref().unwrap().common;
+    assert_eq!(common.activation_batch(), Some(vec![2, 3]));
+    assert_eq!(common.get_center_item_index(6), Some(2), "on the first");
 }
 
 #[test]
@@ -900,6 +1048,8 @@ fn editor_dragged_stores_live_state_when_pick_active() {
 
 #[test]
 fn editor_within_list_drag_ghost_identity_constant_across_offset_shift() {
+    // Every update recounts the slots from the live nav layout and row height.
+    let _sizes = crate::theme::THEME_MODE_LOCK.lock();
     // Editor parity for the ghost-identity contract: the floating ghost resolves
     // the grabbed row by entry_id, so it stays pinned to the same track across a
     // mid-drag viewport shift (no cycling) — mirrors the queue's test.
@@ -951,6 +1101,8 @@ fn editor_within_list_drag_ghost_identity_constant_across_offset_shift() {
 
 #[test]
 fn tick_edge_bottom_autoscrolls_editor_viewport() {
+    // Every update recounts the slots from the live nav layout and row height.
+    let _sizes = crate::theme::THEME_MODE_LOCK.lock();
     // Editor-surface parity for edge auto-scroll (the editor branch of
     // tick_within_list_autoscroll is structurally parallel to the queue's and
     // must not drift).
@@ -1171,7 +1323,8 @@ fn drop_into_editor_does_not_modify_queue() {
     app.library.queue_songs = vec![
         make_queue_song("q1", "Queue One", "Artist A", "Album A"),
         make_queue_song("q2", "Queue Two", "Artist B", "Album B"),
-    ];
+    ]
+    .into();
     let before = app.queue_song_ids();
     seeded_editor(&mut app);
 
@@ -1224,7 +1377,8 @@ fn drop_staleness_gate_uses_editor_len() {
         make_queue_song("q3", "Q3", "ar", "Al"),
         make_queue_song("q4", "Q4", "ar", "Al"),
         make_queue_song("q5", "Q5", "ar", "Al"),
-    ];
+    ]
+    .into();
     seeded_editor(&mut app); // editor buffer len == 3
 
     // Hover payload baked against the editor's length (3) at item 1 → valid.
@@ -1369,7 +1523,8 @@ fn exit_leaves_queue_untouched() {
     app.library.queue_songs = vec![
         make_queue_song("q1", "Queue One", "Artist A", "Album A"),
         make_queue_song("q2", "Queue Two", "Artist B", "Album B"),
-    ];
+    ]
+    .into();
     let before = app.queue_song_ids();
 
     seeded_editor(&mut app); // editor buffer is [a,b,c] — a different set
@@ -1478,7 +1633,8 @@ fn consume_style_queue_mutation_does_not_alter_editor_buffer() {
         make_queue_song("q1", "Queue One", "Artist A", "Album A"),
         make_queue_song("q2", "Queue Two", "Artist B", "Album B"),
         make_queue_song("q3", "Queue Three", "Artist C", "Album C"),
-    ];
+    ]
+    .into();
     seeded_editor(&mut app); // editor buffer is [a,b,c] — a DIFFERENT set
     let editor_before = editor_buffer_snapshot(&app);
 
@@ -1517,7 +1673,8 @@ fn queue_navigation_during_edit_leaves_editor_buffer_untouched() {
         make_queue_song("q1", "Queue One", "Artist A", "Album A"),
         make_queue_song("q2", "Queue Two", "Artist B", "Album B"),
         make_queue_song("q3", "Queue Three", "Artist C", "Album C"),
-    ];
+    ]
+    .into();
     seeded_editor(&mut app); // editor buffer is [a,b,c]
     let editor_before = editor_buffer_snapshot(&app);
 
@@ -1557,7 +1714,8 @@ fn scrobble_and_mpris_handlers_are_independent_of_editor_by_construction() {
     app.library.queue_songs = vec![
         make_queue_song("q1", "Queue One", "Artist A", "Album A"),
         make_queue_song("q2", "Queue Two", "Artist B", "Album B"),
-    ];
+    ]
+    .into();
     seeded_editor(&mut app);
     let editor_before = editor_buffer_snapshot(&app);
 
@@ -2431,7 +2589,8 @@ fn editor_remove_duplicates_is_inert_in_a_rules_session() {
     editor.songs = vec![
         make_queue_song("a", "Song a", "Artist", "Album"),
         make_queue_song("a", "Song a", "Artist", "Album"),
-    ];
+    ]
+    .into();
 
     let _ = app.update(Message::Editor(EditorMessage::RemoveDuplicates));
 
@@ -2525,7 +2684,7 @@ async fn a_return_to_the_tracks_editor_warms_its_rows() {
         false,
         Vec::new(),
     ));
-    editor.songs = make_queue_songs_with_art(3);
+    editor.songs = make_queue_songs_with_art(3).into();
     app.playlist_editor = Some(editor);
     app.current_view = crate::View::Settings;
 

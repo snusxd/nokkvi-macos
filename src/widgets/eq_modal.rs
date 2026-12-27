@@ -4,7 +4,7 @@
 //! sliders and the Parametric band editor (`eq_parametric.rs`), switched by
 //! the segmented control under the title. The switch picks the layout that
 //! plays (`EqState::set_mode`).
-//! Triggered via hotkey [Q] or from the player bar EQ button.
+//! Triggered via hotkey `Q` or from the player bar EQ button.
 
 use std::sync::Arc;
 
@@ -442,6 +442,7 @@ pub(crate) fn eq_modal_overlay<'a>(
     .padding([4, 8])
     .style(header_pick_style)
     .menu_style(header_menu_style);
+    let preset_picker = crate::widgets::dropdown::Dropdown::new(preset_picker);
 
     // Delete button — only visible when a custom preset is currently active
     let delete_button: Option<Element<'_, EqModalMessage>> = current_choice
@@ -483,7 +484,7 @@ pub(crate) fn eq_modal_overlay<'a>(
     } else {
         "Custom"
     };
-    let profile_picker = container(
+    let profile_picker = container(crate::widgets::dropdown::Dropdown::new(
         pick_list(
             current_profile,
             (0..profile_names.len()).collect::<Vec<usize>>(),
@@ -496,7 +497,7 @@ pub(crate) fn eq_modal_overlay<'a>(
         .padding([4.0, PROFILE_PICKER_PAD_X])
         .style(header_pick_style)
         .menu_style(header_menu_style),
-    )
+    ))
     // A profile is often named after a long file name ("Sennheiser HD 650
     // ParametricEQ"): the labels are cut to fit (`profile_label`) and the
     // picker capped, so the header's buttons keep their place in the 640 px
@@ -774,7 +775,6 @@ fn mode_switch<'a>(mode: EqMode) -> Element<'a, EqModalMessage> {
         PillVariant::Single,
         PillRowParams {
             font_size: 11.0,
-            is_center: true,
             opacity: 1.0,
         },
         |key: String| {

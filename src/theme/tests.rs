@@ -115,7 +115,7 @@ pub(super) fn builtin_visualizer(
 /// Every shipped palette as `(name, mode, ResolvedTheme)` — for theme-wide
 /// contrast guards. Reads embedded built-in TOML; no disk, no global theme
 /// state, so these sweeps are deterministic and lock-free.
-pub(super) fn all_builtin_palettes() -> Vec<(String, &'static str, ResolvedTheme)> {
+pub(crate) fn all_builtin_palettes() -> Vec<(String, &'static str, ResolvedTheme)> {
     let mut out = Vec::new();
     for stem in nokkvi_data::services::theme_loader::builtin_theme_stems() {
         let tf = nokkvi_data::services::theme_loader::load_builtin_theme(stem)
@@ -247,7 +247,20 @@ fn selection_ring_clears_contrast_floor_on_every_theme() {
 /// text on its ground, and the line on the raised fill and on the bar, at rest
 /// and under the pointer's wash.
 fn assert_quiet_tab_reads(name: &str, mode: &str, t: &ResolvedTheme) {
-    let tab = resolve_quiet_tab(t, mode == "light");
+    let light = mode == "light";
+    assert_quiet_cell_reads(name, mode, t, resolve_quiet_tab(t, light), t.bg0_hard);
+    // A row of an open menu, on the menu's own ground.
+    let row = resolve_quiet_menu_row(t, light);
+    assert_quiet_cell_reads(&format!("{name} menu"), mode, t, row, t.bg1);
+}
+
+fn assert_quiet_cell_reads(
+    name: &str,
+    mode: &str,
+    t: &ResolvedTheme,
+    tab: super::colors::QuietTab,
+    bar: Color,
+) {
     let pigment = if mode == "light" {
         t.accent
     } else {
@@ -256,7 +269,6 @@ fn assert_quiet_tab_reads(name: &str, mode: &str, t: &ResolvedTheme) {
     let hovered = |color| blend_toward(color, pigment, HOVER_ALPHA);
     let text = LEGIBLE_TEXT_CONTRAST;
     let shape = SELECTION_RING_MIN_CONTRAST;
-    let bar = t.bg0_hard;
     for (what, ink, ground, floor) in [
         ("idle label", tab.idle_ink, bar, text),
         ("hovered idle label", tab.idle_ink, hovered(bar), text),
@@ -1075,4 +1087,32 @@ fn theme_mode_atomic_u8_roundtrip() {
     assert_eq!(ThemeMode::LABELS, ["Dark", "Light", "Auto"]);
     assert_eq!(ThemeMode::from_label("Auto"), ThemeMode::Auto);
     assert_eq!(ThemeMode::Auto.to_string(), "auto");
+}
+
+/// The app menu's button wears the longship in its own colours on every
+/// ground it is drawn on (`widgets::app_logo`): the pale sail and hull read
+/// against the logo's outline, and one of the two reads against the ground.
+/// The logo takes its fills from the dark palette in both modes.
+#[test]
+fn the_logo_reads_on_every_ground_of_every_theme() {
+    let outline = crate::theme_config::parse_hex_color(crate::embedded_svg::LOGO_TOKEN_OUTLINE)
+        .expect("a hex colour");
+    let palettes = all_builtin_palettes();
+    for pair in palettes.chunks(2) {
+        let body = pair[0].2.fg0;
+        assert_eq!(pair[0].1, "dark");
+        assert!(contrast_ratio(body, outline) >= 4.5, "{}", pair[0].0);
+        for (name, mode, t) in pair {
+            let raised = resolve_quiet_tab(t, *mode == "light").fill;
+            for (ground, what) in [
+                (t.bg0_hard, "a bar"),
+                (raised, "its open button"),
+                (t.accent_bright, "an open button off a bar"),
+                (t.bg1, "the card"),
+            ] {
+                let reads = contrast_ratio(body, ground).max(contrast_ratio(outline, ground));
+                assert!(reads >= 3.0, "{name} {mode}: {reads:.2} on {what}");
+            }
+        }
+    }
 }

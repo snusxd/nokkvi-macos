@@ -7,11 +7,11 @@
 use iced::{
     Alignment, Border, Color, Element, Length, Padding, Widget as _,
     font::{Font, Weight},
-    widget::{Row, Space, button, column, container, row, svg, text, text::Wrapping},
+    widget::{Row, Space, button, column, container, mouse_area, row, svg, text, text::Wrapping},
 };
 
 use super::{
-    SettingsMessage, ThemeRow,
+    HeldSlider, NumberBox, SettingsMessage, ThemeRow,
     items::{SettingItem, SettingValue},
 };
 use crate::{
@@ -49,6 +49,8 @@ const NUMERIC_TRACK_WIDTH: f32 = 132.0;
 ///   default playlist picker). Reading the flag here avoids stale
 ///   string-match drift between key strings declared in `items_*.rs` and a
 ///   hardcoded match arm in the renderer.
+///
+/// [`SettingsEntry::with_enter_hint`]: nokkvi_data::types::setting_item::SettingsEntry::with_enter_hint
 pub(crate) fn item_needs_enter_hint(item: &SettingItem) -> bool {
     matches!(
         item.value,
@@ -145,7 +147,6 @@ fn render_badge<'a>(
     font_size: f32,
     is_center: bool,
     opacity: f32,
-    fixed_width: Option<f32>,
 ) -> Element<'a, SettingsMessage> {
     let eff_opacity = if is_center { 1.0 } else { opacity };
     let text_color = scale_alpha_local(theme::fg0(), eff_opacity);
@@ -153,7 +154,7 @@ fn render_badge<'a>(
     let badge_border = scale_alpha_local(theme::border(), eff_opacity);
     let badge_size = font_size * 0.95;
 
-    let mut chip = container(
+    container(
         slot_list::slot_list_text(display_text, badge_size, text_color)
             .font(theme::weighted_ui_font(Weight::Medium)),
     )
@@ -166,13 +167,75 @@ fn render_badge<'a>(
             radius: theme::ui_radius_sm(),
         },
         ..Default::default()
+    })
+    .boxed()
+}
+
+/// A number's value in the box it can be typed into, one click away on every
+/// row. Open, it is framed in the accent and shows the value selected, or what
+/// was typed over it with a caret at its end.
+fn render_number_box<'a>(
+    value: &SettingValue,
+    open: Option<&NumberBox>,
+    ctx: &SlotRenderContext<'_>,
+    font_size: f32,
+) -> Element<'a, SettingsMessage> {
+    let badge_size = font_size * 0.95;
+    let typed = open.and_then(|number_box| number_box.typed.clone());
+    let selected = open.is_some() && typed.is_none();
+    let label = container(
+        slot_list::slot_list_text(
+            typed.clone().unwrap_or_else(|| value.display()),
+            badge_size,
+            if selected {
+                theme::on_accent_fill()
+            } else {
+                theme::fg0()
+            },
+        )
+        .font(theme::weighted_ui_font(Weight::Medium)),
+    )
+    .style(move |_theme| container::Style {
+        background: selected.then(|| theme::accent_fill().into()),
+        ..Default::default()
     });
-
-    if let Some(width) = fixed_width {
-        chip = chip.width(Length::Fixed(width)).align_x(Alignment::Center);
-    }
-
-    chip.boxed()
+    // The caret's room is there on both sides at all times, so opening the box
+    // moves no digit.
+    let caret = |shown: bool| {
+        container(Space::new())
+            .width(Length::Fixed(1.0))
+            .height(Length::Fixed(badge_size * 1.2))
+            .style(move |_: &iced::Theme| container::Style {
+                background: shown.then(|| theme::accent_bright().into()),
+                ..Default::default()
+            })
+    };
+    let border = if open.is_some() {
+        theme::accent_bright()
+    } else {
+        theme::border()
+    };
+    let chip = container(
+        row![caret(false), label, caret(typed.is_some())]
+            .spacing(1)
+            .align_y(Alignment::Center),
+    )
+    .padding(Padding::new(4.0).left(6.0).right(6.0))
+    .width(Length::Fixed(NUMERIC_BADGE_WIDTH))
+    .align_x(Alignment::Center)
+    .style(move |_theme| container::Style {
+        background: Some(theme::bg0().into()),
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: theme::ui_radius_sm(),
+        },
+        ..Default::default()
+    });
+    mouse_area(chip)
+        .on_press(SettingsMessage::NumberBoxClicked(ctx.item_index))
+        .interaction(iced::mouse::Interaction::Text)
+        .boxed()
 }
 
 /// Render an inline hex color editor (text input + preview swatch).
@@ -313,22 +376,23 @@ fn render_value_display<'a>(
     font_size: f32,
     style: &slot_list::SlotListSlotStyle,
     ctx: &SlotRenderContext<'_>,
-    is_editing: bool,
-    hex_input: &str,
+    state: DetailRowState<'_>,
 ) -> Element<'a, SettingsMessage> {
     let is_center = ctx.is_center;
     let opacity = ctx.opacity;
 
     let value_widget: Element<'a, SettingsMessage> = match value {
-        SettingValue::Bool(v) => render_bool_pills(*v, font_size, is_center, opacity),
+        SettingValue::Bool(v) => {
+            render_bool_pills(ctx.item_index, *v, font_size, is_center, opacity)
+        }
 
         SettingValue::HexColor(hex) => {
-            if is_editing {
+            if state.is_editing {
                 // Inline text input for hex editing in the main slot list. The
                 // editor still uses its own (square) preview swatch; design
                 // parity for the editor surface is handled in `render_hex_editor`.
                 let swatch_size = (font_size * 1.2).clamp(12.0, 20.0);
-                render_hex_editor(hex_input, font_size, swatch_size)
+                render_hex_editor(state.hex_input, font_size, swatch_size)
             } else {
                 render_hex_value_chip(hex, font_size, is_center, opacity, style.subtext_color)
             }
@@ -339,10 +403,11 @@ fn render_value_display<'a>(
         }
 
         SettingValue::Enum { val, options } => {
-            render_enum_pills(options, val, font_size, is_center, opacity)
+            render_enum_pills(ctx.item_index, options, val, font_size, is_center, opacity)
         }
 
         SettingValue::ToggleSet(items) => render_toggle_set_pills(
+            ctx.item_index,
             items,
             font_size,
             is_center,
@@ -355,22 +420,28 @@ fn render_value_display<'a>(
         }
 
         _ => {
-            // Float, Int, Text — badge with bg0_hard background.
+            // Float, Int, Text: badge with bg0_hard background.
             // Numeric rows pin the badge to a fixed width so 7 / 0.77 / 22050 Hz
             // line up across rows; Text rows keep shrink-to-content.
-            let fixed = if value.is_incrementable() {
-                Some(NUMERIC_BADGE_WIDTH)
+            if value.is_incrementable() {
+                render_number_box(value, state.number_box, ctx, font_size)
             } else {
-                None
-            };
-            render_badge(value.display(), font_size, is_center, opacity, fixed)
+                render_badge(value.display(), font_size, is_center, opacity)
+            }
         }
     };
 
     // Show chevron arrows + mini-slider for numeric values only.
     // Bool / Enum / ToggleSet use chip widgets instead.
     if value.is_incrementable() {
-        render_numeric_row(value, value_widget, font_size, is_center, opacity)
+        render_numeric_row(
+            value,
+            value_widget,
+            font_size,
+            is_center,
+            opacity,
+            state.held_slider.is_some(),
+        )
     } else {
         value_widget
     }
@@ -387,6 +458,7 @@ fn render_numeric_row<'a>(
     font_size: f32,
     is_center: bool,
     opacity: f32,
+    held: bool,
 ) -> Element<'a, SettingsMessage> {
     let eff_opacity = if is_center { 1.0 } else { opacity };
 
@@ -406,7 +478,7 @@ fn render_numeric_row<'a>(
     );
 
     let track: Option<Element<'a, SettingsMessage>> = numeric_normalized_fraction(value)
-        .map(|frac| numeric_slider_track(frac, is_center, eff_opacity));
+        .map(|frac| numeric_slider_track(frac, is_center, eff_opacity, held));
 
     let mut layout = row![
         left_arrow,
@@ -419,58 +491,22 @@ fn render_numeric_row<'a>(
             .push(Space::new().width(Length::Fixed(10.0)).boxed())
             .push(track_el);
     }
-    layout = layout
-        .push(Space::new().width(Length::Fixed(8.0)).boxed())
-        .push(right_arrow);
 
-    layout.boxed()
-}
-
-/// Keys of the px rows (Font Size, Lyrics: Font Size), which draw as a
-/// `[ − | 14px | + ]` stepper instead of the slider row the other numeric
-/// settings use.
-const STEPPER_KEYS: [&str; 2] = ["general.font_size_px", "general.lyrics_font_size_px"];
-
-/// `[ − | value | + ]`: one connected control of a minus button, the value
-/// badge and a plus button, with no slider. As on every numeric row the
-/// buttons act on the focused row only (`EditLeft` / `EditRight`).
-fn render_stepper_row<'a>(
-    value: &SettingValue,
-    font_size: f32,
-    is_center: bool,
-    opacity: f32,
-) -> Element<'a, SettingsMessage> {
-    let eff_opacity = if is_center { 1.0 } else { opacity };
-    let minus = arrow_button(
-        "assets/icons/minus.svg",
-        font_size,
-        is_center,
-        eff_opacity,
-        SettingsMessage::EditLeft,
-    );
-    let plus = arrow_button(
-        "assets/icons/plus.svg",
-        font_size,
-        is_center,
-        eff_opacity,
-        SettingsMessage::EditRight,
-    );
-    row![
-        minus,
-        Space::new().width(Length::Fixed(8.0)),
-        render_badge(
-            value.display(),
-            font_size,
-            is_center,
-            opacity,
-            Some(NUMERIC_BADGE_WIDTH)
-        ),
-        Space::new().width(Length::Fixed(8.0)),
-        plus,
+    // The last button stands on room kept free for it: in the row it would be
+    // laid out last, and the slider left it none in a narrow window.
+    iced::widget::stack![
+        container(layout).padding(Padding::default().right(8.0 + ARROW_BUTTON)),
+        container(right_arrow)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End)
+            .align_y(Alignment::Center),
     ]
-    .align_y(Alignment::Center)
     .boxed()
 }
+
+/// The step buttons' side.
+const ARROW_BUTTON: f32 = 22.0;
 
 /// 22×22 flat arrow button — 1 px [`theme::border()`] outline, [`theme::bg0()`]
 /// fill, [`theme::fg2()`] chevron. Clickable only on the center row (same rule
@@ -495,8 +531,8 @@ fn arrow_button<'a>(
         });
 
     let body = container(icon)
-        .width(Length::Fixed(22.0))
-        .height(Length::Fixed(22.0))
+        .width(Length::Fixed(ARROW_BUTTON))
+        .height(Length::Fixed(ARROW_BUTTON))
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
         .style(move |_: &iced::Theme| container::Style {
@@ -518,18 +554,20 @@ fn arrow_button<'a>(
 
 /// Slider track sitting between the value badge and the right stepper.
 /// Wraps the shared [`SettingsSlider`](crate::widgets::settings_slider)
-/// widget at a fixed `NUMERIC_TRACK_WIDTH` so the row layout stays stable
-/// across values. Draggable only when the row is focused; non-focused rows
+/// widget at `NUMERIC_TRACK_WIDTH`, whatever the value, less what a narrow
+/// window takes from it. Draggable only when the row is focused; non-focused rows
 /// dim by `eff_opacity` and ignore pointer input so the row-button still
 /// receives the click and focuses the row.
 fn numeric_slider_track<'a>(
     fraction: f32,
     is_center: bool,
     eff_opacity: f32,
+    held: bool,
 ) -> Element<'a, SettingsMessage> {
-    crate::widgets::settings_slider::SettingsSlider::new(fraction, SettingsMessage::EditSetFraction)
+    crate::widgets::settings_slider::SettingsSlider::new(fraction, SettingsMessage::SliderDrag)
         .width(Length::Fixed(NUMERIC_TRACK_WIDTH))
         .enabled(is_center)
+        .held(held)
         .opacity(eff_opacity)
         .boxed()
 }
@@ -562,12 +600,12 @@ fn numeric_normalized_fraction(value: &SettingValue) -> Option<f32> {
 // These thin wrappers translate the legacy `SettingValue` shape into the
 // shared `pill_segmented_button` widget. They produce 1px-bordered chips in
 // flat mode and pill-rounded chips in rounded mode, with selected chips
-// filling in `theme::accent_bright()`. Non-center rows render the chips
-// non-interactively (the parent slot list row handles up/down/click
-// navigation).
+// filling in `theme::accent_bright()`. A chip takes the first click on any
+// row and names the row it is on; the rest of the row only takes the focus.
 
 /// Render a Bool setting as a two-chip On/Off group.
 fn render_bool_pills<'a>(
+    row: usize,
     val: bool,
     font_size: f32,
     is_center: bool,
@@ -590,15 +628,15 @@ fn render_bool_pills<'a>(
         PillVariant::Single,
         PillRowParams {
             font_size: chip_label_size(font_size),
-            is_center,
-            opacity,
+            opacity: if is_center { 1.0 } else { opacity },
         },
-        SettingsMessage::EditSetValue,
+        move |value| SettingsMessage::EditSetValue(row, value),
     )
 }
 
 /// Render an Enum setting as a single-select chip group, one chip per option.
 fn render_enum_pills<'a>(
+    row: usize,
     options: &[&'a str],
     selected: &str,
     font_size: f32,
@@ -608,7 +646,7 @@ fn render_enum_pills<'a>(
     let chip_options: Vec<PillOption> = options
         .iter()
         .map(|&option| PillOption {
-            display: option.to_string(),
+            display: super::words::choice_words(option).into_owned(),
             key: option.to_string(),
             on: option == selected,
         })
@@ -618,10 +656,9 @@ fn render_enum_pills<'a>(
         PillVariant::Single,
         PillRowParams {
             font_size: chip_label_size(font_size),
-            is_center,
-            opacity,
+            opacity: if is_center { 1.0 } else { opacity },
         },
-        SettingsMessage::EditSetValue,
+        move |value| SettingsMessage::EditSetValue(row, value),
     )
 }
 
@@ -629,6 +666,7 @@ fn render_enum_pills<'a>(
 /// keyboard arrow navigation within the toggle set) gets the accent outline
 /// even when it isn't on, signaling which chip Enter will toggle.
 fn render_toggle_set_pills<'a>(
+    row: usize,
     items: &[(String, String, bool)],
     font_size: f32,
     is_center: bool,
@@ -648,10 +686,9 @@ fn render_toggle_set_pills<'a>(
         PillVariant::Multi { cursor_index },
         PillRowParams {
             font_size: chip_label_size(font_size),
-            is_center,
-            opacity,
+            opacity: if is_center { 1.0 } else { opacity },
         },
-        SettingsMessage::ToggleSetToggle,
+        move |badge| SettingsMessage::ToggleSetToggle(row, badge),
     )
 }
 
@@ -1321,6 +1358,10 @@ pub(crate) struct DetailRowState<'s> {
     pub(crate) is_capturing: bool,
     /// The hex input buffer while editing, else empty.
     pub(crate) hex_input: &'s str,
+    /// The row's number box while it is open.
+    pub(crate) number_box: Option<&'s NumberBox>,
+    /// The row's slider while the pointer holds it.
+    pub(crate) held_slider: Option<&'s HeldSlider>,
     pub(crate) toggle_cursor: Option<usize>,
     pub(crate) conflict_text: Option<&'s str>,
     /// Search-match ranges to highlight in the label.
@@ -1339,10 +1380,11 @@ pub(crate) fn render_detail_row<'a>(
         is_focused,
         is_editing,
         is_capturing,
-        hex_input,
+        held_slider,
         toggle_cursor,
         conflict_text,
         match_spans,
+        ..
     } = state;
     let label_size = 13.0;
     let help_size = 11.0;
@@ -1403,9 +1445,10 @@ pub(crate) fn render_detail_row<'a>(
 
     let mut label_col = column![label_row].spacing(2);
     if let Some(help) = item.subtitle.as_ref() {
+        let help = super::words::help_words(help, super::words::choices_of(&item.value));
         label_col = label_col.push(
-            text(help.to_string())
-                .size(crate::theme::fs(help_size))
+            text(help.into_owned())
+                .size(help_size)
                 .color(theme::fg3())
                 .font(theme::ui_font())
                 .boxed(),
@@ -1417,11 +1460,10 @@ pub(crate) fn render_detail_row<'a>(
         .align_y(Alignment::Center);
 
     let show_hint = item_needs_enter_hint(item) && is_focused && !is_editing && !is_capturing;
-    let value_widget = if STEPPER_KEYS.contains(&item.key.as_ref()) {
-        render_stepper_row(&item.value, value_size, ctx.is_center, ctx.opacity)
-    } else {
-        render_value_display(&item.value, value_size, &style, &ctx, is_editing, hex_input)
-    };
+    let shown = held_slider
+        .and_then(HeldSlider::shown)
+        .unwrap_or(&item.value);
+    let value_widget = render_value_display(shown, value_size, &style, &ctx, state);
     let value_block: Element<'a, SettingsMessage> = if show_hint {
         row![
             value_widget,
@@ -1503,8 +1545,10 @@ pub(crate) fn render_detail_row<'a>(
 
     let stacked = column![body, sep].width(Length::Fill);
 
+    // A click on a number's row only focuses it, however often: Enter's turn at
+    // the box is for the keyboard, and the box takes clicks of its own.
     button(stacked)
-        .on_press(if is_focused {
+        .on_press(if is_focused && !item.value.is_incrementable() {
             SettingsMessage::EditActivate
         } else {
             SettingsMessage::SlotListClickItem(item_index)
@@ -1581,6 +1625,7 @@ mod tests {
             is_theme_key: false,
             needs_enter_hint: false,
             on_activate: None,
+            applies_on_release: false,
         }
     }
 

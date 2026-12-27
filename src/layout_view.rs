@@ -91,7 +91,7 @@ const fn panel_icon(kind: PanelKind) -> &'static str {
         PanelKind::View(PaneView::Genres) => "assets/icons/tags.svg",
         PanelKind::View(PaneView::Playlists) => "assets/icons/list-video.svg",
         PanelKind::View(PaneView::Radios) => "assets/icons/radio-tower.svg",
-        PanelKind::View(PaneView::Harbour) => "assets/icons/anchor.svg",
+        PanelKind::View(PaneView::Harbour) => crate::widgets::nav_bar::HARBOUR_TAB.1,
         PanelKind::NowPlaying => "assets/icons/circle-play.svg",
         PanelKind::Visualizer => "assets/icons/audio-lines.svg",
         PanelKind::Lyrics => "assets/icons/captions.svg",
@@ -119,9 +119,9 @@ const fn panel_about(kind: PanelKind) -> &'static str {
         PanelKind::Visualizer => "The visualizer alone, filling the pane",
         PanelKind::Lyrics => "The playing song's lyrics alone",
         PanelKind::TrackInfo => "The playing song's title, artist, album and details",
-        PanelKind::MetadataStrip => "The one-line metadata strip, in place of a bar's",
-        PanelKind::SeekBar => "The seek bar, in place of the player bar's",
-        PanelKind::PlayerBar => "The player bar, in place of the docked one",
+        PanelKind::MetadataStrip => "The one-line metadata strip in a pane",
+        PanelKind::SeekBar => "The seek bar in a pane. A card keeps its own",
+        PanelKind::PlayerBar => "The player as a bar, in place of the docked one",
         PanelKind::Navigation => "The navigation tabs, in place of the docked bar",
         PanelKind::Empty => "Nothing yet",
     }
@@ -301,70 +301,6 @@ fn hint<'a>(content: Element<'a, Message>, label: &'static str) -> Element<'a, M
     .boxed()
 }
 
-/// The long side of a gap's dot in the editor (it runs along the gap).
-const GAP_DOT_LENGTH: f32 = 28.0;
-/// The short side of a gap's dot: the gap and a few pixels of each pane.
-const GAP_DOT_THICKNESS: f32 = 12.0;
-/// The length of the stroke a gap's dot shows: the line it stands for.
-const GAP_DOT_MARK: f32 = 14.0;
-
-/// The editor's dot on the gap of `split`: a pill along the gap with the
-/// line it draws as its mark, filled with the accent while the gap has a
-/// hairline. `across` is a gap that runs across (one pane over the other).
-fn gap_dot<'a>(split: pane_grid::Split, across: bool, on: bool) -> Element<'a, Message> {
-    let (ink, fill, edge) = if on {
-        (
-            theme::on_accent_fill(),
-            theme::accent_fill(),
-            theme::accent_fill(),
-        )
-    } else {
-        (theme::fg2(), theme::bg1(), theme::border())
-    };
-    let (width, height, mark_width, mark_height) = if across {
-        (GAP_DOT_LENGTH, GAP_DOT_THICKNESS, GAP_DOT_MARK, 2.0)
-    } else {
-        (GAP_DOT_THICKNESS, GAP_DOT_LENGTH, 2.0, GAP_DOT_MARK)
-    };
-    let mark = container(Space::new().width(mark_width).height(mark_height)).style(move |_theme| {
-        container::Style {
-            background: Some(ink.into()),
-            ..Default::default()
-        }
-    });
-    let dot = mouse_area(
-        HoverOverlay::new(
-            container(mark)
-                .width(Length::Fixed(width))
-                .height(Length::Fixed(height))
-                .center_x(Length::Fixed(width))
-                .center_y(Length::Fixed(height))
-                .style(move |_theme| container::Style {
-                    background: Some(fill.into()),
-                    border: iced::Border {
-                        color: edge,
-                        width: 1.0,
-                        radius: theme::ui_radius_pill(),
-                    },
-                    ..Default::default()
-                }),
-        )
-        .border_radius(theme::ui_radius_pill())
-        .on_accent_surface(on),
-    )
-    .on_press(Message::Layout(LayoutMessage::ToggleLine(split)))
-    .interaction(iced::mouse::Interaction::Pointer)
-    .boxed();
-    hint(
-        dot,
-        if on {
-            "Remove the line between these panes"
-        } else {
-            "Draw a line between these panes"
-        },
-    )
-}
-
 /// A title-bar icon button. `quarter_turn` draws the glyph rotated 90°
 /// clockwise (the split-right icon doubles as split-down).
 fn bar_button<'a>(
@@ -458,15 +394,12 @@ pub(crate) fn nav_pane_menu_message(action: crate::widgets::hamburger_menu::Menu
 /// sends, through the bars' own mapping. (The app menu's item opens through
 /// its trigger; a click that reached this opens the menu too.)
 pub(crate) fn nav_pane_open_message(target: crate::widgets::nav_pane::NavPaneTarget) -> Message {
-    use crate::widgets::{NavBarMessage, nav_bar::NavButton, nav_pane::NavPaneTarget};
+    use crate::widgets::nav_pane::NavPaneTarget;
     match target {
-        NavPaneTarget::Tab(view) => {
-            crate::app_view::map_nav_bar_message(NavBarMessage::SwitchView(view))
+        NavPaneTarget::Item(item) => {
+            crate::app_view::map_nav_bar_message(crate::widgets::NavBarMessage::Open(item))
         }
-        NavPaneTarget::Button(NavButton::Harbour) => {
-            crate::app_view::map_nav_bar_message(NavBarMessage::SwitchToHarbour)
-        }
-        NavPaneTarget::Button(NavButton::Menu) => {
+        NavPaneTarget::Menu => {
             Message::SetOpenMenu(Some(crate::app_message::OpenMenu::NavPaneMenu))
         }
     }
@@ -474,8 +407,7 @@ pub(crate) fn nav_pane_open_message(target: crate::widgets::nav_pane::NavPaneTar
 
 /// What a Navigation pane's items do under the left button: a click opens
 /// the item as on the bars, a drag moves it in the order the bars share
-/// (`MoveNavItem`: the pane's strip holds Harbour beside the tabs, so its
-/// index counts one more item than a bar's `MoveTab`).
+/// (`MoveNavItem`).
 pub(crate) fn nav_pane_actions() -> crate::widgets::nav_pane::NavPaneActions<Message> {
     use crate::{app_view::map_nav_bar_message, widgets::NavBarMessage};
     crate::widgets::nav_pane::NavPaneActions {
@@ -678,18 +610,8 @@ impl Nokkvi {
         let grid_size = self.layout_grid_size();
         let lines =
             crate::widgets::pane_lines::pane_lines(self.pane_lines(grid_size), theme::border());
-        // The editor's dot on each gap, over the grid. Always a layer, so
-        // opening the editor moves no layer of the stack.
-        let dots = if editing {
-            self.gap_dots(grid_size)
-        } else {
-            Space::new()
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .boxed()
-        };
         // The gaps between the panes show this background.
-        let grid = container(stack![lines.boxed(), grid.boxed(), dots])
+        let grid = container(stack![lines.boxed(), grid.boxed()])
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_theme| container::Style {
@@ -702,76 +624,22 @@ impl Nokkvi {
             .boxed()
     }
 
-    /// The editor's dot on every gap between two panes: a press draws a
-    /// hairline in that gap or takes it away (`LayoutMessage::ToggleLine`),
-    /// and the dot is lit while the gap has one. One layer the grid's size,
-    /// each dot centred on its gap.
-    fn gap_dots(&self, grid_size: iced::Size) -> Element<'_, Message> {
-        use crate::widgets::overflow_pin::OverflowPin;
-        let mut layer = iced::widget::Stack::<Element<'_, Message>>::new().push(
-            Space::new()
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .boxed(),
-        );
-        for (split, axis, gap) in self.pane_gaps(grid_size) {
-            let across = axis == pane_grid::Axis::Horizontal;
-            let (width, height) = if across {
-                (GAP_DOT_LENGTH, GAP_DOT_THICKNESS)
-            } else {
-                (GAP_DOT_THICKNESS, GAP_DOT_LENGTH)
-            };
-            let centre = gap.center();
-            layer = layer.push(
-                OverflowPin::new(gap_dot(split, across, self.layout.lines.contains(&split)))
-                    .position(iced::Point::new(
-                        (centre.x - width / 2.0).round(),
-                        (centre.y - height / 2.0).round(),
-                    ))
-                    .boxed(),
-            );
-        }
-        layer.boxed()
-    }
-
-    /// The items a Navigation pane lists: the tabs the bars draw and the
-    /// Harbour button while it shows, in the user's order
-    /// (`NavTabOrder::items`: Harbour at its own place among the tabs, where
-    /// the bars keep it at an end). An item is lit by the bars' own rule:
+    /// The items a Navigation pane lists: what the bars draw, in the user's
+    /// order (`NavTabOrder::items`). An item is lit by the bars' own rule:
     /// its view has the keyboard and is drawn, outside Settings and the
     /// playlist editor.
     pub(crate) fn navigation_pane_items(&self) -> Vec<crate::widgets::nav_pane::NavPaneItem> {
-        use crate::widgets::{
-            nav_bar::{NavButton, NavFocus, harbour_icon_handle},
-            nav_pane::{NavPaneIcon, NavPaneItem, NavPaneTarget},
-        };
-        let lit = |view: View| self.current_view == view && self.keyboard_has_list();
-        self.nav_tab_order()
-            .items(&self.nav_hidden())
-            .into_iter()
-            .map(|item| {
-                let (target, label, icon, view) = match item {
-                    NavFocus::Tab(tab) => {
-                        let (label, icon) = tab.tab();
-                        (
-                            NavPaneTarget::Tab(tab),
-                            label,
-                            NavPaneIcon::Path(icon),
-                            View::from(tab),
-                        )
-                    }
-                    NavFocus::Harbour => (
-                        NavPaneTarget::Button(NavButton::Harbour),
-                        "Harbour",
-                        NavPaneIcon::Handle(harbour_icon_handle()),
-                        View::Harbour,
-                    ),
-                };
+        use crate::widgets::nav_pane::{NavPaneIcon, NavPaneItem, NavPaneTarget};
+        let lit = self.lit_nav_item(None);
+        self.nav_items()
+            .iter()
+            .map(|&item| {
+                let (label, icon) = item.tab();
                 NavPaneItem {
-                    target,
+                    target: NavPaneTarget::Item(item),
                     label,
-                    icon,
-                    active: lit(view),
+                    icon: NavPaneIcon::Path(icon),
+                    active: lit == Some(item),
                 }
             })
             .collect()
@@ -792,14 +660,28 @@ impl Nokkvi {
         }
     }
 
+    /// The half of the window the Navigation pane is in.
+    pub(crate) fn navigation_pane_side(&self) -> crate::widgets::nav_pane::NavPaneSide {
+        self.layout
+            .pane_of(PanelKind::Navigation)
+            .map(|pane| {
+                let at = self.pane_body_rect(pane).center();
+                crate::widgets::nav_pane::NavPaneSide {
+                    right: at.x > self.window.width / 2.0,
+                    lower: at.y > self.window.height / 2.0,
+                }
+            })
+            .unwrap_or_default()
+    }
+
     /// The navigation as a pane's panel: the bars' items laid out to fit
     /// the pane, measured where it is drawn (`widgets::nav_pane`).
-    fn navigation_pane(&self) -> Element<'_, Message> {
+    pub(crate) fn navigation_pane(&self) -> Element<'_, Message> {
         use crate::{
             app_message::OpenMenu,
             widgets::{
-                hamburger_menu::HamburgerMenu,
-                nav_pane::{NavPaneMenu, NavPaneMenus, nav_pane},
+                hamburger_menu::{HamburgerMenu, PRIVATE_MODE_ICON},
+                nav_pane::{NavPaneIcon, NavPaneMenu, NavPaneMenus, nav_pane},
             },
         };
         let items = self.navigation_pane_items();
@@ -814,9 +696,9 @@ impl Nokkvi {
         let menu = NavPaneMenu {
             // Private mode shows in the menu's icon, as on the bars.
             icon: if private {
-                "assets/icons/hat-glasses.svg"
+                NavPaneIcon::Path(PRIVATE_MODE_ICON)
             } else {
-                "assets/icons/menu.svg"
+                NavPaneIcon::Logo
             },
             open,
             at_end: self.settings.nav_menu_at_end,
@@ -824,6 +706,7 @@ impl Nokkvi {
         // Each item's right-click menu, under the pane's own ids.
         let menus = NavPaneMenus {
             open: self.nav_pane_item_menu(),
+            any_open: self.open_menu.is_some(),
             on_toggle: |target, position| {
                 Message::SetOpenMenu(position.map(|position| OpenMenu::Context {
                     id: crate::app_message::ContextMenuId::NavPaneItem(target),
@@ -832,9 +715,10 @@ impl Nokkvi {
             },
             on_entry: |entry| crate::app_view::map_nav_bar_message(entry.message()),
         };
+        let side = self.navigation_pane_side();
         iced::widget::responsive(move |size| {
             // The press target and the menu's anchor, over the item's face.
-            let trigger = move |width: f32, height: f32| -> Element<'_, Message> {
+            let trigger = move |face: iced::Size, in_list: bool| -> Element<'_, Message> {
                 HoverOverlay::new(
                     HamburgerMenu::new(
                         nav_pane_menu_message,
@@ -845,7 +729,8 @@ impl Nokkvi {
                     .close_to_tray(tray)
                     .private_mode(private)
                     .bare()
-                    .chassis(width, height),
+                    .hang_left(in_list)
+                    .chassis(face.width, face.height),
                 )
                 .border_radius(theme::ui_radius_sm())
                 .boxed()
@@ -859,6 +744,7 @@ impl Nokkvi {
                 size.width,
                 size.height,
                 mode,
+                side,
             )
         })
         .boxed()
@@ -1345,8 +1231,8 @@ impl Nokkvi {
         };
         let data = player_bar::SeekPanelData {
             position: self.playback.position,
+            playhead: self.playhead(),
             duration: self.playback.duration,
-            playing: self.playback.playing && !self.playback.paused,
             is_radio: self.active_playback.is_radio(),
             seekable: self.seek_available(),
             waveform: self.waveform_for_bar(),
@@ -1415,7 +1301,7 @@ impl Nokkvi {
         let carried = self.layout.carrying == Some(Carried::Bar(chrome));
         let moved = self.layout.chrome.of(chrome) != ChromeDock::Default;
         column![
-            chrome_handle(chrome, carried, moved, self.chrome_handle_actions(chrome)),
+            chrome_handle(chrome, carried, moved, Self::chrome_handle_actions(chrome)),
             bar
         ]
         .boxed()
@@ -1423,25 +1309,24 @@ impl Nokkvi {
 
     /// What the handle over `chrome` offers beside the drag: the docked
     /// player bar splits into a pane of its own, with room beside it or
-    /// under it (while no pane holds the Player Bar panel, whose title bar
-    /// then does that); the navigation hides.
-    fn chrome_handle_actions(&self, chrome: Chrome) -> Vec<HandleAction> {
+    /// under it (one that has a pane has no handle: `chrome_movable`); the
+    /// navigation hides.
+    fn chrome_handle_actions(chrome: Chrome) -> Vec<HandleAction> {
         match chrome {
-            Chrome::PlayerBar if self.layout.pane_of(PanelKind::PlayerBar).is_none() => vec![
+            Chrome::PlayerBar => vec![
                 HandleAction {
                     icon: "assets/icons/panel-right-open.svg",
                     quarter_turn: false,
-                    label: "Split right: the bar becomes a pane, with a new one beside it",
+                    label: "Split right: the player becomes a pane, with a new one beside it",
                     message: Message::Layout(LayoutMessage::SplitPlayerBar(SplitAxis::Row)),
                 },
                 HandleAction {
                     icon: "assets/icons/panel-right-open.svg",
                     quarter_turn: true,
-                    label: "Split down: the bar becomes a pane, with a new one under it",
+                    label: "Split down: the player becomes a pane, with a new one under it",
                     message: Message::Layout(LayoutMessage::SplitPlayerBar(SplitAxis::Column)),
                 },
             ],
-            Chrome::PlayerBar => Vec::new(),
             Chrome::NavBar => vec![HandleAction {
                 icon: "assets/icons/eye-off.svg",
                 quarter_turn: false,
@@ -1895,18 +1780,20 @@ impl Nokkvi {
 }
 
 /// The Player Bar panel: the bar across the pane, centred in its height on
-/// the bar's own background. `None` (the bar is drawn elsewhere this frame)
-/// leaves the background.
+/// the bar's own background, or the Now Playing card filling it. `None` (the
+/// bar is drawn elsewhere this frame) leaves the background.
 ///
 /// While the bar is lifted over a cover (Over the Cover) the pane has no bar
 /// to draw: it steps aside outside the editor, and under it says where the
 /// bar went (`lifted`), so it can be removed or kept for when the setting is
-/// off.
+/// off. A Now Playing Card pane is never lifted from: the layout lifts
+/// nothing while it holds one (`layout_lifts_bar`), so `lifted` is false
+/// there.
 fn player_bar_pane<'a>(bar: Option<Element<'a, Message>>, lifted: bool) -> Element<'a, Message> {
     let bar = bar.unwrap_or_else(|| {
         if lifted {
             container(
-                text("Over the Cover: the player bar leaves this pane")
+                text("Over the Cover: the player leaves this pane")
                     .size(12)
                     .font(theme::ui_font())
                     .color(theme::fg3()),

@@ -11,7 +11,7 @@ fn play_count_increment_bumps_queue_song() {
     let mut app = test_app();
     let mut song = make_queue_song("s1", "Song 1", "Artist", "Album");
     song.play_count = Some(5);
-    app.library.queue_songs = vec![song, make_queue_song("s2", "Song 2", "Artist", "Album")];
+    app.library.queue_songs = vec![song, make_queue_song("s2", "Song 2", "Artist", "Album")].into();
 
     let _ = app.handle_song_play_count_incremented("s1".to_string());
     assert_eq!(app.library.queue_songs[0].play_count, Some(6));
@@ -23,7 +23,7 @@ fn play_count_increment_starts_from_none() {
     let mut app = test_app();
     let mut song = make_queue_song("s1", "Song 1", "Artist", "Album");
     song.play_count = None;
-    app.library.queue_songs = vec![song];
+    app.library.queue_songs = vec![song].into();
 
     let _ = app.handle_song_play_count_incremented("s1".to_string());
     assert_eq!(app.library.queue_songs[0].play_count, Some(1));
@@ -37,7 +37,7 @@ fn play_count_increment_propagates_to_songs_list() {
     app.library.songs.set_from_vec(vec![song]);
     let mut queue_song = make_queue_song("s1", "Shared Song", "Artist", "Album");
     queue_song.play_count = Some(2);
-    app.library.queue_songs = vec![queue_song];
+    app.library.queue_songs = vec![queue_song].into();
 
     let _ = app.handle_song_play_count_incremented("s1".to_string());
     assert_eq!(app.library.songs[0].play_count, Some(3));
@@ -66,7 +66,7 @@ fn play_count_increment_propagates_to_similar_songs() {
     let mut song: nokkvi_data::types::song::Song = make_song("s1", "Song A", "Artist").into();
     song.play_count = Some(2);
     app.similar_songs = Some(crate::state::SimilarSongsState {
-        songs: vec![song],
+        songs: vec![song].into(),
         source: crate::state::SimilarSource::SimilarTo("Song A".into()),
         loading: false,
     });
@@ -80,7 +80,7 @@ fn play_count_increment_no_match_is_noop() {
     let mut app = test_app();
     let mut song = make_queue_song("s1", "Song 1", "Artist", "Album");
     song.play_count = Some(4);
-    app.library.queue_songs = vec![song];
+    app.library.queue_songs = vec![song].into();
 
     let _ = app.handle_song_play_count_incremented("nonexistent".to_string());
     assert_eq!(app.library.queue_songs[0].play_count, Some(4));
@@ -135,7 +135,7 @@ fn unstarring_song_does_not_touch_rating() {
     let mut queue_song = make_queue_song("s1", "Rated Song", "Artist", "Album");
     queue_song.starred = true;
     queue_song.rating = Some(3);
-    app.library.queue_songs = vec![queue_song];
+    app.library.queue_songs = vec![queue_song].into();
 
     // Unstar should NOT change the existing rating
     let _ = app.handle_song_starred_status_updated("s1".to_string(), false);
@@ -169,7 +169,7 @@ fn a_failed_unstar_restores_the_star_and_leaves_the_rating_alone() {
     let mut queue_song = make_queue_song("s1", "Rated Song", "Artist", "Album");
     queue_song.starred = false;
     queue_song.rating = Some(3);
-    app.library.queue_songs = vec![queue_song];
+    app.library.queue_songs = vec![queue_song].into();
 
     let (_, revert) = error_toast_then(crate::Nokkvi::star_result_message(
         Err(anyhow::anyhow!("boom")),
@@ -198,7 +198,7 @@ fn app_with_a_three_star_song() -> crate::Nokkvi {
     app.library.songs.set_from_vec(vec![song]);
     let mut queue_song = make_queue_song("s1", "Song", "Artist", "Album");
     queue_song.rating = Some(3);
-    app.library.queue_songs = vec![queue_song];
+    app.library.queue_songs = vec![queue_song].into();
     app
 }
 
@@ -556,7 +556,7 @@ fn failed_rating_reverts_and_toasts_the_error() {
 fn a_failed_love_shows_an_error_toast_and_restores_the_star() {
     use nokkvi_data::types::{ItemKind, toast::ToastLevel};
     let mut app = test_app();
-    app.library.queue_songs = vec![make_queue_song("s1", "Song 1", "Artist", "Album")];
+    app.library.queue_songs = vec![make_queue_song("s1", "Song 1", "Artist", "Album")].into();
     let _ = app.update(crate::Nokkvi::starred_flag_message(
         "s1".into(),
         ItemKind::Song,
@@ -592,4 +592,45 @@ fn a_failed_love_shows_an_error_toast_and_restores_the_star() {
     );
     let _ = app.update(revert);
     assert!(!app.library.queue_songs[0].starred);
+}
+
+/// A list is laid out again when its rows may have changed, so a star, a rating
+/// or a play touches only the lists that hold the song.
+#[test]
+fn a_star_leaves_the_lists_without_the_song_alone() {
+    let mut app = similar_focused_over_a_queue();
+    let song = make_song("s1", "Song 1", "Artist");
+    expand_albums_with(&mut app, "a1", vec![song.clone()]);
+    expand_playlists_with(&mut app, "p1", vec![song]);
+    let revisions = |app: &crate::Nokkvi| {
+        let without = [
+            app.library.queue_songs.revision(),
+            app.similar_songs.as_ref().unwrap().songs.revision(),
+        ];
+        let with = [
+            app.albums_page.expansion.children.revision(),
+            app.playlists_page.expansion.children.revision(),
+        ];
+        (without, with)
+    };
+    let changes: [fn(&mut crate::Nokkvi); 3] = [
+        |app| {
+            let _ = app.handle_song_starred_status_updated("s1".into(), true);
+        },
+        |app| {
+            let _ = app.handle_song_rating_updated("s1".into(), 4);
+        },
+        |app| {
+            let _ = app.handle_song_play_count_incremented("s1".into());
+        },
+    ];
+    for change in changes {
+        let before = revisions(&app);
+        change(&mut app);
+        let after = revisions(&app);
+        assert_eq!(after.0, before.0);
+        assert!(after.1.iter().zip(before.1).all(|(now, was)| *now != was));
+    }
+    let song = &app.albums_page.expansion.children[0];
+    assert!(song.is_starred && song.rating == Some(4));
 }

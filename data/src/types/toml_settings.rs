@@ -9,19 +9,24 @@ use serde::{Deserialize, Serialize, Serializer};
 use crate::{
     audio::eq::{CustomEqPreset, EQ_BAND_COUNT, EqBand, EqMode, EqProfile},
     types::{
+        list_columns::{
+            AlbumsListColumn, ArtistsListColumn, GenresListColumn, LibraryListColumn,
+            PlaylistsListColumn, QueueListColumns, SimilarListColumn, SongsListColumn,
+        },
+        name_set::NameSet,
         player_settings::{
             ArtworkColumnMode, ArtworkCover, ArtworkResolution, ArtworkStretchFit, BitPerfectMode,
             CollapsedAppearance, CoverBeatStrength, CoverCardPosition, CoverCardSurface,
             CoverPaneFit, CrossfadeCurve, EnterBehavior, FONT_SIZE_PX_DEFAULT, FadeOnSkip,
-            FontWeight, IconSet, LibraryPageSize, LyricsAlignment, LyricsBackdropBlur, LyricsMode,
-            LyricsOtherLines, LyricsWordHighlight, NavDisplayMode, NavLayout, NormalizationLevel,
-            OverCoverStyle, PlayerBarStyle, RatingReminderTrigger, RoundedMode,
-            ScrollbarVisibility, SeekbarStyle, SlotRowHeight, SongChangeNotification, StreamFormat,
-            StreamMaxBitrate, StripClickAction, TheaterControls, ThemeMode, ToolbarStyle,
-            TrackArtwork, TrackInfoDisplay, VerboseConfig, VisualizationMode,
-            VolumeNormalizationMode, deserialize_bit_perfect_with_bool_compat,
-            deserialize_rounded_mode_with_bool_compat, deserialize_string_list_lenient,
-            deserialize_verbose_config_with_bool_compat,
+            FontWeight, IconSet, LibraryPageSize, ListRowHeight, ListSpacing, LyricsAlignment,
+            LyricsBackdropBlur, LyricsMode, LyricsOtherLines, LyricsWordHighlight, NavDisplayMode,
+            NavLayout, NormalizationLevel, OverCoverStyle, PlayerBarStyle, QueueLayout,
+            RatingReminderTrigger, RoundedMode, ScrollbarVisibility, SeekbarStyle, SkipLowRated,
+            SlotRowHeight, SongChangeNotification, StreamFormat, StreamMaxBitrate,
+            StripClickAction, TheaterControls, ThemeMode, ToolbarStyle, TrackArtwork,
+            TrackInfoDisplay, VerboseConfig, VisualizationMode, VolumeNormalizationMode,
+            deserialize_bit_perfect_with_bool_compat, deserialize_rounded_mode_with_bool_compat,
+            deserialize_string_list_lenient, deserialize_verbose_config_with_bool_compat,
         },
         view_columns::ViewColumns,
     },
@@ -67,8 +72,7 @@ pub struct TomlSettings {
     /// Per-view column-visibility toggles — flattened so every
     /// `<view>_show_<col>` key stays a TOP-LEVEL `[settings]` key (pinned by
     /// `toml_column_keys_stay_flat_on_the_toml_wire`). Missing keys fill from
-    /// `ViewColumns::default()` — the single source of truth for the shipped
-    /// column defaults.
+    /// `ViewColumns::default()`.
     #[serde(flatten)]
     pub view_columns: ViewColumns,
 
@@ -155,6 +159,24 @@ pub struct TomlSettings {
     /// -> `TomlSettings::default()`, the anchor the sparse-strip round-trip is
     /// pinned against.
     pub scrollbar_visibility: ScrollbarVisibility,
+    /// How the Queue lays its rows out (default `Slots`).
+    pub queue_layout: QueueLayout,
+    /// How many lines a row takes in every list, the Queue's too.
+    pub list_row_height: ListRowHeight,
+    /// The room a row of a list has on top of what its letters need.
+    pub list_spacing: ListSpacing,
+    /// The views that draw a list instead of slots, by name (`LibraryList`).
+    pub library_lists: NameSet,
+    /// The columns of the Queue's List and Albums layouts: a list of names, or
+    /// `"same_as_slots"` (as a missing key).
+    pub queue_list_columns: QueueListColumns,
+    /// The columns of each library view's list, a list of names.
+    pub songs_list_columns: NameSet,
+    pub albums_list_columns: NameSet,
+    pub artists_list_columns: NameSet,
+    pub genres_list_columns: NameSet,
+    pub playlists_list_columns: NameSet,
+    pub similar_list_columns: NameSet,
     /// Which icon family the UI renders (default `Phosphor`). Missing keys fill
     /// from the container `#[serde(default)]` -> `TomlSettings::default()`.
     pub icon_set: IconSet,
@@ -182,7 +204,7 @@ pub struct TomlSettings {
     pub player_bar_over_cover: bool,
     /// What Over the Cover draws over the cover (default Card).
     pub player_bar_over_cover_style: OverCoverStyle,
-    /// What the Over the Cover card is drawn on (default Tinted).
+    /// What the Now Playing card is drawn on (absent: Tinted).
     pub player_bar_card_surface: CoverCardSurface,
     /// Where the Over the Cover card sits on its cover (default Bottom).
     pub player_bar_card_position: CoverCardPosition,
@@ -202,6 +224,8 @@ pub struct TomlSettings {
     pub lock_pane_sizes: bool,
     /// Whether the top bar and a list's Compact toolbar share one line.
     pub nav_one_strip: bool,
+    /// Whether that line shows one view button with a menu in place of the tabs.
+    pub nav_view_button: bool,
     /// Whether the app menu button sits at the navigation's end.
     pub nav_menu_at_end: bool,
     pub horizontal_volume: bool,
@@ -223,7 +247,7 @@ pub struct TomlSettings {
     pub mini_player_show_artwork: bool,
     /// Seek bar look for every strip mode except MiniPlayer (default Classic).
     pub seekbar_style: SeekbarStyle,
-    /// The player bar's shape.
+    /// Which player bar is drawn while the player is a bar.
     pub player_bar_style: PlayerBarStyle,
     /// Seek bar look in MiniPlayer mode (default Capsule).
     pub mini_player_seekbar_style: SeekbarStyle,
@@ -317,6 +341,10 @@ pub struct TomlSettings {
     /// Whether Autoplay appends songs like the last ones played when the
     /// queue runs low. Default false.
     pub autoplay_enabled: bool,
+    /// The highest rating Autoplay and Instant Mix leave out of the songs
+    /// they pick themselves: "one_star" (the default), "two_stars" or
+    /// "three_stars". Unrated songs always stay in.
+    pub skip_low_rated: SkipLowRated,
     /// What queue songs stream as: "original" (the default), "opus" or "mp3".
     pub stream_format: StreamFormat,
     /// The bitrate cap, in kbps, a transcoded stream is asked for (64, 96,
@@ -474,6 +502,14 @@ fn round_f32_array<S: Serializer, const N: usize>(arr: &[f32; N], s: S) -> Resul
     seq.end()
 }
 
+/// What each key means when a `[settings]` table leaves it out, and what a save
+/// therefore leaves out. **These values never change once released**: a file
+/// says nothing about a setting its user never touched, so another value here
+/// would change the window of everyone who already uses nokkvi. What a NEW
+/// install starts with is `PersistedPlayerSettings::default()`; where the two
+/// differ, its first save writes the key out, which any older or newer nokkvi
+/// then reads as it stands. `testdata/absent_settings.toml` holds the frozen
+/// copy (`an_absent_key_never_changes_its_meaning`).
 impl Default for TomlSettings {
     fn default() -> Self {
         Self {
@@ -528,6 +564,17 @@ impl Default for TomlSettings {
             dynamic_accent: false,
             dynamic_visualizer: false,
             scrollbar_visibility: ScrollbarVisibility::default(),
+            queue_layout: QueueLayout::default(),
+            list_row_height: ListRowHeight::default(),
+            list_spacing: ListSpacing::default(),
+            library_lists: NameSet::default(),
+            queue_list_columns: QueueListColumns::default(),
+            songs_list_columns: SongsListColumn::starting(),
+            albums_list_columns: AlbumsListColumn::starting(),
+            artists_list_columns: ArtistsListColumn::starting(),
+            genres_list_columns: GenresListColumn::starting(),
+            playlists_list_columns: PlaylistsListColumn::starting(),
+            similar_list_columns: SimilarListColumn::starting(),
             icon_set: IconSet::default(),
             font_size_px: FONT_SIZE_PX_DEFAULT,
             font_weight: FontWeight::default(),
@@ -540,6 +587,7 @@ impl Default for TomlSettings {
             player_bar_over_cover_style: OverCoverStyle::default(),
             player_bar_card_surface: CoverCardSurface::default(),
             player_bar_card_position: CoverCardPosition::default(),
+            player_bar_style: PlayerBarStyle::default(),
             player_bar_over_cover_auto_hide: true,
             number_keys_follow_tab_order: false,
             pane_layout: String::new(),
@@ -547,6 +595,7 @@ impl Default for TomlSettings {
             layout_rules: Vec::new(),
             lock_pane_sizes: false,
             nav_one_strip: true,
+            nav_view_button: false,
             nav_menu_at_end: false,
             horizontal_volume: false,
             autohide_toolbar: false,
@@ -558,7 +607,6 @@ impl Default for TomlSettings {
             mini_player_show_modes: true,
             mini_player_show_artwork: true,
             seekbar_style: SeekbarStyle::default(),
-            player_bar_style: PlayerBarStyle::default(),
             mini_player_seekbar_style: SeekbarStyle::MINI_PLAYER_DEFAULT,
             font_family: String::new(),
             strip_show_title: true,
@@ -596,6 +644,7 @@ impl Default for TomlSettings {
             crossfade_bar_snap: false,
             rewind_on_previous: false,
             autoplay_enabled: false,
+            skip_low_rated: SkipLowRated::OneStar,
             stream_format: StreamFormat::Original,
             stream_max_bitrate: StreamMaxBitrate::Kbps128,
             volume_normalization: VolumeNormalizationMode::default(),
@@ -657,7 +706,7 @@ impl TomlSettings {
     /// prevent the whole-section replace in `write_section` from stomping
     /// the targeted writer's prior value, this entry point reads the
     /// current on-disk value and threads it through. Tests use
-    /// [`from_player_settings_with_existing`] to pin the merge in isolation.
+    /// [`Self::from_player_settings_with_existing`] to pin the merge in isolation.
     pub fn from_player_settings(ps: &crate::types::player_settings::LivePlayerSettings) -> Self {
         let existing = crate::services::toml_settings_io::read_toml_settings()
             .ok()
@@ -669,7 +718,7 @@ impl TomlSettings {
         )
     }
 
-    /// Same as [`from_player_settings`], but accepts an `existing_light_mode`
+    /// Same as [`Self::from_player_settings`], but accepts an `existing_light_mode`
     /// override that the production caller is expected to source from the
     /// on-disk `[settings]` table. Tests pass a known value directly so they
     /// can assert the merge behavior without needing a writable `config.toml`
@@ -894,26 +943,104 @@ mod tests {
         assert!(parsed.view_columns.songs_show_genre);
     }
 
+    /// The frozen copy of what a key left out of `[settings]` means. A new
+    /// setting adds its line here; a line already here stays as it is, and a
+    /// different start for new installs goes into the schema row
+    /// (`PersistedPlayerSettings::default()`) alone.
     #[test]
-    fn toml_view_column_defaults_preserve_today_behavior() {
-        let s = TomlSettings::default();
-        // Albums: stars + plays opt-in (today only show on their sort modes).
-        assert!(!s.view_columns.albums_show_stars);
-        assert!(s.view_columns.albums_show_songcount);
-        assert!(!s.view_columns.albums_show_plays);
-        assert!(s.view_columns.albums_show_love);
-        // Songs: same opt-in pattern.
-        assert!(!s.view_columns.songs_show_stars);
-        assert!(s.view_columns.songs_show_album);
-        assert!(s.view_columns.songs_show_duration);
-        assert!(!s.view_columns.songs_show_plays);
-        assert!(s.view_columns.songs_show_love);
-        // Artists: everything on (today's permanent layout).
-        assert!(s.view_columns.artists_show_stars);
-        assert!(s.view_columns.artists_show_albumcount);
-        assert!(s.view_columns.artists_show_songcount);
-        assert!(s.view_columns.artists_show_plays);
-        assert!(s.view_columns.artists_show_love);
+    fn an_absent_key_never_changes_its_meaning() {
+        let frozen: toml::Table =
+            toml::from_str(include_str!("../services/testdata/absent_settings.toml"))
+                .expect("the frozen copy");
+        let now = toml::Value::try_from(TomlSettings::default()).expect("serialize");
+        let now = now.as_table().expect("a table");
+        for (key, value) in now {
+            assert_eq!(frozen.get(key), Some(value), "{key}");
+        }
+        let gone: Vec<_> = frozen
+            .keys()
+            .filter(|key| !now.contains_key(*key))
+            .collect();
+        assert!(gone.is_empty(), "no longer settings: {gone:?}");
+    }
+
+    /// A store with a key missing reads it the same way, whichever it is: the
+    /// redb copy of an older nokkvi lacks the settings added since.
+    #[test]
+    fn redb_reads_a_missing_key_as_config_toml_does() {
+        let redb: crate::types::settings::PersistedPlayerSettings =
+            serde_json::from_str("{}").expect("an empty store");
+        let redb = serde_json::to_value(redb).expect("serialize");
+        let file = serde_json::to_value(TomlSettings::default()).expect("serialize");
+        for key in NEW_INSTALL_KEYS {
+            assert_eq!(redb.get(key), file.get(key), "{key}");
+        }
+    }
+
+    const NEW_INSTALL_KEYS: [&str; 26] = [
+        "rounded_mode",
+        "nav_view_button",
+        "nav_display_mode",
+        "dynamic_accent",
+        "dynamic_visualizer",
+        "queue_layout",
+        "library_lists",
+        "list_row_height",
+        "list_spacing",
+        "songs_list_columns",
+        "albums_list_columns",
+        "artists_list_columns",
+        "genres_list_columns",
+        "queue_show_index",
+        "queue_show_album",
+        "albums_show_index",
+        "artists_show_index",
+        "songs_show_index",
+        "genres_show_index",
+        "playlists_show_index",
+        "similar_show_index",
+        "artists_show_stars",
+        "artists_show_songcount",
+        "artists_show_plays",
+        "albums_show_songcount",
+        "songs_show_album",
+    ];
+
+    /// Only those keys differ, so a new install's file spells out its look and
+    /// stays sparse for the rest.
+    #[test]
+    fn a_new_install_differs_from_an_empty_file_only_in_its_look() {
+        let shipped = crate::services::settings_tables::shipped_live_settings();
+        let shipped =
+            serde_json::to_value(TomlSettings::from_player_settings(&shipped)).expect("serialize");
+        let absent = serde_json::to_value(TomlSettings::default()).expect("serialize");
+        let mut differs: Vec<_> = absent
+            .as_object()
+            .expect("an object")
+            .iter()
+            .filter(|(key, value)| shipped.get(key.as_str()) != Some(value))
+            .map(|(key, _)| key.as_str())
+            .collect();
+        differs.sort_unstable();
+        let mut expected = NEW_INSTALL_KEYS;
+        expected.sort_unstable();
+        assert_eq!(differs, expected);
+    }
+
+    /// Every view of a new install is a list of short rows with a little air,
+    /// a view that becomes one later too.
+    #[test]
+    fn a_new_install_shows_every_view_as_a_list() {
+        use crate::types::{library_lists::LibraryList, name_set::Named as _};
+
+        let shipped = crate::services::settings_tables::shipped_live_settings();
+        for &view in LibraryList::ALL {
+            assert!(shipped.library_lists.has(view), "{view:?}");
+        }
+        assert_ne!(shipped.queue_layout, QueueLayout::Slots);
+        assert_eq!(shipped.list_row_height, ListRowHeight::OneLine);
+        assert_eq!(shipped.list_spacing, ListSpacing::Medium);
+        assert_eq!(shipped.slot_row_height, SlotRowHeight::Compact);
     }
 
     #[test]

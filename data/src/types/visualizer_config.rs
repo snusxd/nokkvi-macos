@@ -977,6 +977,18 @@ impl Default for VisualizerConfig {
 }
 
 impl VisualizerConfig {
+    /// What a fresh install starts with, and what Restore Defaults gives.
+    ///
+    /// The removed upstream "shipped bars" look — 24 wide bars, a 3D edge,
+    /// drifting peaks and no bloom (upstream commits da6d859a/46fa84e3/
+    /// ac98ed9a) — is not part of the macOS fork, so this is the macOS
+    /// default unchanged: bloom on, no 3D depth, the classic bar count.
+    /// [`Self::default`] stays what a key missing from `[visualizer]` means,
+    /// and it never changes (`an_absent_key_never_changes_its_meaning`).
+    pub fn shipped() -> Self {
+        Self::default()
+    }
+
     /// Validate and clamp values to valid ranges
     pub fn validate(&mut self) {
         self.noise_reduction = finite_clamp64(self.noise_reduction, 0.0, 1.0);

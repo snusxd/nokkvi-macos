@@ -187,6 +187,9 @@ impl AlbumsPage {
                         (Task::none(), AlbumsAction::None)
                     }
                 }
+                AlbumsMessage::ContextMenuAction(row, LibraryContextEntry::Unfold { .. }) => {
+                    self.update(AlbumsMessage::FocusAndExpand(row), total_items, albums)
+                }
                 AlbumsMessage::ContextMenuAction(clicked_idx, entry) => (
                     Task::none(),
                     self.context_menu_action(clicked_idx, entry, albums),
@@ -215,6 +218,7 @@ impl AlbumsPage {
                 // Routed up to root in `handle_albums` before this match runs.
                 | AlbumsMessage::OpenExternalUrl(_)
                 | AlbumsMessage::SetOpenMenu(_)
+ | AlbumsMessage::List(_)
                 | AlbumsMessage::Roulette
                 | AlbumsMessage::ArtworkColumnDrag(_)
                 | AlbumsMessage::ArtworkColumnVerticalDrag(_)

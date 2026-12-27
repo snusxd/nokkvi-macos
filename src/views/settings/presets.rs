@@ -16,6 +16,8 @@ use tracing::debug;
 /// each theme's parsed [`ThemeFile`] (one read + parse each), sorted by display
 /// name. Safe to call from the UI — falls back to an empty list on errors. The
 /// theme picker needs per-theme colors for its swatch preview.
+///
+/// [`ThemeFile`]: nokkvi_data::types::theme_file::ThemeFile
 pub(crate) fn all_theme_files() -> Vec<(ThemeInfo, nokkvi_data::types::theme_file::ThemeFile)> {
     theme_loader::discover_theme_files().unwrap_or_else(|e| {
         tracing::warn!("Failed to discover themes: {e}");
@@ -26,6 +28,16 @@ pub(crate) fn all_theme_files() -> Vec<(ThemeInfo, nokkvi_data::types::theme_fil
 // ============================================================================
 // Theme Application
 // ============================================================================
+
+#[cfg(test)]
+/// Apply a theme to the active mode (light or dark) in config.toml.
+pub(crate) fn apply_theme(stem: &str) -> Result<()> {
+    if crate::theme::is_light_mode() {
+        apply_light_theme(stem)
+    } else {
+        apply_dark_theme(stem)
+    }
+}
 
 /// Apply a dark theme by writing `dark_theme = "{stem}"` to config.toml.
 pub(crate) fn apply_dark_theme(stem: &str) -> Result<()> {

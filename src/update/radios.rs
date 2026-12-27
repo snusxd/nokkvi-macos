@@ -1,13 +1,58 @@
 //! Radio data loading and component message handlers
 
 use iced::Task;
+use nokkvi_data::types::library_lists::LibraryList;
 use tracing::{debug, error, info};
 
 use crate::{
-    Nokkvi,
+    Nokkvi, View,
     app_message::Message,
+    update::list_target::{ListTarget, RowKeys},
     views::{self, RadiosAction, RadiosMessage},
+    widgets::{
+        SlotListPageState,
+        list_layout::{ListItem, ListShape},
+    },
 };
+
+/// The Radios view's side of the shared list.
+pub(crate) struct RadiosTarget;
+
+impl ListTarget for RadiosTarget {
+    const VIEW: Option<View> = Some(View::Radios);
+    const SEARCHES_HERE: bool = true;
+
+    fn common(app: &Nokkvi) -> Option<&SlotListPageState> {
+        Some(&app.radios_page.common)
+    }
+
+    fn common_mut(app: &mut Nokkvi) -> Option<&mut SlotListPageState> {
+        Some(&mut app.radios_page.common)
+    }
+
+    fn shape(app: &Nokkvi) -> Option<ListShape> {
+        app.list_shape(LibraryList::Radios, false)
+    }
+
+    fn revision(app: &Nokkvi) -> (u64, u64) {
+        (app.library.radio_stations.revision(), 0)
+    }
+
+    fn items(app: &Nokkvi) -> Vec<ListItem<'_>> {
+        let mut keys = RowKeys::default();
+        app.filter_radio_stations()
+            .iter()
+            .map(|station| ListItem {
+                key: keys.of("", &station.id),
+                ..ListItem::default()
+            })
+            .collect()
+    }
+
+    fn on_show(app: &mut Nokkvi) -> Task<Message> {
+        app.prefetch_radio_logo_tasks()
+    }
+}
 
 impl Nokkvi {
     pub(crate) fn handle_load_radio_stations(&self) -> Task<Message> {
@@ -35,6 +80,33 @@ impl Nokkvi {
         )
     }
 
+    /// The row a list's cursor is on, and the station there. `None` in slots
+    /// and before the first load, which start at the top.
+    fn radio_list_place(&self) -> Option<(usize, Option<String>)> {
+        let slots = &self.radios_page.common.slot_list;
+        if slots.list().is_none() || self.library.radio_stations.is_empty() {
+            return None;
+        }
+        let row = slots.cursor();
+        let station = self.filter_radio_stations().get(row).map(|s| s.id.clone());
+        Some((row, station))
+    }
+
+    /// Put a list's cursor back on its station once the stations were loaded
+    /// again, or on its row where that one is gone. Nothing scrolls. The ticks
+    /// go: their numbers name other stations now.
+    fn return_to_radio(&mut self, (row, station): (usize, Option<String>)) {
+        let shown = self.filter_radio_stations();
+        let row = station
+            .and_then(|id| shown.iter().position(|s| s.id == id))
+            .unwrap_or(row)
+            .min(shown.len().saturating_sub(1));
+        drop(shown);
+        let common = &mut self.radios_page.common;
+        common.clear_selection_for_refresh();
+        common.slot_list.renumber_cursor(row);
+    }
+
     pub(crate) fn handle_radio_stations_loaded(
         &mut self,
         result: Result<Vec<nokkvi_data::types::radio_station::RadioStation>, String>,
@@ -42,13 +114,20 @@ impl Nokkvi {
         match result {
             Ok(new_stations) => {
                 info!(" Loaded {} internet radio stations", new_stations.len());
-                self.library.radio_stations = new_stations;
+                let place = self.radio_list_place();
+                self.library.radio_stations = new_stations.into();
                 // Invalidate the sort short-circuit: its `(ascending, len)`
                 // signature can't see that the LIST was replaced, so a reload
                 // with an unchanged count would silently keep the server's
                 // raw order (queue twin: `revalidate_queue_sorted`).
                 self.radios_page.last_sort_signature = None;
-                self.sort_radio_stations();
+                match place {
+                    Some(place) => {
+                        self.order_radio_stations();
+                        self.return_to_radio(place);
+                    }
+                    None => self.sort_radio_stations(),
+                }
                 // Refresh the active radio playback's station SNAPSHOT from
                 // the fresh list. It was cloned at play time, so its coverArt
                 // token goes stale the moment an upload/reset lands — and
@@ -99,6 +178,9 @@ impl Nokkvi {
     pub(crate) fn handle_radios(&mut self, msg: views::RadiosMessage) -> Task<Message> {
         if let Some(task) = crate::update::dispatch_view_chrome(self, &msg, crate::View::Radios) {
             return task;
+        }
+        if let views::RadiosMessage::List(pick) = msg {
+            return self.handle_list_menu(pick);
         }
 
         // Inline the filter call to decouple borrows.

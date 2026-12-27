@@ -93,6 +93,15 @@ pub(crate) const fn has_picker(library_count: usize) -> bool {
     library_count > 1
 }
 
+/// The width the top bar's trigger draws at on a server with a picker, its
+/// icon alone taking `neutral`.
+pub(crate) fn bar_trigger_width(library_count: usize, active_count: usize, neutral: f32) -> f32 {
+    match RenderMode::of(active_count, library_count) {
+        RenderMode::Neutral => neutral,
+        RenderMode::Filtered { .. } => FILTERED_CHASSIS_WIDTH,
+    }
+}
+
 /// Build the library-filter nav-bar trigger.
 ///
 /// Returns `Space::new()` when `library_count <= 1` (suppressed state);
@@ -262,9 +271,11 @@ impl<Message> LibraryCell<Message> {
     }
 }
 
-/// What the filter reaches, for the toolbar's tooltip: beside "34 songs" the
-/// trigger would otherwise read as a filter on the list under it.
-const TOOLBAR_TOOLTIP: &str = "Libraries shown in Albums, Artists, Songs, Genres and Harbour";
+/// What the filter reaches, the trigger's tooltip wherever it is drawn: beside
+/// "34 songs" on a toolbar it would otherwise read as a filter on the list
+/// under it, and on a bar its books are an icon alone.
+pub(crate) const LIBRARY_TOOLTIP: &str =
+    "Libraries shown in Albums, Artists, Songs, Genres and Harbour";
 
 /// The trigger at a toolbar's right end.
 pub(crate) fn toolbar_library_trigger<'a, Message>(
@@ -295,7 +306,7 @@ where
     // would cover the toolbar itself.
     super::menu_chrome::menu_tooltip(
         trigger.boxed(),
-        TOOLBAR_TOOLTIP,
+        LIBRARY_TOOLTIP,
         iced::widget::tooltip::Position::Bottom,
         picker.open,
     )

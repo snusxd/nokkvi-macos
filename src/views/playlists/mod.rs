@@ -5,6 +5,7 @@
 //!
 //! Module layout:
 //! - `mod.rs`: types (Page, Message, Action, ViewData, PlaylistContextEntry), trait impls
+//! - `list.rs`: the rows while the view is a list
 //! - `update.rs`: `impl PlaylistsPage { fn update }`
 //! - `view.rs`: `impl PlaylistsPage { fn view, fn render_playlist_row, fn render_track_row }`,
 //!   plus the column-visibility helpers and the playlist context-menu rendering.
@@ -14,15 +15,20 @@ use std::collections::HashMap;
 use iced::widget::image;
 use nokkvi_data::{
     backend::{playlists::PlaylistUIViewData, songs::SongUIViewData},
-    types::ItemKind,
+    types::{
+        ItemKind,
+        list_columns::{LibraryListColumn as _, PlaylistsListColumn},
+        name_set::NameSet,
+    },
 };
 
-use super::expansion::ExpansionState;
+use super::{expansion::ExpansionState, list_menu::ListMenuMessage};
 use crate::{
     app_message::Message,
     widgets::{SlotListPageState, view_header::SortMode},
 };
 
+mod list;
 mod update;
 pub(crate) mod view;
 
@@ -33,6 +39,8 @@ pub struct PlaylistsPage {
     pub expansion: ExpansionState<SongUIViewData>,
     /// Per-column visibility toggles surfaced via the columns-cog dropdown.
     pub column_visibility: PlaylistsColumnVisibility,
+    /// The columns of the view drawn as a list, which are its own.
+    pub list_columns: NameSet,
     /// Whether the server stars and rates playlists
     /// (`ServerCaps::playlist_annotations`, Navidrome 0.64+), set when the
     /// server version lands. Off, the page offers no heart, no stars, and
@@ -49,7 +57,7 @@ pub struct PlaylistsPage {
 super::define_view_columns! {
     PlaylistsColumn => PlaylistsColumnVisibility {
         Select("Select"): select = false => set_playlists_show_select @ playlists_show_select,
-        Index("Index"): index = true => set_playlists_show_index @ playlists_show_index,
+        Index("Index"): index = false => set_playlists_show_index @ playlists_show_index,
         Thumbnail("Thumbnail"): thumbnail = true => set_playlists_show_thumbnail @ playlists_show_thumbnail,
         Stars("Stars"): stars = false => set_playlists_show_stars @ playlists_show_stars,
         SongCount("Song count"): songcount = false => set_playlists_show_songcount @ playlists_show_songcount,
@@ -79,6 +87,11 @@ pub struct PlaylistsToolbarData<'a> {
 
 /// View data passed from root (read-only, borrows from app state to avoid allocations)
 pub struct PlaylistsViewData<'a> {
+    /// The columns its rows show now as a list, `None` while the view is in
+    /// slots (`Nokkvi::list_ticks`).
+    pub(crate) columns: Option<super::library_row::RowTicks>,
+    /// Those of an open playlist's songs there (`Nokkvi::child_song_ticks`).
+    pub(crate) song_columns: super::library_row::RowTicks,
     pub playlists: &'a [PlaylistUIViewData],
     pub playlist_artwork: &'a HashMap<String, image::Handle>,
     pub playlist_collage_artwork: &'a HashMap<String, Vec<image::Handle>>,
@@ -155,7 +168,7 @@ pub enum PlaylistsMessage {
     SlotList(crate::widgets::SlotListPageMessage),
 
     // Mouse click on star/heart (item_index, value)
-    ClickSetRating(usize, usize), // (item_index, rating 1-5), playlist rows
+    ClickSetRating(usize, usize), // (item_index, rating 1-5)
     ClickToggleStar(usize),       // item_index
 
     // Context menu (shared library entries for child tracks)
@@ -198,6 +211,9 @@ pub enum PlaylistsMessage {
     NavigateAndFilter(crate::View, nokkvi_data::types::filter::LibraryFilter), // Navigate to target view and filter
     /// Navigate to Artists and auto-expand the artist with this id (no filter set).
     NavigateAndExpandArtist(String),
+    /// The same for the album with this id and the genre with this name.
+    NavigateAndExpandAlbum(String),
+    NavigateAndExpandGenre(String),
 
     /// Context-menu open/close request — bubbled to root
     /// `Message::SetOpenMenu`. Intercepted in `handle_playlists` before the
@@ -221,6 +237,9 @@ pub enum PlaylistsMessage {
     NewPlaylistInEditor,
     /// Toggle a playlists column's visibility.
     ToggleColumnVisible(PlaylistsColumn),
+    /// The layout button, or a pick in the list's menu: run at the root
+    /// (`Nokkvi::handle_list_menu`), the page never sees it.
+    List(ListMenuMessage<PlaylistsListColumn>),
 }
 
 /// Actions that bubble up to root for global state mutation
@@ -240,7 +259,7 @@ pub enum PlaylistsAction {
     PlayPlaylistFromTrack(String, usize, bool), // (playlist_id, track_index, force_shuffle)
     LoadArtwork(String),    // playlist_id - load artwork for centered playlist on slot list scroll
     ToggleStar(String, ItemKind, bool), // (item_id, kind, starred)
-    /// Set an absolute rating on a playlist row (item_id, kind, rating).
+    /// Set an absolute rating on a playlist or a track (item_id, kind, rating).
     SetRating(String, ItemKind, usize),
     DeletePlaylist(String),                     // playlist_id
     RenamePlaylist(String),                     // playlist_id — triggers rename flow
@@ -293,6 +312,7 @@ impl Default for PlaylistsPage {
             ),
             expansion: ExpansionState::default(),
             column_visibility: PlaylistsColumnVisibility::default(),
+            list_columns: PlaylistsListColumn::starting(),
             annotations: false,
         }
     }

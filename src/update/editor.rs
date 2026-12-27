@@ -7,22 +7,81 @@
 //! metadata edits update the edit state; Save persists the buffer and exit
 //! tears the session down — none of which touch the live queue.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use iced::Task;
 use nokkvi_data::{
     backend::queue::QueueSongUIViewData,
-    types::song::SongCover,
+    types::{library_lists::LibraryList, song::SongCover},
     utils::{dedupe::duplicate_entry_ids, reorder::move_block_before},
 };
 
-use super::components::{ArtworkGate, duplicates_removed_text, queue_row_artwork_tasks};
+use super::{
+    components::{ArtworkGate, duplicates_removed_text, queue_row_artwork_tasks},
+    list_target::{ListTarget, RowKeys},
+};
 use crate::{
-    Nokkvi,
+    Nokkvi, View,
     app_message::{EditorMessage, Message},
     views::queue::QueueContextEntry,
-    widgets::drag_column::DragEvent,
+    widgets::{
+        SlotListPageMessage, SlotListPageState,
+        drag_column::DragEvent,
+        list_layout::{ListItem, ListShape},
+    },
 };
+
+/// The playlist editor's side of the shared list: the songs of a playlist
+/// edited by hand. A smart playlist's rules preview is not one.
+pub(crate) struct EditorTarget;
+
+impl ListTarget for EditorTarget {
+    const VIEW: Option<View> = Some(View::PlaylistEditor);
+
+    fn common(app: &Nokkvi) -> Option<&SlotListPageState> {
+        let editor = app.playlist_editor.as_ref()?;
+        editor.rules_session().is_none().then_some(&editor.common)
+    }
+
+    fn common_mut(app: &mut Nokkvi) -> Option<&mut SlotListPageState> {
+        let editor = app.playlist_editor.as_mut()?;
+        editor
+            .rules_session()
+            .is_none()
+            .then_some(&mut editor.common)
+    }
+
+    /// As the Queue's List: its albums stand under no headers.
+    fn shape(app: &Nokkvi) -> Option<ListShape> {
+        app.list_shape(LibraryList::PlaylistEditor, false)
+    }
+
+    fn revision(app: &Nokkvi) -> (u64, u64) {
+        let editor = app.playlist_editor.as_ref();
+        (editor.map_or(0, |editor| editor.songs.revision()), 0)
+    }
+
+    fn items(app: &Nokkvi) -> Vec<ListItem<'_>> {
+        // By the song: a reload gives the rows other `entry_id`s.
+        let mut keys = RowKeys::default();
+        app.playlist_editor
+            .iter()
+            .flat_map(|editor| &editor.songs)
+            .map(|song| ListItem {
+                key: keys.of("", &song.id),
+                album_id: &song.album_id,
+                disc: song.disc,
+                seconds: song.duration_seconds,
+                plays: song.play_count.unwrap_or(0),
+                ..ListItem::default()
+            })
+            .collect()
+    }
+
+    fn on_show(app: &mut Nokkvi) -> Task<Message> {
+        app.editor_artwork_prefetch_tasks()
+    }
+}
 
 impl Nokkvi {
     /// The `(id, name)` of the editor's playlist when it has a real server row
@@ -55,6 +114,13 @@ impl Nokkvi {
                 self.handle_editor_songs_inserted(rows, at)
             }
             EditorMessage::SlotList(m) => self.handle_editor_slot_list(m),
+            // Typing in the edit bar, or in the browsing panel's search.
+            EditorMessage::StepKey { field: Some(_), .. } => Task::none(),
+            EditorMessage::StepKey { down, field: None } => self.handle_editor_slot_list(if down {
+                SlotListPageMessage::NavigateDown
+            } else {
+                SlotListPageMessage::NavigateUp
+            }),
             EditorMessage::NameChanged(name) => {
                 if let Some(editor) = self.playlist_editor.as_mut() {
                     editor.edit.set_name(name);
@@ -193,7 +259,9 @@ impl Nokkvi {
                         editor.drag_source = (!ids.is_empty()).then_some(ids);
                     } else {
                         // Single drag: highlight only this row and capture its
-                        // identity.
+                        // identity. Ticks elsewhere go, or the drop would
+                        // leave them on other songs.
+                        editor.common.clear_multi_selection();
                         editor.common.slot_list.set_selected(item_index, total);
                         editor.drag_source = editor.songs.get(item_index).map(|s| vec![s.entry_id]);
                     }
@@ -257,22 +325,27 @@ impl Nokkvi {
                             .filter(|(_, s)| picked.contains(&s.entry_id))
                             .map(|(i, _)| i)
                             .collect();
-                        editor.common.clear_multi_selection();
                         move_block_before(&mut editor.songs, &indices, to);
+                        // They stay ticked where they land, as the queue's do.
+                        let start = nokkvi_data::utils::reorder::block_start(&indices, to);
+                        let block = start..start + indices.len();
+                        editor.common.select_dropped_rows(block.collect(), total);
                     }
                     // Single-row drag: resolve the source by identity.
                     Some(ids) => {
                         if let Some(&eid) = ids.first()
                             && let Some(f) = editor.songs.iter().position(|s| s.entry_id == eid)
-                            && f != to
                         {
                             let item = editor.songs.remove(f);
+                            // In its own place for a drop there (`f == to`).
                             let insert_at = if f < to { to - 1 } else { to };
                             editor.songs.insert(insert_at, item);
                             // Keep the highlight on the moved row at its new
-                            // position (mirrors the queue's `set_selected`).
+                            // position, and show it (as the queue's).
                             let new_total = editor.songs.len();
-                            editor.common.slot_list.set_selected(insert_at, new_total);
+                            let slot_list = &mut editor.common.slot_list;
+                            slot_list.set_selected(insert_at, new_total);
+                            slot_list.show_dropped(insert_at..insert_at + 1);
                         }
                     }
                     None => {}
@@ -282,6 +355,35 @@ impl Nokkvi {
                 self.editor_artwork_prefetch_tasks()
             }
         }
+    }
+
+    /// Ctrl+D in the editor: its ticked songs, else the highlighted one, as
+    /// the queue's (`queue_removal_row`). Staged like every other edit. A list
+    /// scrolled away from the highlighted song shows it first, and the next
+    /// press removes it. The songs of a rules session are a preview, with none
+    /// to take.
+    pub(crate) fn handle_editor_remove_focused(&mut self) -> Task<Message> {
+        let shown = self.filter_editor_songs().len();
+        let Some(editor) = self.playlist_editor.as_ref() else {
+            return Task::none();
+        };
+        if editor.rules_session().is_some() {
+            self.toast_info("This playlist's songs come from its rules");
+            return Task::none();
+        }
+        let row = editor
+            .common
+            .activation_batch()
+            .and_then(|batch| batch.first().copied())
+            .or_else(|| editor.common.get_center_item_index(shown));
+        let Some(row) = row else {
+            self.toast_warn("No song selected");
+            return Task::none();
+        };
+        if self.shows_before_removing::<EditorTarget>(row, shown) {
+            return Task::none();
+        }
+        self.handle_editor_remove_at(row)
     }
 
     /// Remove from the editor buffer at a slot index (multi-selection aware).
@@ -303,7 +405,7 @@ impl Nokkvi {
         // BEFORE the mutable borrow — under an active search the index is
         // relative to the filtered view, so map through it (invariant #1).
         // `entry_id` lookup makes removal duplicate-aware and drift-immune.
-        let target_entry_ids: Vec<u64> = {
+        let (gone, shown, target_entry_ids): (BTreeSet<usize>, usize, Vec<u64>) = {
             let filtered = self.filter_editor_songs();
             let Some(editor) = self.playlist_editor.as_ref() else {
                 return Task::none();
@@ -324,10 +426,12 @@ impl Nokkvi {
                 } else {
                     vec![idx]
                 };
-            target_indices
-                .iter()
-                .filter_map(|&i| filtered.get(i).map(|s| s.entry_id))
-                .collect()
+            let gone: BTreeSet<usize> = target_indices
+                .into_iter()
+                .filter(|&row| row < filtered.len())
+                .collect();
+            let entries = gone.iter().map(|&row| filtered[row].entry_id).collect();
+            (gone, filtered.len(), entries)
         };
 
         let Some(editor) = self.playlist_editor.as_mut() else {
@@ -340,9 +444,8 @@ impl Nokkvi {
 
         let id_set: HashSet<u64> = target_entry_ids.into_iter().collect();
         editor.songs.retain(|s| !id_set.contains(&s.entry_id));
-        // Nothing may dangle past the shrunk buffer (mirrors
-        // `handle_queue_loaded`'s selected-offset/viewport cleanup).
-        editor.settle_slot_list_after_shrink();
+        // Nothing may dangle past the rows still shown.
+        editor.common.settle_after_removal(&gone, shown);
         // Rows below slide into view and a new row may sit at the centre.
         self.editor_artwork_prefetch_tasks()
     }
@@ -371,10 +474,15 @@ impl Nokkvi {
             .into_iter()
             .collect();
             if !dropped.is_empty() {
+                let rows = editor.songs.iter().enumerate();
+                let gone = rows
+                    .filter(|(_, song)| dropped.contains(&song.entry_id))
+                    .map(|(row, _)| row)
+                    .collect();
                 editor.songs.retain(|s| !dropped.contains(&s.entry_id));
                 // A picked row may be gone; a later drop must not replay it.
                 editor.clear_drag();
-                editor.settle_slot_list_after_shrink();
+                editor.settle_slot_list_after_shrink(&gone);
             }
             dropped.len()
         };
@@ -458,6 +566,18 @@ impl Nokkvi {
             return Task::none();
         };
         let total = editor.songs.len();
+        // Ticked rows move together, as the queue's do.
+        if let Some(rows) = editor.common.activation_batch() {
+            use nokkvi_data::utils::reorder::{block_start, step_block_target};
+
+            if let Some(target) = step_block_target(total, &rows, up, |row| row..row + 1) {
+                move_block_before(&mut editor.songs, &rows, target);
+                let start = block_start(&rows, target);
+                editor.common.select_moved_block(&rows, start, up, total);
+                self.sfx_engine.play(nokkvi_data::audio::SfxType::Tab);
+            }
+            return Task::none();
+        }
         let Some(center_idx) = editor.common.get_center_item_index(total) else {
             return Task::none();
         };
@@ -483,7 +603,7 @@ impl Nokkvi {
         // The highlight follows the moved row. The one-row selection a click
         // left names another row after the reorder, so it goes.
         editor.common.slot_list.clear_multi_selection();
-        editor.common.slot_list.set_offset(insert_at, total);
+        editor.common.slot_list.step_offset(insert_at, total);
 
         self.sfx_engine.play(nokkvi_data::audio::SfxType::Tab);
         Task::none()
@@ -499,8 +619,12 @@ impl Nokkvi {
         // for the centered row. ScrollSeek keeps it: the editor arms no
         // seek-settled timer, so this pass loads a dragged-to viewport's art.
         let hover_or_reveal = msg.is_hover_or_reveal();
+        if let Some(task) = self.scroll_list::<EditorTarget>(&msg) {
+            return task;
+        }
+        // The rows are the matches while a search is on.
+        let total = self.filter_editor_songs().len();
         if let Some(editor) = self.playlist_editor.as_mut() {
-            let total = editor.songs.len();
             // The editor has no sort/play side effects to act on — the returned
             // action is intentionally discarded (search/sort/activate variants
             // are not surfaced by the editor's row vocabulary).
@@ -615,7 +739,8 @@ impl Nokkvi {
         rows: Vec<QueueSongUIViewData>,
     ) -> Task<Message> {
         if let Some(editor) = self.playlist_editor.as_mut() {
-            editor.songs = rows;
+            let cursor = editor.cursor_after_reload(&rows);
+            editor.songs = rows.into();
             // The resolve succeeded — mark Loaded so save + track mutations are
             // allowed (the buffer now reflects the server playlist). The
             // create-and-edit-empty flow resolves to an empty Ok(vec) → Loaded,
@@ -627,7 +752,11 @@ impl Nokkvi {
             editor.edit.update_snapshot(loaded_ids);
             // Drop any stale multi-selection — the loaded rows may not line up
             // with whatever was selected in a prior session.
-            editor.common.slot_list.clear_multi_selection();
+            let slot_list = &mut editor.common.slot_list;
+            slot_list.clear_multi_selection();
+            if let Some(row) = cursor {
+                slot_list.renumber_cursor(row);
+            }
         }
         // Prefetch mini artwork for the freshly-loaded buffer so the rows show
         // their covers instead of blank gray placeholders. The editor never
@@ -706,6 +835,8 @@ impl Nokkvi {
             .max()
             .map_or(0, |m| m + 1);
         let insert_at = insert_at.min(editor.songs.len());
+        let cursor = editor.common.get_center_item_index(editor.songs.len());
+        let added = rows.len();
         for (offset, mut row) in rows.into_iter().enumerate() {
             row.entry_id = base_id + offset as u64;
             editor.songs.insert(insert_at + offset, row);
@@ -713,6 +844,14 @@ impl Nokkvi {
 
         // Drop any stale selection so it does not point at shifted rows.
         editor.common.clear_selection_for_refresh();
+        // A list's cursor stays on its song, and the songs that landed show.
+        let slot_list = &mut editor.common.slot_list;
+        if slot_list.list().is_some()
+            && let Some(row) = cursor
+        {
+            slot_list.renumber_cursor(if row < insert_at { row } else { row + added });
+        }
+        slot_list.show_dropped(insert_at..insert_at + added);
         // Fetch art for the newly dropped rows.
         self.editor_artwork_prefetch_tasks()
     }

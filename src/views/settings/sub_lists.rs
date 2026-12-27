@@ -10,8 +10,7 @@ use iced::{
 };
 
 use super::{
-    BREADCRUMB_HEIGHT, SETTINGS_CHROME_HEIGHT, SettingsAction, SettingsMessage, SettingsPage,
-    normalize_hex,
+    BREADCRUMB_HEIGHT, SettingsAction, SettingsMessage, SettingsPage, normalize_hex,
     rendering::{SlotRenderContext, render_color_slot, transparent_button_style},
 };
 use crate::{
@@ -389,23 +388,25 @@ impl SettingsPage {
             }
             SettingsMessage::EditLeft
             | SettingsMessage::EditRight
-            | SettingsMessage::EditSetValue(_)
-            | SettingsMessage::EditSetFraction(_)
+            | SettingsMessage::EditSetValue(..)
+            | SettingsMessage::SliderDrag(_)
             | SettingsMessage::ResetToDefault
             | SettingsMessage::HotkeyCaptured(..)
             | SettingsMessage::SubListSearchChanged(_)
             | SettingsMessage::SearchChanged(_)
             | SettingsMessage::ToggleSearch
-            | SettingsMessage::ToggleSetToggle(_)
+            | SettingsMessage::ToggleSetToggle(..)
             | SettingsMessage::SidebarUp
             | SettingsMessage::SidebarDown
             | SettingsMessage::SidebarSetOffset(_, _)
             | SettingsMessage::SidebarClickItem(_)
             | SettingsMessage::JumpToSection(_)
-            | SettingsMessage::SlotListScrollUp
+| SettingsMessage::SlotListScrollUp
             | SettingsMessage::SlotListScrollDown
             | SettingsMessage::SlotListScrollSeek(_)
-            // Only the theme picker emits the scroll messages above.
+            | SettingsMessage::NumberBoxClicked(_)
+            | SettingsMessage::NumberBoxKey(_)
+            | SettingsMessage::NumberBoxSave
             // Handled in `SettingsPage::update` before any sub-list sees it.
             | SettingsMessage::Leave => SettingsAction::None,
         }
@@ -460,24 +461,26 @@ impl SettingsPage {
             // Not applicable in font sub-list:
             SettingsMessage::EditLeft
             | SettingsMessage::EditRight
-            | SettingsMessage::EditSetValue(_)
-            | SettingsMessage::EditSetFraction(_)
+            | SettingsMessage::EditSetValue(..)
+            | SettingsMessage::SliderDrag(_)
             | SettingsMessage::ResetToDefault
             | SettingsMessage::HexInputChanged(_)
             | SettingsMessage::HexInputSubmit
             | SettingsMessage::HotkeyCaptured(..)
             | SettingsMessage::SearchChanged(_)
             | SettingsMessage::ToggleSearch
-            | SettingsMessage::ToggleSetToggle(_)
+            | SettingsMessage::ToggleSetToggle(..)
             | SettingsMessage::SidebarUp
             | SettingsMessage::SidebarDown
             | SettingsMessage::SidebarSetOffset(_, _)
             | SettingsMessage::SidebarClickItem(_)
             | SettingsMessage::JumpToSection(_)
-            | SettingsMessage::SlotListScrollUp
+| SettingsMessage::SlotListScrollUp
             | SettingsMessage::SlotListScrollDown
             | SettingsMessage::SlotListScrollSeek(_)
-            // Only the theme picker emits the scroll messages above.
+            | SettingsMessage::NumberBoxClicked(_)
+            | SettingsMessage::NumberBoxKey(_)
+            | SettingsMessage::NumberBoxSave
             // Handled in `SettingsPage::update` before any sub-list sees it.
             | SettingsMessage::Leave => SettingsAction::None,
         }
@@ -557,20 +560,23 @@ impl SettingsPage {
             // Not applicable in theme sub-list:
             SettingsMessage::EditLeft
             | SettingsMessage::EditRight
-            | SettingsMessage::EditSetValue(_)
-            | SettingsMessage::EditSetFraction(_)
+            | SettingsMessage::EditSetValue(..)
+            | SettingsMessage::SliderDrag(_)
             | SettingsMessage::ResetToDefault
             | SettingsMessage::HexInputChanged(_)
             | SettingsMessage::HexInputSubmit
             | SettingsMessage::HotkeyCaptured(..)
             | SettingsMessage::SearchChanged(_)
             | SettingsMessage::ToggleSearch
-            | SettingsMessage::ToggleSetToggle(_)
+            | SettingsMessage::ToggleSetToggle(..)
             | SettingsMessage::SidebarUp
             | SettingsMessage::SidebarDown
             | SettingsMessage::SidebarSetOffset(_, _)
             | SettingsMessage::SidebarClickItem(_)
             | SettingsMessage::JumpToSection(_)
+            | SettingsMessage::NumberBoxClicked(_)
+            | SettingsMessage::NumberBoxKey(_)
+            | SettingsMessage::NumberBoxSave
             // Handled in `SettingsPage::update` before any sub-list sees it.
             | SettingsMessage::Leave => SettingsAction::None,
         }
@@ -580,10 +586,11 @@ impl SettingsPage {
     // Sub-list Rendering
     // ========================================================================
 
-    /// Render the color sub-list (gradient color editing)
+    /// Render the color sub-list (gradient color editing) in a pane
+    /// `pane_height` tall.
     pub(super) fn render_sub_list<'a>(
         sub: &'a SubListState,
-        window_height: f32,
+        pane_height: f32,
         _font: iced::Font,
     ) -> Element<'a, SettingsMessage> {
         if sub.colors.is_empty() {
@@ -599,11 +606,8 @@ impl SettingsPage {
             .boxed();
         }
 
-        let config = slot_list::SlotListConfig::with_dynamic_slots(
-            window_height,
-            SETTINGS_CHROME_HEIGHT + BREADCRUMB_HEIGHT,
-        )
-        .without_cards();
+        let config = slot_list::SlotListConfig::with_dynamic_slots(pane_height, BREADCRUMB_HEIGHT)
+            .without_cards();
         let colors_owned = sub.colors.clone();
         let label = sub.label.clone();
         let label_for_title = label.clone();

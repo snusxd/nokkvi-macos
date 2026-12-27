@@ -54,6 +54,10 @@ struct ScrollbarState {
     is_dragging: bool,
     /// Fraction (0.0–1.0) being dragged to — updated live during drag
     drag_fraction: f32,
+    /// The share of a list on show when its handle was taken while rows were
+    /// still to come ([`ScrollbarOverlay::length_held`]). `None` for a list
+    /// that has them all, the Queue's among them, and for slots.
+    grabbed_ratio: Option<f32>,
 }
 
 /// Transparent overlay scrollbar widget.
@@ -78,6 +82,10 @@ struct ScrollbarOverlay<'a, Message> {
     /// Whether the list actually overflows the viewport. In `always` mode with
     /// no overflow the track is drawn but the handle is omitted.
     has_overflow: bool,
+    /// Whether rows of a list are still to come. They can land under a held
+    /// handle and change the list's length: it is then dragged by the one it
+    /// had when grabbed.
+    is_loading: bool,
     /// Callback mapping a fraction (0.0–1.0) to a Message
     on_seek: Box<dyn Fn(f32) -> Message + 'a>,
 }
@@ -99,7 +107,47 @@ impl<'a, Message> ScrollbarOverlay<'a, Message> {
             track_width,
             always,
             has_overflow,
+            is_loading: false,
             on_seek: Box::new(on_seek),
+        }
+    }
+
+    fn loading(mut self, is_loading: bool) -> Self {
+        self.is_loading = is_loading;
+        self
+    }
+
+    /// The handle is taken, at `fraction` of the way down.
+    fn grab(&self, state: &mut ScrollbarState, fraction: f32) {
+        *state = ScrollbarState {
+            is_dragging: true,
+            drag_fraction: fraction,
+            grabbed_ratio: self.is_loading.then_some(self.viewport_ratio),
+        };
+    }
+
+    /// The share on show the handle is drawn and dragged by.
+    fn ratio(&self, state: &ScrollbarState) -> f32 {
+        (state.grabbed_ratio)
+            .filter(|_| state.is_dragging)
+            .unwrap_or(self.viewport_ratio)
+    }
+
+    /// Where a drag to `fraction` of the list as it was when grabbed is in the
+    /// list as it is: as far down as before, not as large a share of it. Rows
+    /// that land under a held handle then move nothing.
+    fn length_held(&self, state: &ScrollbarState, fraction: f32) -> f32 {
+        let grabbed = state.grabbed_ratio.filter(|ratio| *ratio > 0.0);
+        let Some(grabbed) = grabbed.filter(|_| self.viewport_ratio > 0.0) else {
+            return fraction;
+        };
+        // The room to scroll, in windows.
+        let then = 1.0 / grabbed - 1.0;
+        let now = 1.0 / self.viewport_ratio - 1.0;
+        if now > 0.0 {
+            (fraction * then / now).min(1.0)
+        } else {
+            fraction
         }
     }
 
@@ -123,23 +171,22 @@ impl<'a, Message> ScrollbarOverlay<'a, Message> {
     }
 
     /// Calculate the handle height as a proportion of the track
-    fn handle_height(&self, track_height: f32) -> f32 {
+    fn handle_height(track_height: f32, ratio: f32) -> f32 {
         let max_height = track_height * MAX_HANDLE_RATIO;
-        (track_height * self.viewport_ratio)
+        (track_height * ratio)
             .min(max_height)
             .max(MIN_HANDLE_HEIGHT)
     }
 
     /// Calculate the handle Y position within the track
-    fn handle_y(&self, track: Rectangle, fraction: f32) -> f32 {
-        let handle_h = self.handle_height(track.height);
+    fn handle_y(track: Rectangle, handle_h: f32, fraction: f32) -> f32 {
         let available = track.height - handle_h;
         track.y + fraction * available
     }
 
     /// Convert a cursor Y position to a scroll fraction
-    fn y_to_fraction(&self, cursor_y: f32, track: Rectangle) -> f32 {
-        let handle_h = self.handle_height(track.height);
+    fn y_to_fraction(cursor_y: f32, track: Rectangle, ratio: f32) -> f32 {
+        let handle_h = Self::handle_height(track.height, ratio);
         let available = track.height - handle_h;
 
         if available <= 0.0 {
@@ -205,9 +252,9 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ScrollbarOverlay
             | Event::Touch(touch::Event::FingerPressed { .. }) => {
                 // Only start drag if click is on the track area
                 if let Some(cursor_position) = cursor.position_over(track) {
-                    let new_fraction = self.y_to_fraction(cursor_position.y, track);
-                    state.is_dragging = true;
-                    state.drag_fraction = new_fraction;
+                    let new_fraction =
+                        Self::y_to_fraction(cursor_position.y, track, self.viewport_ratio);
+                    self.grab(state, new_fraction);
                     shell.publish((self.on_seek)(new_fraction));
                     shell.capture_event();
                     shell.request_redraw();
@@ -217,7 +264,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ScrollbarOverlay
             | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. })
                 if state.is_dragging =>
             {
-                shell.publish((self.on_seek)(state.drag_fraction));
+                shell.publish((self.on_seek)(self.length_held(state, state.drag_fraction)));
                 state.is_dragging = false;
             }
             // The transient handle times its fade at draw (`fade_opacity`),
@@ -234,9 +281,9 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ScrollbarOverlay
                 if state.is_dragging
                     && let Some(Point { y, .. }) = cursor.position()
                 {
-                    let new_fraction = self.y_to_fraction(y, track);
+                    let new_fraction = Self::y_to_fraction(y, track, self.ratio(state));
                     state.drag_fraction = new_fraction;
-                    shell.publish((self.on_seek)(new_fraction));
+                    shell.publish((self.on_seek)(self.length_held(state, new_fraction)));
                     shell.capture_event();
                     shell.request_redraw();
                 }
@@ -321,8 +368,8 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ScrollbarOverlay
             self.fraction
         };
 
-        let handle_h = self.handle_height(track.height);
-        let handle_y = self.handle_y(track, fraction);
+        let handle_h = Self::handle_height(track.height, self.ratio(state));
+        let handle_y = Self::handle_y(track, handle_h, fraction);
 
         // --- Handle ---
         let handle_bounds = Rectangle {
@@ -444,7 +491,11 @@ pub(crate) fn wrap_with_scroll_indicator<'a, Message: Clone + 'a>(
     let always = matches!(mode, ScrollbarVisibility::Always);
     // `total_items > 0` is guaranteed by the early-return above, so a bare
     // `>` against the unsigned `slot_count` is sufficient.
-    let has_overflow = total_items > sl.slot_count;
+    let list = sl.list().map(|list| list.viewport());
+    let has_overflow = match list {
+        Some(list) => list.max_scroll() > 0.0,
+        None => total_items > sl.slot_count,
+    };
 
     // Transient mode draws nothing when the list fits the viewport. Always mode
     // keeps the reserved gutter + track even when it fits, so the column doesn't
@@ -453,7 +504,9 @@ pub(crate) fn wrap_with_scroll_indicator<'a, Message: Clone + 'a>(
         return inner;
     }
 
-    let current_fraction = if has_overflow && total_items > 1 {
+    let current_fraction = if let Some(list) = list {
+        list.fraction()
+    } else if has_overflow && total_items > 1 {
         sl.viewport_offset as f32 / (total_items - 1) as f32
     } else {
         0.0
@@ -461,7 +514,9 @@ pub(crate) fn wrap_with_scroll_indicator<'a, Message: Clone + 'a>(
 
     // Visible/total ratio drives the handle height; 1.0 when the list fits so
     // the handle math stays well-defined (the handle isn't drawn in that case).
-    let viewport_ratio = if has_overflow {
+    let viewport_ratio = if let Some(list) = list {
+        list.visible_ratio()
+    } else if has_overflow {
         sl.slot_count as f32 / total_items as f32
     } else {
         1.0
@@ -480,6 +535,7 @@ pub(crate) fn wrap_with_scroll_indicator<'a, Message: Clone + 'a>(
         has_overflow,
         on_seek,
     )
+    .loading(list.is_some_and(|list| list.layout().missing() > 0))
     .boxed();
 
     let overlay = container(scrollbar)
@@ -509,5 +565,51 @@ pub(crate) fn wrap_with_scroll_indicator<'a, Message: Clone + 'a>(
             .width(Length::Fill)
             .height(Length::Fill)
             .boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bar<'a>(ratio: f32, is_loading: bool) -> ScrollbarOverlay<'a, f32> {
+        ScrollbarOverlay::new(0.5, ratio, None, 8.0, true, true, |to| to).loading(is_loading)
+    }
+
+    fn grabbed(bar: &ScrollbarOverlay<'_, f32>) -> ScrollbarState {
+        let mut state = ScrollbarState::default();
+        bar.grab(&mut state, 0.5);
+        state
+    }
+
+    /// Rows that land under a held handle change how long a list is. The
+    /// handle keeps its height, and the same spot stays as far down the list.
+    #[test]
+    fn a_held_list_keeps_the_length_it_was_grabbed_with() {
+        // Grabbed at 100 windows long, 200 now: half way down was row 49.5
+        // windows down, and is still. The last rows may be here by then.
+        let state = grabbed(&bar(0.01, true));
+        for is_loading in [true, false] {
+            let now = bar(1.0 / 200.0, is_loading);
+            assert_eq!(now.ratio(&state), 0.01);
+            assert!((now.length_held(&state, 0.5) * 199.0 - 49.5).abs() < 0.01);
+        }
+        // It got shorter: no further than its end.
+        let short = bar(0.1, true);
+        assert_eq!(short.length_held(&state, 1.0), 1.0);
+        // Nothing landed: a drag is what it was.
+        assert!((bar(0.01, true).length_held(&state, 0.3) - 0.3).abs() < 1e-6);
+        let free = ScrollbarState::default();
+        assert_eq!(bar(0.005, true).ratio(&free), 0.005);
+    }
+
+    /// Slots, and a list with all its rows: the Queue, which grows and shrinks
+    /// under a held handle too, is dragged by the length it has.
+    #[test]
+    fn a_list_with_nothing_to_come_seeks_by_its_length_as_ever() {
+        let state = grabbed(&bar(0.01, false));
+        let now = bar(0.05, false);
+        assert_eq!(now.ratio(&state), 0.05);
+        assert_eq!(now.length_held(&state, 0.3), 0.3);
     }
 }

@@ -42,27 +42,107 @@ use iced::{
 };
 use nokkvi_data::types::{player_settings::SeekbarStyle, waveform::Waveform};
 
-/// A reported position this close to a pending seek's target means the seek
-/// landed.
-const SEEK_SETTLE_SECS: f32 = 1.0;
-/// How long a pending seek is drawn before the bar goes back to the reported
-/// position (a seek the engine refused or clamped).
-const SEEK_HOLD: std::time::Duration = std::time::Duration::from_millis(1500);
+/// What the playhead does between two of the app's updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Motion {
+    /// The music plays: the fill runs on with it.
+    Running,
+    /// Paused, stopped, or about to step to a place not known yet (Seek
+    /// Forward / Backward on its way): the fill rests where it got to.
+    Resting,
+    /// A seek to a known place is out: the fill rests there until the music
+    /// is there too.
+    Seeking,
+}
+
+/// Which play the playhead is in: the queue row, and the lap of it. `row` is
+/// `None` for a station and with nothing loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PlayId {
+    pub row: Option<u64>,
+    pub lap: u32,
+}
+
+/// Where the app says the playhead is (`Nokkvi::playhead`): what every seek
+/// bar draws from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Playhead {
+    /// Seconds from the song's start.
+    pub secs: f32,
+    pub motion: Motion,
+    /// A drag belongs to the row it began in.
+    pub play: PlayId,
+}
+
+/// The fill's own clock: the app hands over whole seconds, and between two of
+/// them the fill moves on by itself.
+#[derive(Debug, Clone, Copy)]
+struct FillClock {
+    /// What the app said last.
+    told: Playhead,
+    /// Where the fill stood at `since`, in seconds.
+    at: f32,
+    since: Instant,
+}
+
+impl FillClock {
+    fn new(told: Playhead, now: Instant) -> Self {
+        Self {
+            told,
+            at: told.secs,
+            since: now,
+        }
+    }
+
+    /// Take in what the app says now. A new second, and a seek's target,
+    /// say where the fill is; a change of motion alone (a pause, a Play, a
+    /// landing on the target) goes on from where it is.
+    fn follow(&mut self, told: Playhead, now: Instant) {
+        if told == self.told {
+            return;
+        }
+        let at = if told.secs != self.told.secs || told.motion == Motion::Seeking {
+            told.secs
+        } else {
+            self.read(now)
+        };
+        *self = Self {
+            told,
+            at,
+            since: now,
+        };
+    }
+
+    /// Where the fill is at `now`, in seconds. A running one waits for the
+    /// app to name the next second before it goes past it: the music can be
+    /// behind this clock (a stream that ran dry, an output still starting up
+    /// after a seek), and the fill would have to step back.
+    fn read(&self, now: Instant) -> f32 {
+        match self.told.motion {
+            Motion::Running => {
+                let run = now.saturating_duration_since(self.since).as_secs_f32();
+                (self.at + run).min(self.told.secs.floor() + 1.0)
+            }
+            Motion::Resting | Motion::Seeking => self.at,
+        }
+    }
+}
 
 /// State for progress bar interaction
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct State {
     is_dragging: bool,
     drag_progress: f32,
-    last_position: f32,
-    last_update: Option<Instant>,
-    /// A seek this bar published and when, held until the playback position
-    /// reaches it: the position still reports the old point for a moment
-    /// after a seek, and drawing it flicked the playhead back and forth.
-    pending_seek: Option<(f32, Instant)>,
-    /// The position already emitted on `ButtonPressed` for a track click, so
-    /// releasing without dragging does not publish a duplicate seek.
-    press_seek_pos: Option<f32>,
+    /// The play the drag is in ([`Self::follow_play`]).
+    drag_play: PlayId,
+    /// Where (in px) the button went down on the track, while the pointer
+    /// has not left that place by more than [`CLICK_SLOP`]: so far it is a
+    /// click, whose press has already sent its seek. `None` once it drags.
+    click_at: Option<f32>,
+    /// The place (`0..=1`) of the seek that the drag's own press sent.
+    /// `None` for a drag of the handle, whose press sends none.
+    pressed_place: Option<f32>,
+    clock: FillClock,
     /// The cursor's position over the track as a `0..=1` fraction, for the
     /// handle-less styles' hover preview. `None` while the cursor is elsewhere.
     hover: Option<f32>,
@@ -72,6 +152,47 @@ pub(crate) struct State {
     /// so the allocation (and its address) can't be reused by the next song's
     /// envelope while the comparison still refers to it.
     waveform_since: Option<(Weak<Waveform>, Instant)>,
+}
+
+impl State {
+    fn new(playhead: Playhead) -> Self {
+        Self {
+            is_dragging: false,
+            drag_progress: 0.0,
+            drag_play: PlayId::default(),
+            click_at: None,
+            pressed_place: None,
+            clock: FillClock::new(playhead, Instant::now()),
+            hover: None,
+            caps: CapWidths::default(),
+            waveform_since: None,
+        }
+    }
+
+    /// End a drag that `play`, what plays now, leaves behind. Returns whether
+    /// it did.
+    ///
+    /// A place in a song is none in the next, so a drag ends, unsent, with
+    /// the row it began in. The next lap of a row is the same song, and a
+    /// drag goes on into it, unless the pointer is still about where it was
+    /// pressed: that is a click, whose own seek is what ended the lap, and
+    /// the release of a shaky hand would end the next one too.
+    fn follow_play(&mut self, play: PlayId, track_width: f32) -> bool {
+        if !self.is_dragging || play == self.drag_play {
+            return false;
+        }
+        let same_row = play.row == self.drag_play.row;
+        let clicked = self
+            .pressed_place
+            .is_some_and(|place| (self.drag_progress - place).abs() * track_width <= SHAKE);
+        self.drag_play = play;
+        if same_row && !clicked {
+            return false;
+        }
+        self.is_dragging = false;
+        self.click_at = None;
+        true
+    }
 }
 
 /// Widths of the left / right times beside the track, keyed by the templates
@@ -124,9 +245,8 @@ impl CapLabel {
 
 /// Seekable progress bar; see the module docs for the five looks.
 pub(crate) struct ProgressBar<'a, Message> {
-    position: f32,
+    playhead: Playhead,
     duration: f32,
-    is_playing: bool,
     on_seek: Box<dyn Fn(f32) -> Message + 'a>,
     width: Length,
     height: f32,
@@ -140,6 +260,8 @@ pub(crate) struct ProgressBar<'a, Message> {
     waveform: Option<Arc<Waveform>>,
     /// See [`Self::unplayed`].
     unplayed: Option<Color>,
+    /// See [`Self::played`].
+    played: Option<Color>,
 }
 
 /// Classic: track thickness within the widget bounds. The bounds may be
@@ -147,6 +269,15 @@ pub(crate) struct ProgressBar<'a, Message> {
 const TRACK_THICKNESS: f32 = 6.0;
 /// Classic: handle size — 14 px square in flat mode, pill in rounded mode.
 const HANDLE_SIZE: f32 = 14.0;
+/// How far (px) the pointer can stray from where it was pressed and still
+/// make a click, not a drag: a hand shakes that much. Well under the
+/// toolkits' usual 8, so a short drag to adjust a place still counts.
+const CLICK_SLOP: f32 = 2.0;
+/// How far (px) from its press a hold can stand and still have been meant as
+/// a click, where the song has started again since. The toolkits' usual drag
+/// distance: a finger strays that much.
+const SHAKE: f32 = 8.0;
+
 /// Line: track thickness at rest, and under the cursor / while dragging.
 const LINE_THICKNESS: f32 = 4.0;
 const LINE_THICKNESS_ACTIVE: f32 = 6.0;
@@ -186,14 +317,13 @@ const HOVER_LIFT: f32 = 0.25;
 const UNPLAYED_HOVER_LIFT: f32 = 0.18;
 
 impl<'a, Message> ProgressBar<'a, Message> {
-    pub(crate) fn new<F>(position: f32, duration: f32, on_seek: F) -> Self
+    pub(crate) fn new<F>(playhead: Playhead, duration: f32, on_seek: F) -> Self
     where
         F: 'a + Fn(f32) -> Message,
     {
         Self {
-            position: position.max(0.0),
+            playhead,
             duration: duration.max(1.0), // Avoid division by zero
-            is_playing: false,
             on_seek: Box::new(on_seek),
             width: Length::Fill,
             height: 24.0,
@@ -203,6 +333,7 @@ impl<'a, Message> ProgressBar<'a, Message> {
             time_labels: None,
             waveform: None,
             unplayed: None,
+            played: None,
         }
     }
 
@@ -227,19 +358,22 @@ impl<'a, Message> ProgressBar<'a, Message> {
         self
     }
 
+    /// The played part's colour and the handle's, for a bar over a ground the
+    /// The played part's colour in every style.
+    fn played_colour(&self) -> Color {
+        self.played.unwrap_or_else(crate::theme::accent_fill)
+    }
+
+    /// Ink on the played part.
+    fn on_played(&self) -> Color {
+        self.played
+            .map_or_else(crate::theme::on_accent_fill, crate::theme::legible_text_on)
+    }
+
     /// The track's envelope for the Waveform style. `None` draws the Line
     /// look until it arrives.
     pub(crate) fn waveform(mut self, waveform: Option<Arc<Waveform>>) -> Self {
         self.waveform = waveform;
-        self
-    }
-
-    #[expect(
-        clippy::wrong_self_convention,
-        reason = "a builder setter named for its flag, not an is_ accessor"
-    )]
-    pub(crate) fn is_playing(mut self, is_playing: bool) -> Self {
-        self.is_playing = is_playing;
         self
     }
 
@@ -292,6 +426,19 @@ impl<'a, Message> ProgressBar<'a, Message> {
             width: (right - left).max(0.0),
             ..bounds
         }
+    }
+
+    /// Where the fill ends at `now`, as a `0..=1` fraction: under the cursor
+    /// during a drag, else where the clock is.
+    fn progress(&self, state: &State, now: Instant) -> f32 {
+        if state.is_dragging {
+            return state.drag_progress;
+        }
+        // Followed here too, so a view drawn before any event reached it
+        // shows its own playhead and not the last view's.
+        let mut clock = state.clock;
+        clock.follow(self.playhead, now);
+        (clock.read(now) / self.duration).clamp(0.0, 1.0)
     }
 
     /// The `0..=1` position under `cursor_x` on `track`. Classic reserves
@@ -500,7 +647,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ProgressBar<'_, 
     }
 
     fn state(&self) -> widget::tree::State {
-        widget::tree::State::new(State::default())
+        widget::tree::State::new(State::new(self.playhead))
     }
 
     fn size(&self) -> Size<Length> {
@@ -537,26 +684,15 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ProgressBar<'_, 
         let bounds = layout.bounds();
         let track = self.track(&state.caps, bounds);
 
-        // Track position changes for interpolation
-        // When position changes (from playback update), record it
-        if let Some((target, since)) = state.pending_seek
-            && ((self.position - target).abs() < SEEK_SETTLE_SECS
-                || since.elapsed() > SEEK_HOLD
-                || self.duration <= 0.0)
-        {
-            state.pending_seek = None;
-            state.last_position = self.position;
-            state.last_update = Some(Instant::now());
-        }
-        if (self.position - state.last_position).abs() > 0.01 {
-            state.last_position = self.position;
-            state.last_update = Some(Instant::now());
+        state.clock.follow(self.playhead, Instant::now());
+        if state.follow_play(self.playhead.play, track.width) {
+            shell.request_redraw();
         }
 
         // If playing, redraw as often as the fill moves half a pixel: a
         // three-minute track on a 600 px bar moves ~3 px a second, so a
         // redraw per display frame was nearly all repeats.
-        if self.is_playing && !state.is_dragging {
+        if self.playhead.motion == Motion::Running && !state.is_dragging {
             shell.request_redraw_at(Instant::now() + progress_frame(track.width, self.duration));
         }
 
@@ -586,7 +722,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ProgressBar<'_, 
             // seeks the next song to a stale point.
             let had_hover = state.hover.take().is_some();
             let was_dragging = std::mem::take(&mut state.is_dragging);
-            state.pending_seek = None;
+            state.click_at = None;
             if had_hover || was_dragging {
                 shell.request_redraw();
             }
@@ -597,7 +733,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ProgressBar<'_, 
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
             | Event::Touch(touch::Event::FingerPressed { .. }) => {
                 if let Some(cursor_position) = cursor.position_over(track) {
-                    let current_progress = (self.position / self.duration).clamp(0.0, 1.0);
+                    let current_progress = self.progress(state, Instant::now());
 
                     // Classic: did the press land on the handle itself? The
                     // handle-less styles always take a track press.
@@ -609,19 +745,24 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ProgressBar<'_, 
                     if clicked_on_handle {
                         // Start dragging from current position
                         state.is_dragging = true;
+                        state.drag_play = self.playhead.play;
+                        state.pressed_place = None;
                         state.drag_progress = current_progress;
-                        state.press_seek_pos = None;
                         shell.capture_event();
                         shell.request_redraw();
                     } else {
                         // Clicked on track - immediately seek to clicked position
                         let seek_pos = self.locate(cursor_position.x, track);
                         state.drag_progress = (seek_pos / self.duration).clamp(0.0, 1.0);
-                        // A track press also begins a drag in every style —
-                        // click-and-drag scrub from anywhere along the bar.
-                        state.is_dragging = true;
-                        state.pending_seek = Some((seek_pos, Instant::now()));
-                        state.press_seek_pos = Some(seek_pos);
+                        // The handle-less styles have nothing to grab, so a
+                        // track press also begins a drag — click-and-drag
+                        // scrub from anywhere along the bar.
+                        if !self.style.has_grab_handle() {
+                            state.is_dragging = true;
+                            state.drag_play = self.playhead.play;
+                            state.click_at = Some(cursor_position.x);
+                            state.pressed_place = Some(state.drag_progress);
+                        }
                         shell.publish((self.on_seek)(seek_pos));
                         shell.capture_event();
                         shell.request_redraw();
@@ -632,30 +773,36 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ProgressBar<'_, 
             | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. })
                 if state.is_dragging =>
             {
-                // C++ pattern: ONLY seek to final position when user releases after drag
-                // This prevents seek spam during dragging
-                let seek_pos = state.drag_progress * self.duration;
-                let duplicate_press_seek = state
-                    .press_seek_pos
-                    .take()
-                    .is_some_and(|pressed| (seek_pos - pressed).abs() < 0.001);
-                if !duplicate_press_seek {
-                    state.pending_seek = Some((seek_pos, Instant::now()));
+                state.is_dragging = false;
+                if state.click_at.take().is_some() {
+                    // The press sent this place. Sent again now, a click at
+                    // the bar's end, whose press ended the song, could end
+                    // the next one too.
+                    shell.request_redraw();
+                } else {
+                    // C++ pattern: ONLY seek to final position when user releases after drag
+                    // This prevents seek spam during dragging
+                    let seek_pos = state.drag_progress * self.duration;
                     shell.publish((self.on_seek)(seek_pos));
                 }
-                state.is_dragging = false;
             }
             Event::Mouse(mouse::Event::CursorMoved { .. })
             | Event::Touch(touch::Event::FingerMoved { .. }) => {
                 if state.is_dragging
                     && let Some(Point { x, .. }) = cursor.position()
                 {
-                    // C++ pattern: Update visual position ONLY, don't seek during drag
-                    // This ensures smooth handle movement without audio interruption
-                    state.drag_progress = self.fraction_at(x, track);
+                    if state
+                        .click_at
+                        .is_none_or(|pressed| (x - pressed).abs() > CLICK_SLOP)
+                    {
+                        state.click_at = None;
+                        // C++ pattern: Update visual position ONLY, don't seek during drag
+                        // This ensures smooth handle movement without audio interruption
+                        state.drag_progress = self.fraction_at(x, track);
+                        // Request redraw to show updated handle position
+                        shell.request_redraw();
+                    }
                     shell.capture_event();
-                    // Request redraw to show updated handle position
-                    shell.request_redraw();
                 }
                 // The handle-less styles preview the hovered time. Redraw only
                 // when the hovered point changes.
@@ -703,34 +850,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ProgressBar<'_, 
         let bounds = layout.bounds();
         let track = self.track(&state.caps, bounds);
 
-        // Playhead position with smooth interpolation during playback
-        let progress = if state.is_dragging {
-            // During drag, use the visual drag position (not the actual playback position)
-            state.drag_progress
-        } else if let Some((target, since)) = state.pending_seek
-            && self.duration > 0.0
-        {
-            // A seek in flight: draw where it goes, not the stale position.
-            let pos = if self.is_playing {
-                target + since.elapsed().as_secs_f32()
-            } else {
-                target
-            };
-            (pos / self.duration).clamp(0.0, 1.0)
-        } else if self.is_playing
-            && let Some(last_update) = state.last_update
-            && self.duration > 0.0
-        {
-            // Interpolate position based on elapsed time since last update
-            let elapsed = last_update.elapsed().as_secs_f32();
-            let interpolated_pos = (state.last_position + elapsed).min(self.duration);
-            (interpolated_pos / self.duration).clamp(0.0, 1.0)
-        } else if self.duration > 0.0 {
-            // Not playing or no timing info - use actual position
-            (self.position / self.duration).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let progress = self.progress(state, Instant::now());
         // While dragging, the fill already follows the cursor; the preview is
         // for hovering only.
         let hover = if state.is_dragging || !self.interactive {
@@ -746,7 +866,14 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ProgressBar<'_, 
                 self.draw_line(renderer, track, progress, active, 1.0);
             }
             SeekbarStyle::Capsule => self.draw_capsule(renderer, track, progress, hover),
-            SeekbarStyle::Cells => draw_cells(renderer, track, progress, hover, self.unplayed),
+            SeekbarStyle::Cells => draw_cells(
+                renderer,
+                track,
+                progress,
+                hover,
+                self.played_colour(),
+                self.unplayed,
+            ),
             SeekbarStyle::Waveform => {
                 let fade = state.waveform_since.as_ref().map_or(1.0, |(_, since)| {
                     (since.elapsed().as_secs_f32() / WAVE_FADE_SECS).min(1.0)
@@ -762,7 +889,7 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ProgressBar<'_, 
                         hover,
                         waveform,
                         fade,
-                        self.unplayed,
+                        (self.played_colour(), self.unplayed),
                     );
                 }
             }
@@ -791,8 +918,10 @@ impl<Message: Clone> Widget<Message, Theme, iced::Renderer> for ProgressBar<'_, 
 
         let state = tree.state.downcast_ref::<State>();
 
-        if state.is_dragging || cursor.is_over(self.track(&state.caps, layout.bounds())) {
-            mouse::Interaction::Pointer
+        if state.is_dragging {
+            mouse::Interaction::Grabbing
+        } else if cursor.is_over(self.track(&state.caps, layout.bounds())) {
+            mouse::Interaction::Grab
         } else {
             mouse::Interaction::default()
         }
@@ -886,7 +1015,7 @@ impl<Message> ProgressBar<'_, Message> {
                     },
                     ..Default::default()
                 },
-                crate::theme::accent_fill(),
+                self.played_colour(),
             );
         }
 
@@ -900,6 +1029,7 @@ impl<Message> ProgressBar<'_, Message> {
                     width: HANDLE_SIZE,
                     height: HANDLE_SIZE,
                 },
+                self.played_colour(),
             );
         }
     }
@@ -956,7 +1086,7 @@ impl<Message> ProgressBar<'_, Message> {
                     },
                     ..Default::default()
                 },
-                with_alpha(crate::theme::accent_fill(), alpha),
+                with_alpha(self.played_colour(), alpha),
             );
         }
         if active && !self.hide_handle && self.interactive && track.width > LINE_HANDLE_SIZE {
@@ -971,6 +1101,7 @@ impl<Message> ProgressBar<'_, Message> {
                     width: LINE_HANDLE_SIZE,
                     height: LINE_HANDLE_SIZE,
                 },
+                self.played_colour(),
             );
         }
     }
@@ -1005,7 +1136,7 @@ impl<Message> ProgressBar<'_, Message> {
                     },
                     ..Default::default()
                 },
-                crate::theme::accent_fill(),
+                self.played_colour(),
             );
         }
 
@@ -1016,7 +1147,7 @@ impl<Message> ProgressBar<'_, Message> {
         {
             let x = track.x + h * track.width;
             let ink = if x < track.x + fill_width {
-                crate::theme::on_accent_fill()
+                self.on_played()
             } else {
                 crate::theme::fg0()
             };
@@ -1044,7 +1175,7 @@ impl<Message> ProgressBar<'_, Message> {
         let Some((left, right)) = &self.time_labels else {
             return;
         };
-        let on_fill = crate::theme::on_accent_fill();
+        let on_fill = self.on_played();
         let on_track = crate::theme::fg1();
         let fill_clip = Rectangle {
             width: fill_width,
@@ -1090,7 +1221,7 @@ impl<Message> ProgressBar<'_, Message> {
 
 /// The square (flat) / pill (rounded) handle with its 1 px border, on its own
 /// layer so it draws above neighboring quads.
-fn draw_handle(renderer: &mut iced::Renderer, clip: Rectangle, handle: Rectangle) {
+fn draw_handle(renderer: &mut iced::Renderer, clip: Rectangle, handle: Rectangle, color: Color) {
     use iced::advanced::Renderer;
 
     renderer.with_layer(clip, |renderer| {
@@ -1104,7 +1235,7 @@ fn draw_handle(renderer: &mut iced::Renderer, clip: Rectangle, handle: Rectangle
                 },
                 ..Default::default()
             },
-            crate::theme::accent_fill(),
+            color,
         );
     });
 }
@@ -1116,6 +1247,7 @@ fn draw_cells(
     track: Rectangle,
     progress: f32,
     hover: Option<f32>,
+    played: Color,
     unplayed: Option<Color>,
 ) {
     use iced::advanced::Renderer;
@@ -1131,7 +1263,6 @@ fn draw_cells(
     let playhead = index_at(progress);
     let hovered = hover.map(index_at);
 
-    let played = crate::theme::accent_fill();
     let track_color = unplayed_colour(SeekbarStyle::Cells, unplayed);
     let colors = |role: CellRole| match role {
         CellRole::Playhead => crate::theme::toward_foreground(played, PLAYHEAD_LIFT),
@@ -1186,7 +1317,7 @@ fn draw_waveform(
     hover: Option<f32>,
     waveform: &Waveform,
     alpha: f32,
-    unplayed: Option<Color>,
+    (played, unplayed): (Color, Option<Color>),
 ) {
     use iced::advanced::Renderer;
 
@@ -1200,7 +1331,6 @@ fn draw_waveform(
     let fill_x = track.x + progress * track.width;
     let radius = cell_radius();
 
-    let played = crate::theme::accent_fill();
     let played_hovered = crate::theme::toward_foreground(played, HOVER_LIFT);
     let unplayed = unplayed_colour(SeekbarStyle::Waveform, unplayed);
     let unplayed_hovered = crate::theme::fg2();
@@ -1422,11 +1552,11 @@ impl<Message> iced::advanced::overlay::Overlay<Message, Theme, iced::Renderer> f
 
 /// Helper function to create a progress bar
 pub(crate) fn progress_bar<'a, Message: Clone + 'a>(
-    position: f32,
+    playhead: Playhead,
     duration: f32,
     on_seek: impl Fn(f32) -> Message + 'a,
 ) -> ProgressBar<'a, Message> {
-    ProgressBar::new(position, duration, on_seek)
+    ProgressBar::new(playhead, duration, on_seek)
 }
 
 #[cfg(test)]
@@ -1474,8 +1604,16 @@ mod tests {
 
     use super::*;
 
+    fn at(secs: f32, motion: Motion) -> Playhead {
+        Playhead {
+            secs,
+            motion,
+            play: PlayId::default(),
+        }
+    }
+
     fn bar(duration: f32, style: SeekbarStyle) -> ProgressBar<'static, ()> {
-        ProgressBar::new(0.0, duration, |_| ()).style(style)
+        ProgressBar::new(at(0.0, Motion::Resting), duration, |_| ()).style(style)
     }
 
     fn bounds(width: f32) -> Rectangle {
@@ -1630,5 +1768,383 @@ mod tests {
     fn cap_label_has_meta_distinguishes_time_only() {
         assert!(!CapLabel::time_only("3:40").has_meta());
         assert!(CapLabel::new("3:40 · FLAC 44.1kHz", "3:40").has_meta());
+    }
+
+    /// Where a fill told `told` at zero, and then each `(seconds, playhead)`
+    /// in turn, stands at `read`.
+    fn fill_after(told: Playhead, then: &[(f32, Playhead)], read: f32) -> f32 {
+        let start = Instant::now();
+        let after = |secs| start + Duration::from_secs_f32(secs);
+        let mut clock = FillClock::new(told, start);
+        for (secs, told) in then {
+            clock.follow(*told, after(*secs));
+        }
+        clock.read(after(read))
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.001
+    }
+
+    #[test]
+    fn the_fill_runs_on_between_two_seconds() {
+        use Motion::Running;
+        let from_ten = at(10.0, Running);
+        assert!(close(fill_after(from_ten, &[], 0.4), 10.4));
+        // The same second told again (nine ticks in ten) changes nothing.
+        let again = [(0.1, from_ten), (0.2, from_ten)];
+        assert!(close(fill_after(from_ten, &again, 0.4), 10.4));
+        // The next one takes over.
+        let next = [(1.05, at(11.0, Running))];
+        assert!(close(fill_after(from_ten, &next, 1.25), 11.2));
+    }
+
+    /// A seek that waits for the server takes seconds. The fill rests at its
+    /// target and runs on from there, however long that took.
+    #[test]
+    fn a_seeking_fill_rests_and_runs_on_from_its_landing() {
+        use Motion::{Running, Seeking};
+        let ten = at(10.0, Running);
+        let out = (0.6, at(42.3, Seeking));
+        assert_eq!(fill_after(ten, &[out], 0.6), 42.3);
+        assert_eq!(fill_after(ten, &[out], 4.0), 42.3);
+        let landed = (4.0, at(42.3, Running));
+        assert!(close(fill_after(ten, &[out, landed], 4.2), 42.5));
+        // The place the app named last, asked for again: the fill had run on.
+        let same = (0.6, at(10.0, Seeking));
+        assert_eq!(fill_after(ten, &[same], 0.7), 10.0);
+        // Within a hair of it, too.
+        let near = (0.6, at(10.005, Seeking));
+        assert_eq!(fill_after(ten, &[near], 0.7), 10.005);
+    }
+
+    /// The app's clock names every second as it begins, so a fill past the
+    /// next one is ahead of the music: a stream that ran dry, the output
+    /// starting up after a seek. It waits there and never steps back.
+    #[test]
+    fn a_fill_waits_for_the_next_second_to_begin() {
+        use Motion::Running;
+        assert_eq!(fill_after(at(10.0, Running), &[], 3.0), 11.0);
+        assert_eq!(fill_after(at(42.3, Running), &[], 3.0), 43.0);
+    }
+
+    /// Paused at 10.6 the fill stays there, and a Play an hour later goes on
+    /// from there.
+    #[test]
+    fn a_pause_holds_the_fill_where_it_got_to() {
+        use Motion::{Resting, Running};
+        let ten = at(10.0, Running);
+        let paused = (0.6, at(10.0, Resting));
+        assert!(close(fill_after(ten, &[paused], 0.6), 10.6));
+        assert!(close(fill_after(ten, &[paused], 3600.0), 10.6));
+        let played = (3600.0, ten);
+        assert!(close(fill_after(ten, &[paused, played], 3600.2), 10.8));
+        // A stop, a new song or a seek meanwhile says where instead.
+        let moved = (5.0, at(0.0, Resting));
+        assert_eq!(fill_after(ten, &[paused, moved], 6.0), 0.0);
+    }
+
+    /// A seek bar 1400 px wide on a one-minute song (23 px a second), and
+    /// the tree its state lives in from one view to the next.
+    struct OnScreen {
+        renderer: iced::Renderer,
+        tree: widget::Tree,
+        style: SeekbarStyle,
+    }
+
+    const WIDTH: f32 = 1400.0;
+    const LENGTH: f32 = 60.0;
+
+    impl OnScreen {
+        async fn new(style: SeekbarStyle, told: Playhead) -> Self {
+            let mut on_screen = Self {
+                renderer: crate::test_helpers::software_renderer().await,
+                tree: widget::Tree::empty(),
+                style,
+            };
+            on_screen.view(told);
+            on_screen
+        }
+
+        fn bar(&self, told: Playhead) -> ProgressBar<'static, f32> {
+            ProgressBar::new(told, LENGTH, |secs| secs).style(self.style)
+        }
+
+        /// A new view, as after every update of the app.
+        fn view(&mut self, told: Playhead) {
+            let mut bar = self.bar(told);
+            self.tree.diff(&mut bar);
+            let limits = layout::Limits::new(Size::ZERO, Size::new(WIDTH, 24.0));
+            bar.layout(&mut self.tree, &self.renderer, &limits);
+        }
+
+        /// Hand `event` to the bar told `told`, the pointer at `x`. Returns
+        /// the seeks it asked for and whether it asked for a frame.
+        fn send(&mut self, told: Playhead, event: Event, x: f32) -> (Vec<f32>, bool) {
+            let mut bar = self.bar(told);
+            let size = self.tree.size;
+            let mut asked = false;
+            let sent = crate::test_helpers::answer(|shell| {
+                bar.update(
+                    &mut self.tree,
+                    &event,
+                    Layout::new(size),
+                    mouse::Cursor::Available(Point::new(x, 12.0)),
+                    &self.renderer,
+                    shell,
+                    &Rectangle::with_size(size),
+                );
+                asked = shell.redraw_request() != iced::window::RedrawRequest::Wait;
+            })
+            .sent;
+            (sent, asked)
+        }
+
+        /// Where the fill of the bar told `told` ends now, in px.
+        fn fill(&self, told: Playhead) -> f32 {
+            let state = self.tree.state.downcast_ref::<State>();
+            self.bar(told).progress(state, Instant::now()) * WIDTH
+        }
+    }
+
+    const STYLES: [SeekbarStyle; 5] = [
+        SeekbarStyle::Classic,
+        SeekbarStyle::Line,
+        SeekbarStyle::Capsule,
+        SeekbarStyle::Cells,
+        SeekbarStyle::Waveform,
+    ];
+
+    fn press() -> Event {
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+    }
+
+    fn release() -> Event {
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+    }
+
+    fn moved(x: f32) -> Event {
+        Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(x, 12.0),
+        })
+    }
+
+    fn frame() -> Event {
+        Event::Window(iced::window::Event::RedrawRequested(Instant::now()))
+    }
+
+    /// A drag from the playhead at 10 s to three quarters of the bar, let go
+    /// there: the fill is where the pointer left it in every view from the
+    /// release to the landing, in every style.
+    #[tokio::test]
+    async fn the_fill_stays_where_a_drag_let_go() {
+        for style in STYLES {
+            let old = at(10.0, Motion::Running);
+            let mut screen = OnScreen::new(style, old).await;
+            screen.send(old, press(), 10.0 / LENGTH * WIDTH);
+            screen.send(old, moved(1050.0), 1050.0);
+            let dragged = screen.fill(old);
+            assert!((dragged - 1050.0).abs() <= HANDLE_SIZE, "{style:?}");
+
+            let (sent, _) = screen.send(old, release(), 1050.0);
+            let [target] = sent[..] else {
+                panic!("{style:?}: one seek on the release, got {sent:?}");
+            };
+            for motion in [Motion::Seeking, Motion::Running] {
+                let told = at(target, motion);
+                screen.view(told);
+                // Drawn before any event has reached the new view, and after.
+                let first = screen.fill(told);
+                screen.send(told, frame(), 1050.0);
+                for shown in [first, screen.fill(told)] {
+                    assert!(
+                        (shown - dragged).abs() < 1.0,
+                        "{style:?} {motion:?}: {dragged} px dragged, {shown} px shown"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A click is one seek, sent by its press, however little the hand
+    /// shakes before the release. The release once sent the same place
+    /// again; for a click at the bar's end that came after the press had
+    /// ended the song, and could end the next one too.
+    #[tokio::test]
+    async fn a_click_seeks_once() {
+        for style in STYLES {
+            let old = at(10.0, Motion::Running);
+            let mut screen = OnScreen::new(style, old).await;
+
+            let (sent, _) = screen.send(old, press(), WIDTH - 1.0);
+            let [target] = sent[..] else {
+                panic!("{style:?}: one seek on the press, got {sent:?}");
+            };
+            assert!((target - LENGTH).abs() < 0.1, "{style:?}: {target}");
+            // The next song has started under the held button.
+            let next = at(0.0, Motion::Running);
+            screen.view(next);
+            screen.send(next, moved(WIDTH - 3.0), WIDTH - 3.0);
+            let (sent, asked) = screen.send(next, release(), WIDTH - 3.0);
+
+            assert!(sent.is_empty(), "{style:?}: the release sent {sent:?}");
+            assert!(screen.fill(next) < 24.0, "{style:?}: back with the clock");
+            assert!(asked, "{style:?}: no message redraws it");
+        }
+    }
+
+    /// A drag that leaves the pressed place and comes back is still a drag:
+    /// its release seeks.
+    #[tokio::test]
+    async fn a_drag_back_to_the_pressed_place_seeks_there() {
+        let old = at(10.0, Motion::Running);
+        let mut screen = OnScreen::new(SeekbarStyle::Line, old).await;
+        screen.send(old, press(), 700.0);
+        for x in [900.0, 700.0] {
+            screen.send(old, moved(x), x);
+        }
+
+        let (sent, _) = screen.send(old, release(), 700.0);
+
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!((sent[0] - LENGTH / 2.0).abs() < 0.1, "{sent:?}");
+    }
+
+    /// The bar told to stand at `secs` in lap `lap` of row `row`.
+    fn in_play(secs: f32, row: u64, lap: u32) -> Playhead {
+        Playhead {
+            play: PlayId {
+                row: Some(row),
+                lap,
+            },
+            ..at(secs, Motion::Running)
+        }
+    }
+
+    /// A place in a song is not a place in the next one: when the next row
+    /// starts under a held bar the drag ends unsent, and the fill is back
+    /// with the clock before the button is. A click at the bar's end whose
+    /// press ended the song is the same drag once the hand shakes: its
+    /// release ended the next song too.
+    #[tokio::test]
+    async fn a_drag_ends_unsent_when_the_next_row_starts() {
+        let old = in_play(30.0, 1, 0);
+        let next = in_play(0.0, 2, 0);
+        for style in STYLES {
+            // The pressed place (Classic's handle, for its drag), then where
+            // the pointer goes before the next row starts, and after it.
+            for (pressed, before, after) in [
+                (WIDTH / 2.0, 900.0, 1000.0),
+                (WIDTH - 1.0, WIDTH - 1.0, WIDTH - 4.0),
+                (WIDTH - 1.0, WIDTH - 6.0, WIDTH - 9.0),
+            ] {
+                let case = format!("{style:?}, pressed at {pressed}");
+                let mut screen = OnScreen::new(style, old).await;
+                screen.send(old, press(), pressed);
+                screen.send(old, moved(before), before);
+
+                screen.view(next);
+                let (_, asked) = screen.send(next, frame(), before);
+                let shown = screen.fill(next);
+                let (on_move, _) = screen.send(next, moved(after), after);
+                let (on_release, _) = screen.send(next, release(), after);
+
+                assert!(asked, "{case}: drawn anew");
+                assert!(shown < 24.0, "{case}: back with the clock, not {shown}");
+                assert_eq!((on_move, on_release), (vec![], vec![]), "{case}");
+            }
+        }
+    }
+
+    /// Repeat One: the next lap is the same song, so a drag held into it
+    /// still lands where it is let go, whether it began on the handle or
+    /// with a press that sent a seek of its own.
+    #[tokio::test]
+    async fn a_drag_goes_on_into_the_next_lap() {
+        let old = in_play(30.0, 1, 0);
+        for style in STYLES {
+            let mut screen = OnScreen::new(style, old).await;
+            screen.send(old, press(), WIDTH / 2.0);
+            screen.send(old, moved(900.0), 900.0);
+            for lap in 1..=2 {
+                let again = in_play(0.0, 1, lap);
+                screen.view(again);
+                screen.send(again, frame(), 900.0);
+            }
+            let again = in_play(0.0, 1, 2);
+            screen.send(again, moved(1000.0), 1000.0);
+            let (sent, _) = screen.send(again, release(), 1000.0);
+
+            assert_eq!(sent.len(), 1, "{style:?}: {sent:?}");
+            assert!(
+                (sent[0] - 1000.0 / WIDTH * LENGTH).abs() < 0.5,
+                "{style:?}: {sent:?}"
+            );
+        }
+    }
+
+    /// But a click whose press ended the lap has done what it was for: a
+    /// shaky hand's release does not end the next one, whether it shook
+    /// before that lap began or after.
+    #[tokio::test]
+    async fn a_shaky_click_ends_one_lap() {
+        let old = in_play(30.0, 1, 0);
+        let again = in_play(0.0, 1, 1);
+        for style in STYLES {
+            for (before, after) in [(0.0, 3.0), (3.0, 3.0), (5.0, 8.0), (7.0, 12.0)] {
+                let mut screen = OnScreen::new(style, old).await;
+                let (sent, _) = screen.send(old, press(), WIDTH - 1.0);
+                assert_eq!(sent.len(), 1, "{style:?}: the press ends the lap");
+                let x = WIDTH - 1.0 - before;
+                screen.send(old, moved(x), x);
+
+                screen.view(again);
+                let x = WIDTH - 1.0 - after;
+                screen.send(again, moved(x), x);
+                let (sent, _) = screen.send(again, release(), x);
+
+                assert!(
+                    sent.is_empty(),
+                    "{style:?}, {before} then {after}: {sent:?}"
+                );
+            }
+        }
+    }
+
+    /// Up to a second of the song lies between the app's clock and the drawn
+    /// handle (23 px here): a press on the handle takes hold of it where it
+    /// is drawn, and it does not jump back under the pointer.
+    #[tokio::test]
+    async fn the_handle_is_grabbed_where_it_is_drawn() {
+        let told = at(10.0, Motion::Running);
+        let mut screen = OnScreen::new(SeekbarStyle::Classic, told).await;
+        let state = screen.tree.state.downcast_mut::<State>();
+        state.clock = FillClock::new(told, Instant::now() - Duration::from_millis(900));
+        let drawn = screen.fill(told);
+        let centre = 10.95 / LENGTH * (WIDTH - HANDLE_SIZE) + HANDLE_SIZE / 2.0;
+
+        let (sent, _) = screen.send(told, press(), centre);
+
+        assert!(
+            sent.is_empty(),
+            "a press on the handle is no seek: {sent:?}"
+        );
+        assert!((screen.fill(told) - drawn).abs() < 1.0);
+    }
+
+    /// Only a running fill asks for frames of its own; one that waits for
+    /// its seek or rests draws once per view.
+    #[tokio::test]
+    async fn only_a_running_fill_asks_for_frames() {
+        for (motion, wants) in [
+            (Motion::Running, true),
+            (Motion::Seeking, false),
+            (Motion::Resting, false),
+        ] {
+            let told = at(10.0, motion);
+            let mut screen = OnScreen::new(SeekbarStyle::Classic, told).await;
+            let (_, asked) = screen.send(told, frame(), 0.0);
+            assert_eq!(asked, wants, "{motion:?}");
+        }
     }
 }

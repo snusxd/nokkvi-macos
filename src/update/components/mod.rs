@@ -102,10 +102,10 @@ fn error_toast_then(text: String, next: Message) -> Message {
 // The pure planning half of `prefetch_album_artwork_tasks`, for the handler
 // tests (production calls go through the task builder).
 pub(super) use artwork_prefetch::{
-    ArtworkGate, album_prefetch_entry, artist_mini_task, expansion_album_artwork_tasks,
-    expansion_child_album_ids, prefetch_album_artwork_tasks, prefetch_quad_album_artwork_tasks,
-    prefetch_song_artwork_tasks, quad_album_artwork_tasks_for_ids, queue_row_artwork_tasks,
-    song_cover_entry,
+    ArtworkGate, album_prefetch_entry, artist_mini_task, children_on_show,
+    expansion_album_artwork_tasks, expansion_child_album_ids, prefetch_album_artwork_tasks,
+    prefetch_quad_album_artwork_tasks, prefetch_song_artwork_tasks,
+    quad_album_artwork_tasks_for_ids, queue_row_artwork_tasks, song_cover_entry, song_cover_tasks,
 };
 #[cfg(test)]
 pub(super) use artwork_prefetch::{
@@ -239,6 +239,7 @@ impl Nokkvi {
         // Every call is a new play attempt: a failure of an older one must
         // not hand radio mode back over it.
         self.playback.play_attempt.bump();
+        self.forget_waiting_plays();
         // A play the user started wins over a resume waiting for an Autoplay
         // batch.
         self.forget_autoplay_resume();
@@ -254,6 +255,7 @@ impl Nokkvi {
                 attempt: self.playback.play_attempt.current(),
                 radio,
             });
+            self.show_item_before_its_tick();
         }
     }
 
@@ -678,6 +680,56 @@ impl Nokkvi {
                 ))
             }
         })
+    }
+
+    fn labeled_queue_message<T>(
+        result: anyhow::Result<T>,
+        success_label: impl FnOnce(T) -> String,
+        error_ctx: &'static str,
+    ) -> Message {
+        match result {
+            Ok(value) => {
+                let success_label = success_label(value);
+                info!(" {}", success_label);
+                Message::Toast(crate::app_message::ToastMessage::PushThen(
+                    nokkvi_data::types::toast::Toast::new(
+                        success_label,
+                        nokkvi_data::types::toast::ToastLevel::Success,
+                    ),
+                    Box::new(Message::LoadQueue),
+                ))
+            }
+            Err(e) => {
+                if let Some(msg) = session_expired_message(&e) {
+                    return msg;
+                }
+                error!(" Failed to {}: {}", error_ctx, e);
+                Message::Toast(crate::app_message::ToastMessage::Push(
+                    nokkvi_data::types::toast::Toast::new(
+                        format!("Failed to {error_ctx}: {e}"),
+                        nokkvi_data::types::toast::ToastLevel::Error,
+                    ),
+                ))
+            }
+        }
+    }
+
+    /// The answer of songs dropped into the queue at `at` from another pane.
+    pub(crate) fn queue_insert_message(
+        result: anyhow::Result<usize>,
+        at: usize,
+        success_label: impl FnOnce(usize) -> String,
+    ) -> Message {
+        let nothing = !matches!(result, Ok(count) if count > 0);
+        let answer = Self::labeled_queue_message(result, success_label, "insert into the queue");
+        if nothing {
+            Message::QueueLoader(crate::app_message::QueueLoaderMessage::DropBroughtNothing {
+                at,
+                then: Box::new(answer),
+            })
+        } else {
+            answer
+        }
     }
 
     /// Execute a radio API mutation, showing a success toast and reloading
@@ -1616,7 +1668,11 @@ impl Nokkvi {
     /// When `center_on_playing` is true (context menu), also scroll the
     /// target view to the currently playing track.
     pub(crate) fn strip_navigate(&mut self, view: View, center_on_playing: bool) -> Task<Message> {
-        let switch = self.handle_switch_view(view);
+        let switch = if self.main_view_zoomed() && view == self.current_view {
+            self.exit_theater()
+        } else {
+            self.handle_switch_view(view)
+        };
         if center_on_playing {
             // The view just opened, whichever pane has the keyboard.
             let center = self.center_on_playing_in(Some(self.current_view));
@@ -1763,6 +1819,9 @@ impl Nokkvi {
             // The account in use; the saved list stays (it is not one
             // server's).
             accounts: _,
+            told_config_notice: _,
+            card_hold: _,
+            list_loading: _,
             // ---- Kept: independent of the server ----
             // The view pages keep sort, search, scroll and columns. Cleared:
             // expanded rows, multi-selections, toolbar reveal locks,
@@ -2009,6 +2068,7 @@ impl Nokkvi {
         self.trawl.reset_for_session();
         self.drop_active_playlist_context();
         self.queue_current = crate::state::QueueCurrent::default();
+        self.queue_page.dropped_at = None;
         self.playlist_editor = None;
         self.pending_expand = crate::state::PendingExpandState::default();
         self.playlist_appends.reset_for_session();

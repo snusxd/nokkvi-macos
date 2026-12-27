@@ -29,8 +29,9 @@ use crate::{
             LyricsBackdropBlur, LyricsMode, LyricsOtherLines, LyricsWordHighlight,
             NormalizationLevel, RATING_REMINDER_PERCENT_MAX, RATING_REMINDER_PERCENT_MIN,
             RatingReminderTrigger, RoundedMode, SCROBBLE_THRESHOLD_PCT_MAX,
-            SCROBBLE_THRESHOLD_PCT_MIN, SongChangeNotification, StreamFormat, StreamMaxBitrate,
-            TRANSPORT_FADE_MS_MAX, TRANSPORT_FADE_MS_MIN, VolumeNormalizationMode,
+            SCROBBLE_THRESHOLD_PCT_MIN, SFX_VOLUME_MAX, SFX_VOLUME_MIN, SkipLowRated,
+            SongChangeNotification, StreamFormat, StreamMaxBitrate, TRANSPORT_FADE_MS_MAX,
+            TRANSPORT_FADE_MS_MIN, VolumeNormalizationMode,
         },
         settings_data::PlaybackSettingsData,
     },
@@ -564,6 +565,25 @@ define_settings! {
                 read_field: |d| d.autoplay_enabled,
             },
         },
+        SkipLowRatedKey {
+            key: "general.skip_low_rated",
+            value_type: Enum,
+            setter: |mgr, v: String| mgr.set_skip_low_rated(SkipLowRated::from_label(&v)),
+            toml_apply: |ts, p| p.skip_low_rated = ts.skip_low_rated,
+            read: |src, out| out.skip_low_rated = src.skip_low_rated,
+            write: |ps, ts| ts.skip_low_rated = ps.skip_low_rated,
+            ui_meta: {
+                label: "Skip Low-Rated Songs",
+                category: "Playback",
+                subtitle: Some(
+                    "Autoplay and Instant Mix leave out songs rated this low. Unrated songs \
+                     always stay in, and what you queue or play yourself is never limited. \
+                     Applies from the next batch or mix.",
+                ),
+                options: SkipLowRated::LABELS,
+                read_field: |d| d.skip_low_rated.as_ref(),
+            },
+        },
         // -- Streaming Quality ------------------------------------------------
         // What a queue song's stream URL asks the server for. The rows only
         // persist; the push to the stream URL builder rides
@@ -820,6 +840,32 @@ define_settings! {
         },
 
         // -- Notifications ----------------------------------------------------
+        // Also written by the player bar's SFX slider and the wheel over the
+        // Now Playing card's UI Sounds key (`handle_sfx_volume_changed`). The
+        // f64 (Persisted) <-> f32 (Live/Toml) split makes the casts
+        // load-bearing; TOML emit quantizes via the `round_f32` serializer.
+        SfxVolume {
+            key: "general.sfx_volume",
+            value_type: Float,
+            setter: |mgr, v: f64| mgr.set_sfx_volume(v),
+            toml_apply: |ts, p| p.sfx_volume = f64::from(ts.sfx_volume),
+            read: |src, out| out.sfx_volume = src.sfx_volume as f32,
+            write: |ps, ts| ts.sfx_volume = ps.sfx_volume,
+            ui_meta: {
+                label: "UI Sounds Volume",
+                category: "UI Sounds",
+                subtitle: Some(
+                    "How loud the app's own sounds are, the ones for moving through a list, \
+                     opening and going back. 0% silences them, 100% is their full level. They \
+                     play only while UI Sounds is on.",
+                ),
+                min: SFX_VOLUME_MIN,
+                max: SFX_VOLUME_MAX,
+                step: 0.05_f64,
+                unit: "%",
+                read_field: |d| d.sfx_volume,
+            },
+        },
         SongChangeNotificationKey {
             key: "general.song_change_notification",
             value_type: Enum,
@@ -1051,15 +1097,6 @@ define_settings! {
         // no dispatch arm, no ui_meta row. Their write paths live elsewhere
         // (see each entry).
         //
-        // `sfx_volume` carries the f64 (Persisted) <-> f32 (Live/Toml) split:
-        // the casts below are load-bearing; TOML emit quantizes via the
-        // `round_f32` serializer. Written from the SFX volume slider path.
-        SfxVolume {
-            key: "playback.sfx_volume",
-            toml_apply: |ts, p| p.sfx_volume = f64::from(ts.sfx_volume),
-            read: |src, out| out.sfx_volume = src.sfx_volume as f32,
-            write: |ps, ts| ts.sfx_volume = ps.sfx_volume,
-        },
         // The audio-visualizer on/off/mode selector, cycled by the
         // player-bar toggle (NOT the [visualizer] config universe). Copy
         // enum, plain assignment.
@@ -1177,6 +1214,7 @@ mod tests {
             crossfade_bar_snap: false,
             rewind_on_previous: false,
             autoplay_enabled: false,
+            skip_low_rated: "1 star".into(),
             stream_format: "Original".into(),
             stream_max_bitrate: "128 kbps".into(),
             volume_normalization: "Off".into(),
@@ -1202,6 +1240,7 @@ mod tests {
             rating_reminder_enabled: false,
             rating_change_notification_enabled: false,
             love_change_notification_enabled: false,
+            sfx_volume: 0.68,
             song_change_notification: "Off".into(),
             rating_reminder_trigger: "On Scrobble".into(),
             rating_reminder_percent: 75,
@@ -1209,10 +1248,10 @@ mod tests {
         }
     }
 
-    /// 39 entries get ui_meta: 9 unconditional Playback rows (crossfade
+    /// 46 entries get ui_meta, among them 10 unconditional Playback rows (crossfade
     /// enable, bit-perfect, crossfade duration, crossfade curve, minimum
     /// track length, keep-gapless-albums, rewind-on-previous, autoplay,
-    /// volume normalization), 7 Lyrics rows (mode, online fetch, cover blur, word
+    /// skip-low-rated, volume normalization), 7 Lyrics rows (mode, online fetch, cover blur, word
     /// highlight, alignment, text size, other lines), 2 Streaming Quality rows (format, max
     /// bitrate), 11 Fading rows (smooth starts, fade-on-pause + its
     /// duration, fade-on-stop + its duration, fade-on-skip + its duration —
@@ -1220,7 +1259,7 @@ mod tests {
     /// only splices each in when its enable/mode is on — plus
     /// fade-radio-transitions and the three M8 rows: skip-silence,
     /// gap/overlap trim, bar-snap), 3 Radio Scrobbling, 2 Scrobbling,
-    /// 1 Notifications (song change), 5 Rating Reminder (enable,
+    /// 1 UI Sounds (volume), 1 Notifications (song change), 5 Rating Reminder (enable,
     /// rating-change-notification, love-change-notification, trigger,
     /// percentage), and 2 Playlists.
     /// The 5 conditional AGC/RG knobs and the `default_playlist_name` dialog
@@ -1234,7 +1273,7 @@ mod tests {
     fn build_playback_tab_settings_items_emits_the_pinned_row_count() {
         let data = default_playback_data();
         let entries = build_playback_tab_settings_items(&data);
-        assert_eq!(entries.len(), 45);
+        assert_eq!(entries.len(), 47);
         for e in &entries {
             assert!(matches!(e, SettingsEntry::Item(_)));
         }
@@ -1747,6 +1786,48 @@ mod tests {
         }
     }
 
+    /// `general.sfx_volume` is a row of its own: it lands in the manager, held
+    /// to the slider's range, and the row shows the live value.
+    #[test]
+    fn dispatch_playback_float_round_trip_sfx_volume_with_clamp() {
+        let (mut mgr, _tmp) = make_test_manager();
+        let volume = |val: f64| SettingValue::Float {
+            val,
+            min: SFX_VOLUME_MIN,
+            max: SFX_VOLUME_MAX,
+            step: 0.05,
+            unit: "%",
+        };
+        for (sent, landed) in [
+            (0.25, 0.25_f32),
+            (7.0, SFX_VOLUME_MAX as f32),
+            (-1.0, SFX_VOLUME_MIN as f32),
+            (0.4, 0.4),
+        ] {
+            let result =
+                dispatch_playback_tab_setting("general.sfx_volume", volume(sent), &mut mgr);
+            assert!(matches!(
+                result,
+                Some(Ok(
+                    crate::types::settings_side_effect::SettingsSideEffect::None
+                ))
+            ));
+            assert_eq!(mgr.get_player_settings().sfx_volume, landed, "sent {sent}");
+        }
+
+        let data = PlaybackSettingsData::from_live(&mgr.get_player_settings());
+        let shown = build_playback_tab_settings_items(&data)
+            .into_iter()
+            .find_map(|entry| match entry {
+                SettingsEntry::Item(item) if item.key == "general.sfx_volume" => Some(item.value),
+                SettingsEntry::Item(_) | SettingsEntry::Header { .. } => None,
+            });
+        assert!(
+            matches!(shown, Some(SettingValue::Float { val, .. }) if (val - 0.4).abs() < 1e-6),
+            "{shown:?}"
+        );
+    }
+
     /// Enum round-trip: `general.lyrics_other_lines` arrives as a label and
     /// lands as the variant.
     #[test]
@@ -2053,6 +2134,7 @@ mod tests {
         ts.crossfade_curve = crate::types::player_settings::CrossfadeCurve::Linear;
         ts.rewind_on_previous = true;
         ts.autoplay_enabled = true;
+        ts.skip_low_rated = SkipLowRated::TwoStars;
         ts.replay_gain_preamp_db = 4.0;
         ts.volume_normalization = VolumeNormalizationMode::ReplayGainAlbum;
         ts.normalization_level = NormalizationLevel::Loud;
@@ -2073,6 +2155,7 @@ mod tests {
         );
         assert!(p.rewind_on_previous);
         assert!(p.autoplay_enabled);
+        assert_eq!(p.skip_low_rated, SkipLowRated::TwoStars);
         assert_eq!(p.replay_gain_preamp_db, 4.0);
         assert_eq!(
             p.volume_normalization,
@@ -2106,6 +2189,7 @@ mod tests {
         src.crossfade_curve = crate::types::player_settings::CrossfadeCurve::ConstantGain;
         src.rewind_on_previous = true;
         src.autoplay_enabled = true;
+        src.skip_low_rated = SkipLowRated::ThreeStars;
         src.replay_gain_preamp_db = 4.0;
         src.volume_normalization = VolumeNormalizationMode::ReplayGainAlbum;
         src.normalization_level = NormalizationLevel::Loud;
@@ -2126,6 +2210,7 @@ mod tests {
         );
         assert!(ui.rewind_on_previous);
         assert!(ui.autoplay_enabled);
+        assert_eq!(ui.skip_low_rated, SkipLowRated::ThreeStars);
         assert_eq!(ui.replay_gain_preamp_db, 4.0);
         assert_eq!(
             ui.volume_normalization,
@@ -2160,6 +2245,7 @@ mod tests {
         ps.crossfade_curve = crate::types::player_settings::CrossfadeCurve::Linear;
         ps.rewind_on_previous = true;
         ps.autoplay_enabled = true;
+        ps.skip_low_rated = SkipLowRated::TwoStars;
         ps.replay_gain_preamp_db = 4.0;
         ps.replay_gain_fallback_db = 1.5;
         ps.replay_gain_fallback_to_agc = true;
@@ -2190,6 +2276,7 @@ mod tests {
         );
         assert!(ts.rewind_on_previous);
         assert!(ts.autoplay_enabled);
+        assert_eq!(ts.skip_low_rated, SkipLowRated::TwoStars);
         assert!((ts.replay_gain_preamp_db - 4.0).abs() < f32::EPSILON);
         assert!((ts.replay_gain_fallback_db - 1.5).abs() < f32::EPSILON);
         assert!(ts.replay_gain_fallback_to_agc);
@@ -2263,6 +2350,8 @@ mod tests {
             crossfade_bar_snap: live.crossfade_bar_snap,
             rewind_on_previous: live.rewind_on_previous,
             autoplay_enabled: live.autoplay_enabled,
+            sfx_volume: f64::from(live.sfx_volume),
+            skip_low_rated: live.skip_low_rated.as_label().into(),
             stream_format: live.stream_format.as_label().into(),
             stream_max_bitrate: live.stream_max_bitrate.as_label().into(),
             volume_normalization: live.volume_normalization.as_label().into(),

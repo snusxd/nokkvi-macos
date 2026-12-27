@@ -8,7 +8,12 @@
 //! - System actions: artwork rebuild, logout
 
 use iced::Task;
+use nokkvi_data::types::library_lists::LibraryList;
+#[cfg(test)]
+use nokkvi_data::types::toast::{Toast, ToastLevel};
 
+#[cfg(test)]
+use super::dynamic_accent::COVER_NOTE_DURATION;
 use crate::{Nokkvi, app_message::Message, views::settings::SettingsFocus};
 
 impl Nokkvi {
@@ -92,10 +97,16 @@ impl Nokkvi {
             player_bar_card_surface: self.settings.player_bar_card_surface.as_label().into(),
             player_bar_card_position: self.settings.player_bar_card_position.as_label().into(),
             player_bar_over_cover_auto_hide: self.settings.player_bar_over_cover_auto_hide,
+            player_in_pane: self.layout.bar_panel().is_some(),
             lock_pane_sizes: self.settings.lock_pane_sizes,
             nav_one_strip: self.settings.nav_one_strip,
+            nav_view_button: self.settings.nav_view_button,
             nav_menu_at_end: self.settings.nav_menu_at_end,
             scrollbar_visibility: crate::theme::scrollbar_visibility().as_label().into(),
+            queue_layout: self.settings.queue_layout.as_label().into(),
+            list_row_height: self.settings.list_row_height.as_label().into(),
+            list_spacing: self.settings.list_spacing.as_label().into(),
+            library_lists: self.settings.library_lists.clone(),
             icon_set: crate::theme::icon_set().as_label().into(),
             font_size_px: i64::from(crate::theme::font_size_px()),
             font_weight: crate::theme::font_weight().as_label().into(),
@@ -203,12 +214,82 @@ impl Nokkvi {
         Task::none()
     }
 
+    /// Close a number box the keyboard has left: for a menu, the tab highlight,
+    /// Theater Mode or another view, whose keys would run while the box still
+    /// looks open. Runs after every message, since each of those comes by many
+    /// routes. A dialog over the page keeps the box as it is for the way back.
+    pub(crate) fn settle_number_box(&mut self) -> Option<Task<Message>> {
+        (self.keys_off_settings() && self.settings_page.open_number_box().is_some())
+            .then(|| self.leave_number_box())
+    }
+
+    /// Whether the keyboard steers something other than the Settings page: a
+    /// menu, the tab highlight, Theater Mode or another view.
+    fn keys_off_settings(&self) -> bool {
+        self.current_view != crate::View::Settings
+            || self.open_menu.is_some()
+            || self.nav_focus.is_some()
+            || self.theater.active
+    }
+
+    /// Drop the drag of a Settings slider that will not come to its release:
+    /// what [`Self::settle_number_box`] closes a box for, a dialog over the
+    /// page, the window hidden to the tray, or a row no longer edited. Runs
+    /// after every message for the same reason, so a value only shown so far is
+    /// never applied by a button that comes up later.
+    pub(crate) fn settle_held_slider(&mut self) {
+        if self.settings_page.held_slider().is_none() {
+            return;
+        }
+        let elsewhere = self.keys_off_settings()
+            || self.screen != crate::Screen::Home
+            || self.tray_window_hidden
+            || self.top_modal().is_some();
+        self.settings_page.settle_held_slider(elsewhere);
+    }
+
+    /// Save what is typed in an open number box and close it, as a text field
+    /// would lose the keyboard.
+    fn leave_number_box(&mut self) -> Task<Message> {
+        if self.settings_page.open_number_box().is_none() {
+            return Task::none();
+        }
+        let saved = self.handle_settings(crate::views::SettingsMessage::NumberBoxSave);
+        self.settings_page.close_number_box();
+        saved
+    }
+
+    /// [`Self::leave_number_box`] for a click that gave `focused` the keyboard.
+    /// A saved Interface Scale can lay the page out another way, and the field
+    /// built anew there would come up without the keyboard: what was typed next
+    /// ran as hotkeys.
+    pub(crate) fn leave_number_box_for(
+        &mut self,
+        focused: Option<iced::widget::Id>,
+    ) -> Task<Message> {
+        let unsaved = self.settings_page.number_box_unsaved();
+        let saved = self.leave_number_box();
+        match focused.filter(|_| unsaved) {
+            // Beside the save's tasks, not after them: the resize starts a timer
+            // and artwork loads, and letters typed meanwhile ran as hotkeys.
+            Some(field) => Task::batch([crate::widgets::focus_text_input_id(field), saved]),
+            None => saved,
+        }
+    }
+
     /// Central dispatcher for every Settings-view message: routes nav /
     /// search / activation to the page state, and every `SettingsAction`
     /// write to its typed handler (general dispatch chain, WriteConfig,
     /// hotkeys, presets, logout).
     pub(crate) fn handle_settings(&mut self, msg: crate::views::SettingsMessage) -> Task<Message> {
-        use crate::views::SettingsMessage;
+        use crate::{views::SettingsMessage, widgets::settings_slider::SliderDrag};
+
+        // A click elsewhere, a step or another row: the number typed so far is
+        // saved before the message has its turn, as a field left would be.
+        if self.settings_page.saves_number_first(&msg) {
+            let saved = self.handle_settings(SettingsMessage::NumberBoxSave);
+            return Task::batch([saved, self.handle_settings(msg)]);
+        }
 
         // Mini-index pill click: precision-jump the detail pane to the
         // clicked section's header. Intercepted before the nav/dispatch
@@ -288,8 +369,28 @@ impl Nokkvi {
             self.settings_page.refresh_entries(&data);
             self.settings_page.config_dirty = false;
         }
+        let had_box = self.settings_page.open_number_box().is_some();
+        let slider_pressed = matches!(msg, SettingsMessage::SliderDrag(SliderDrag::Pressed(_)));
+        // Enter on a typed Interface Scale, or its slider let go, lays the rows
+        // out anew, and the one being edited could end up below the window.
+        let scale_before = ((had_box && matches!(msg, SettingsMessage::EditActivate))
+            || matches!(msg, SettingsMessage::SliderDrag(SliderDrag::Released)))
+        .then(|| self.ui_scale());
+        let held_until = self.settings_page.presses_held_until;
         let action = self.settings_page.update(msg, &data);
+        // A box opened with Enter from the search field takes the keyboard
+        // from it, or the digits go on into the search.
+        let box_takes_keys = !had_box && self.settings_page.open_number_box().is_some();
+        if box_takes_keys || slider_pressed {
+            // The click that opens it, or holds the slider, ends these too, one
+            // message later.
+            self.nav_focus = None;
+            self.open_menu = None;
+        }
         let task = match action {
+            crate::views::SettingsAction::None if box_takes_keys => {
+                super::components::unfocus_all()
+            }
             crate::views::SettingsAction::None => Task::none(),
             crate::views::SettingsAction::ExitSettings => self.handle_close_settings(),
             crate::views::SettingsAction::FocusHexInput => {
@@ -505,13 +606,16 @@ impl Nokkvi {
         };
 
         self.refresh_settings_entries_if_dirty();
+        self.settings_page.count_hold_from_now(held_until);
 
         // Detail-pane nav (Tab / Backspace / click / scrollbar seek): chain
         // a scroll task so the focused row stays in view. The sidebar and
         // sub-list paths skip this — only the right pane needs auto-scroll
         // (an open picker would otherwise re-scroll the dimmed background pane
         // on every cursor move).
-        if is_detail_nav
+        let rescaled =
+            scale_before.is_some_and(|before| (before - self.ui_scale()).abs() > f32::EPSILON);
+        if (is_detail_nav || rescaled)
             && self.settings_page.sub_list.is_none()
             && self.settings_page.font_sub_list.is_none()
             && self.settings_page.theme_sub_list.is_none()
@@ -519,6 +623,35 @@ impl Nokkvi {
             Task::batch([task, Self::detail_pane_scroll_task()])
         } else {
             task
+        }
+    }
+
+    /// Wear the theme picked in Browse Themes. A pick leaves the album art
+    /// switches alone (someone who likes the cover's colors picks themes too),
+    /// so its toast says what they still color, with nothing playing too: the
+    /// theme's own accent is on screen only until the next song.
+    #[cfg(test)]
+    pub(super) fn apply_theme_preset(&mut self, stem: &str, display_name: &str) {
+        if let Err(e) = crate::views::settings::presets::apply_theme(stem) {
+            tracing::warn!(" [SETTINGS] Failed to apply theme '{display_name}': {e}");
+            self.toast_warn(format!("Failed to apply theme '{display_name}': {e}"));
+            return;
+        }
+        tracing::info!(" [SETTINGS] Applied theme: {display_name}");
+        // Reload theme immediately (watcher suppresses internal writes)
+        crate::theme::reload_theme();
+        // This toast says it all: no notice for an edit it came on top of.
+        self.dynamic_accent.theme_edit = None;
+        self.settings_page.config_dirty = true;
+        match self.cover_follow().note() {
+            Some(note) => self.toast.push(
+                Toast::new(
+                    format!("Applied theme: {display_name}. {note}."),
+                    ToastLevel::Success,
+                )
+                .lasting(COVER_NOTE_DURATION),
+            ),
+            None => self.toast_success(format!("Applied theme: {display_name}")),
         }
     }
 
@@ -532,7 +665,7 @@ impl Nokkvi {
     /// overshooting on short ones (Theme) — and walks the focused row out of
     /// view. See [`crate::widgets::scroll_into_view`]. No-op when no row is
     /// focused (e.g. an empty list).
-    fn detail_pane_scroll_task() -> Task<Message> {
+    pub(super) fn detail_pane_scroll_task() -> Task<Message> {
         crate::widgets::scroll_into_view::center_in_scrollable(
             iced::widget::Id::new(crate::views::settings::DETAIL_SCROLLABLE_ID),
             iced::widget::Id::new(crate::views::settings::DETAIL_FOCUSED_ROW_ID),
@@ -630,7 +763,7 @@ impl Nokkvi {
     /// reload) and nothing else in the file moves. A key this write adds gets
     /// the row's description above it, outside `Clean`. Finishes through the
     /// slim `apply_visualizer_settings` path.
-    fn handle_visualizer_config_write(
+    pub(super) fn handle_visualizer_config_write(
         &mut self,
         key_str: String,
         value: crate::views::settings::items::SettingValue,
@@ -658,11 +791,7 @@ impl Nokkvi {
         };
         match result {
             Some(Ok((effect, after, written))) => {
-                if let Err(e) = written {
-                    tracing::warn!(" [SETTINGS] Failed to write config: {e}");
-                    self.toast_warn(format!("Failed to save setting: {e}"));
-                }
-                let apply_task = self.apply_visualizer_settings(after);
+                let apply_task = self.apply_visualizer_write(after, written);
                 let side_task = self.dispatch_settings_side_effect(effect);
                 Task::batch([apply_task, side_task])
             }
@@ -676,6 +805,20 @@ impl Nokkvi {
                 Task::none()
             }
         }
+    }
+
+    /// The visualizer the manager holds after a write is in effect whether or
+    /// not it reached config.toml, and the user is told when it did not.
+    fn apply_visualizer_write(
+        &mut self,
+        after: nokkvi_data::types::visualizer_config::VisualizerConfig,
+        written: anyhow::Result<()>,
+    ) -> Task<Message> {
+        if let Err(e) = written {
+            tracing::warn!(" [SETTINGS] Failed to write config: {e}");
+            self.toast_warn(format!("Failed to save setting: {e}"));
+        }
+        self.apply_visualizer_settings(after)
     }
 
     /// Slim apply path for a visualizer-only change: mirror it onto
@@ -838,6 +981,19 @@ impl Nokkvi {
             }
             return Task::none();
         }
+        // And for Show as a List (`library_lists`, `show_as_list`).
+        if let Some(view) = LibraryList::from_setting_key(&key) {
+            match value {
+                crate::views::settings::items::SettingValue::Bool(list) => {
+                    self.show_as_list(view, list);
+                    return self.covers_for_slots(view);
+                }
+                other => {
+                    tracing::warn!(" [SETTINGS] {key} takes on or off, got {other:?}");
+                }
+            }
+            return Task::none();
+        }
         if let Some(item) = crate::widgets::nav_bar::NavItem::from_setting_key(&key) {
             match value {
                 crate::views::settings::items::SettingValue::Bool(shown) => {
@@ -929,7 +1085,9 @@ impl Nokkvi {
         effect: nokkvi_data::services::settings_tables::SettingsSideEffect,
         settings: crate::app_message::LivePlayerSettings,
     ) -> Task<Message> {
+        let layout = self.settings.queue_layout;
         let state_task = self.handle_player_settings_loaded(settings);
+        self.queue_layout_changed(layout);
         let side_task = self.dispatch_settings_side_effect(effect);
         let autoplay_task = if autoplay_off {
             self.autoplay_went_off(false)
@@ -947,6 +1105,8 @@ impl Nokkvi {
     /// `crate::update::tests::settings` for direct unit coverage of the
     /// toast / light-mode / `LoadArtists` / verbose-config routing without
     /// having to stand up a full `AppService`.
+    ///
+    /// [`SettingsSideEffect::None`]: nokkvi_data::types::settings_side_effect::SettingsSideEffect::None
     pub(crate) fn dispatch_settings_side_effect(
         &mut self,
         effect: nokkvi_data::services::settings_tables::SettingsSideEffect,

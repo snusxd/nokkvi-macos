@@ -38,6 +38,16 @@ impl SongsPage {
             SongsMessage::SetOpenMenu,
             data.columns_at,
         );
+        let columns = data.list.menu(
+            columns,
+            &self.list_columns,
+            |column| {
+                (column == nokkvi_data::types::list_columns::SongsListColumn::AlbumHeaders
+                    && !self.sorted_by_album())
+                .then_some("(sort by Album or Artist)")
+            },
+            SongsMessage::List,
+        );
 
         // Auto-hide toolbar: collapse to a hairline when enabled and not
         // currently revealed (hover / active search / hotkey window).
@@ -83,10 +93,13 @@ impl SongsPage {
                         crate::widgets::SlotListPageMessage::CenterOnPlaying,
                     )));
                 }
+                btns.extend(data.layout_button(SongsMessage::List));
+
                 btns.push(HeaderButton::Menu(columns));
                 btns
             },
             // Roulette is main-pane only — see Albums view for rationale.
+            sort_actions: Vec::new(),
             on_roulette: if data.in_browsing_panel {
                 None
             } else {
@@ -140,9 +153,8 @@ impl SongsPage {
             header,
         );
 
-        use crate::widgets::slot_list::{SlotListConfig, slot_list_view_with_scroll};
+        use crate::widgets::slot_list::SlotListConfig;
 
-        let select_header_visible = data.chrome.select_visible;
         let slot_list_chrome = data.chrome.height();
 
         // Create layout config BEFORE empty checks to route empty states through
@@ -163,11 +175,11 @@ impl SongsPage {
             return widgets::base_slot_list_empty_state(header, "Loading...", &layout_config);
         }
 
-        // If no songs match search, show message but keep the header
+        // Nothing to show: say why, but keep the header
         if data.songs.is_empty() {
             return widgets::base_slot_list_empty_state(
                 header,
-                "No songs match your search.",
+                self.common.empty_message(Noun::SONG),
                 &layout_config,
             );
         }
@@ -177,6 +189,48 @@ impl SongsPage {
         let config =
             SlotListConfig::with_dynamic_slots(data.window_height, data.chrome.effective())
                 .with_modifiers(data.modifiers);
+
+        let slot_list_content = match (data.columns, self.common.slot_list.list()) {
+            (Some(ticks), Some(list)) => self.list(&data, list.viewport(), config, ticks),
+            _ => self.slots(&data, &config),
+        };
+
+        // The artwork column, unless the pane layout's Browsing Art pane draws
+        // this panel in the view's place.
+        let artwork_content = data.chrome.show_artwork.then(|| {
+            let (menu_open, menu_position, on_menu_change) =
+                crate::widgets::context_menu::artwork_panel_open_state(
+                    crate::View::Songs,
+                    data.open_menu,
+                    SongsMessage::SetOpenMenu,
+                );
+            self.artwork_panel(
+                &data,
+                crate::widgets::base_slot_list_layout::PanelShape::FollowColumnMode,
+            )
+            .with_menu(menu_open, menu_position, on_menu_change)
+        });
+
+        crate::widgets::base_slot_list_layout::base_slot_list_layout_with_handle(
+            &layout_config,
+            header,
+            slot_list_content,
+            artwork_content,
+            Some(SongsMessage::ArtworkColumnDrag),
+            Some(SongsMessage::ArtworkColumnVerticalDrag),
+        )
+    }
+
+    /// The view's rows as slots.
+    fn slots<'a>(
+        &'a self,
+        data: &SongsViewData<'a>,
+        config: &crate::widgets::slot_list::SlotListConfig,
+    ) -> Element<'a, SongsMessage> {
+        use crate::widgets::slot_list::slot_list_view_with_scroll;
+
+        let select_header_visible = data.chrome.select_visible;
+        let stable_viewport = data.stable_viewport;
 
         // Capture values needed in closure
         let songs = data.songs;
@@ -189,9 +243,9 @@ impl SongsPage {
         let slot_list_content = slot_list_view_with_scroll(
             &self.common.slot_list,
             songs,
-            &config,
-            SongsMessage::SlotList(crate::widgets::SlotListPageMessage::ScrollUp),
-            SongsMessage::SlotList(crate::widgets::SlotListPageMessage::ScrollDown),
+            config,
+            SongsMessage::SlotList(crate::widgets::SlotListPageMessage::NavigateUp),
+            SongsMessage::SlotList(crate::widgets::SlotListPageMessage::NavigateDown),
             crate::views::scroll_seek_msg(songs.len(), SongsMessage::SlotList),
             Some(crate::widgets::slot_list::SlotHoverCallback::for_slot_list(
                 SongsMessage::SlotList,
@@ -478,7 +532,7 @@ impl SongsPage {
                 let slot_button = crate::widgets::slot_list::primary_slot_button(
                     clickable,
                     &ctx,
-                    data.stable_viewport,
+                    stable_viewport,
                     SongsMessage::SlotList,
                 );
 
@@ -502,33 +556,7 @@ impl SongsPage {
         );
 
         // Wrap slot list content with standard background
-        use crate::widgets::slot_list::slot_list_background_container;
-        let slot_list_content = slot_list_background_container(slot_list_content);
-
-        // The artwork column, unless the pane layout's Browsing Art pane draws
-        // this panel in the view's place.
-        let artwork_content = data.chrome.show_artwork.then(|| {
-            let (menu_open, menu_position, on_menu_change) =
-                crate::widgets::context_menu::artwork_panel_open_state(
-                    crate::View::Songs,
-                    data.open_menu,
-                    SongsMessage::SetOpenMenu,
-                );
-            self.artwork_panel(
-                &data,
-                crate::widgets::base_slot_list_layout::PanelShape::FollowColumnMode,
-            )
-            .with_menu(menu_open, menu_position, on_menu_change)
-        });
-
-        crate::widgets::base_slot_list_layout::base_slot_list_layout_with_handle(
-            &layout_config,
-            header,
-            slot_list_content,
-            artwork_content,
-            Some(SongsMessage::ArtworkColumnDrag),
-            Some(SongsMessage::ArtworkColumnVerticalDrag),
-        )
+        crate::widgets::slot_list::slot_list_background_container(slot_list_content)
     }
 
     /// The view's artwork panel: the centred song's cover (its album's, or
@@ -536,6 +564,8 @@ impl SongsPage {
     /// Drawn in the view's own artwork column
     /// ([`PanelShape::FollowColumnMode`]) and, with the pane layout's
     /// Browsing Art pane on screen, in that pane instead, at the pane's shape.
+    ///
+    /// [`PanelShape::FollowColumnMode`]: crate::widgets::base_slot_list_layout::PanelShape::FollowColumnMode
     pub(crate) fn artwork_panel<'a>(
         &'a self,
         data: &SongsViewData<'a>,

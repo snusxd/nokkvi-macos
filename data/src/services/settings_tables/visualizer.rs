@@ -30,8 +30,8 @@
 //! row-value ↔ dispatch-arm agreement for every entry.
 //!
 //! Each row resets to its `read_field` over `VisualizerConfig::default()`
-//! (the table's `shipped:`), so the row defaults can never drift from the
-//! config defaults.
+//! (the table's `shipped:`), so the row defaults can never drift from what a
+//! new install starts with.
 
 use crate::{
     define_settings,
@@ -527,7 +527,7 @@ define_settings! {
             ui_meta: {
                 label: "Peak Fall Speed",
                 category: "Bars",
-                subtitle: Some("How fast peaks drop in fall/fall_accel modes. 1 = slow, 20 = fast. No effect in fade mode"),
+                subtitle: Some("How fast peaks drop in fall and fall-accel modes. Lower is slower, higher is faster. No effect in fade mode"),
                 min: 1,
                 max: 20,
                 step: 1, unit: "",

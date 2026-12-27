@@ -309,7 +309,7 @@ impl Nokkvi {
             }
             HotkeyMessage::AddToQueue => self.handle_add_to_queue(),
             HotkeyMessage::SaveQueueAsPlaylist => self.handle_save_queue_as_playlist(),
-            HotkeyMessage::RemoveFromQueue => self.handle_remove_from_queue(),
+            HotkeyMessage::RemoveFromQueue => self.handle_remove_from_queue_key(),
             HotkeyMessage::ClearQueue => self.handle_clear_queue(),
             HotkeyMessage::FocusSearch => self.handle_focus_search(),
             HotkeyMessage::IncreaseRating => self.handle_increase_rating(),
@@ -766,6 +766,21 @@ impl Nokkvi {
             key
         };
 
+        // Escape always reaches the dispatcher: it closes overlays / clears
+        // search. Read up here so every guard block below can ask it.
+        let is_escape = matches!(
+            key,
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
+        );
+        // An open menu closed on this press: one press, one meaning, ahead of
+        // a hotkey capture too, or the press would end that as well.
+        // The event status can't say so here, as a focused text field
+        // captures Escape too and that press still closes its modal.
+        if is_escape && crate::widgets::menu_dismiss::take_escape() {
+            self.stamp_theater_activity();
+            return Task::none();
+        }
+
         // If settings is in hotkey capture mode, forward the raw event there
         // instead of dispatching it as a normal hotkey action
         if self.settings_page.capturing_hotkey.is_some() {
@@ -821,12 +836,6 @@ impl Nokkvi {
             None => {}
         }
 
-        // Escape always reaches the dispatcher: it closes overlays / clears
-        // search. Hoisted (with Tab) so the guard blocks below can read them.
-        let is_escape = matches!(
-            key,
-            iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
-        );
         let is_tab = matches!(
             key,
             iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab)
@@ -1048,10 +1057,9 @@ impl Nokkvi {
 
         // The panes are up and none shows the focused view (a layout without
         // a main pane): a key aimed at that view's list does nothing. A
-        // modal on top keeps its own keys (the gate above).
-        if top_modal.is_none()
-            && resolved_action.is_some_and(crate::update::layout::needs_a_drawn_list)
-            && !self.keyboard_has_list()
+        // modal on top keeps its own keys (the gate above), and Theater Mode
+        // has sorted its own (its card's volume keys need no list).
+        if top_modal.is_none() && resolved_action.is_some_and(|action| self.lacks_its_list(action))
         {
             return Task::none();
         }
@@ -1079,6 +1087,48 @@ impl Nokkvi {
             Some(msg) => self.update(msg),
             None => Task::none(),
         }
+    }
+
+    /// What the open number box in Settings does with a key press, `None` for one
+    /// that isn't its own: the arrows, Escape, Tab, Delete and every chord keep
+    /// their meaning, and a dialog or a text field has the keys to itself. The box
+    /// is closed wherever else they go (`settle_number_box`). Read by the character the press types, since the key
+    /// alone calls the keypad's 1 End and `%` a 5. A character that is no part of
+    /// a number does nothing: its hotkey would act on a view out of sight.
+    pub(super) fn number_box_key(
+        &mut self,
+        key: &iced::keyboard::Key,
+        typed: Option<char>,
+        modifiers: iced::keyboard::Modifiers,
+        status: iced::event::Status,
+        repeat: bool,
+    ) -> Option<Task<Message>> {
+        use iced::keyboard::{Key, key::Named};
+
+        use crate::views::{SettingsMessage, settings::NumberKey};
+
+        if self.settings_page.open_number_box().is_none()
+            || status == iced::event::Status::Captured
+            || self.top_modal().is_some()
+        {
+            return None;
+        }
+        let chord = modifiers.control() || modifiers.alt() || modifiers.logo();
+        let message = match key {
+            // A held Enter would save, then close the box, then open it again.
+            Key::Named(Named::Enter) if repeat => return Some(Task::none()),
+            Key::Named(Named::Enter) => SettingsMessage::EditActivate,
+            _ if chord => return None,
+            Key::Named(Named::Backspace) if !modifiers.shift() => {
+                SettingsMessage::NumberBoxKey(NumberKey::Backspace)
+            }
+            _ => match typed {
+                Some(c) => SettingsMessage::NumberBoxKey(NumberKey::Char(c)),
+                None if matches!(key, Key::Character(_)) => return Some(Task::none()),
+                None => return None,
+            },
+        };
+        Some(self.handle_settings(message))
     }
 
     /// The action a key press fires: its binding, then the tab order while

@@ -79,8 +79,8 @@ pub enum View {
     Playlists,
     Radios,
     /// Harbour home / landing view. A start-view-eligible top-level destination
-    /// reached via a pinned longship button (right edge of the top nav, bottom
-    /// of the side nav) rather than a regular `NAV_TABS` tab — so it maps to
+    /// with a place of its own among the navigation's tabs
+    /// (`nav_bar::NavFocus::Harbour`) but no `NAV_TABS` entry — so it maps to
     /// `None` in the `View ↔ NavView` conversions. It IS a slot-list view: it
     /// impls `ViewPage` and `view_page(View::Harbour)` returns its page (unlike
     /// Settings, which returns `None`), so the generic slot-list handlers
@@ -226,6 +226,9 @@ pub struct Nokkvi {
     pub cached_storage: Option<nokkvi_data::services::state_storage::StateStorage>,
     /// The saved accounts and the one in use (`update/accounts.rs`).
     pub accounts: crate::state::AccountsState,
+    /// What this launch last told the user config.toml holds that can't be
+    /// read, so an account switch doesn't say it again.
+    pub told_config_notice: Option<String>,
 
     // -------------------------------------------------------------------------
     // Screen/Navigation State
@@ -321,6 +324,8 @@ pub struct Nokkvi {
     /// Over the Cover: when the player bar lifted over a cover shows (see
     /// `update/bar_over_cover.rs`). Transient, never persisted.
     pub lifted_bar: crate::state::LiftedBarState,
+    /// The Now Playing card's keys, held still under the pointer.
+    pub card_hold: crate::state::CardHold,
     /// MilkDrop mode: the preset library, the load pipeline and the state
     /// shared with the render side (see `update/milkdrop.rs`).
     pub milkdrop: crate::state::MilkdropState,
@@ -488,6 +493,8 @@ pub struct Nokkvi {
     /// Find-and-expand chain cluster: in-flight target + center-only flag +
     /// post-load top pin (per-field docs on `PendingExpandState`).
     pub pending_expand: crate::state::PendingExpandState,
+    /// What the paged views' lists wait for from the server.
+    pub list_loading: crate::state::ListLoading,
     /// Extracted backend server version (e.g. from Navidrome)
     pub server_version: Option<String>,
     /// What nokkvi's own player row on the server forces on its streams (a
@@ -601,6 +608,7 @@ impl Default for Nokkvi {
             app_service: None,
             cached_storage,
             accounts,
+            told_config_notice: None,
             sfx_engine: nokkvi_data::audio::SfxEngine::default(),
             screen: Screen::Login,
             current_view: View::Queue,
@@ -632,6 +640,7 @@ impl Default for Nokkvi {
             pending_mode_commits: 0,
             playlist_appends: crate::state::PlaylistAppendQueue::default(),
             pending_expand: crate::state::PendingExpandState::default(),
+            list_loading: crate::state::ListLoading::default(),
             server_version: None,
             server_player_override: None,
             open_subsonic_extensions: None,
@@ -650,6 +659,7 @@ impl Default for Nokkvi {
             nav_line_form: crate::widgets::nav_bar::LineForm::default(),
             theater: crate::state::TheaterState::default(),
             lifted_bar: crate::state::LiftedBarState::default(),
+            card_hold: crate::state::CardHold::default(),
             milkdrop: crate::state::MilkdropState::default(),
             dynamic_accent: crate::state::DynamicAccentState::default(),
             waveform: crate::state::WaveformState::default(),
@@ -803,6 +813,7 @@ impl Nokkvi {
                 physical_key,
                 modifiers,
                 repeat,
+                text,
                 ..
             }) => {
                 let key = hotkeys::layout_independent_key(
@@ -810,8 +821,9 @@ impl Nokkvi {
                     &physical_key,
                 );
                 let unnamed = hotkeys::unnamed_key_code(&key, &physical_key);
+                let typed = hotkeys::typed_char(text.as_deref());
                 Some(Message::RawKeyEvent(
-                    key, unnamed, modifiers, status, repeat,
+                    key, unnamed, modifiers, status, repeat, typed,
                 ))
             }
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
@@ -825,9 +837,12 @@ impl Nokkvi {
             Event::Window(iced::window::Event::Resized(size)) => {
                 Some(Message::WindowResized(size.width, size.height))
             }
-            Event::Window(iced::window::Event::Rescaled(scale_factor)) => {
-                Some(Message::ScaleFactorChanged(scale_factor))
-            }
+            // A window that opens scaled says so only here: `Rescaled` is for a
+            // change after that.
+            Event::Window(
+                iced::window::Event::Opened { scale_factor, .. }
+                | iced::window::Event::Rescaled(scale_factor),
+            ) => Some(Message::ScaleFactorChanged(scale_factor)),
             // Window focus changes: gate the auto-hide toolbar's transient
             // reveals so a mid-reveal toolbar can't strand expanded behind
             // another app's window (its `on_exit` can't fire on an unfocused
@@ -879,10 +894,11 @@ impl Nokkvi {
         let theater_events = if self.theater.active {
             event::listen_with(|event, _status, _window| match event {
                 Event::Mouse(
-                    iced::mouse::Event::CursorMoved { .. }
-                    | iced::mouse::Event::WheelScrolled { .. }
-                    | iced::mouse::Event::ButtonPressed(_),
+                    iced::mouse::Event::CursorMoved { .. } | iced::mouse::Event::ButtonPressed(_),
                 ) => Some(Message::Theater(app_message::TheaterMessage::Activity)),
+                Event::Mouse(iced::mouse::Event::WheelScrolled { .. }) => {
+                    Some(Message::Theater(app_message::TheaterMessage::Wheel))
+                }
                 _ => None,
             })
         } else {
@@ -1318,12 +1334,30 @@ impl Nokkvi {
     /// Sort radio stations based on current sort order (client-side). Same
     /// short-circuit and `sort_by_cached_key` policy as `sort_queue_songs`.
     pub fn sort_radio_stations(&mut self) {
+        if !self.order_radio_stations() {
+            return;
+        }
+
+        // The reverse (or a reload that changed the count) moves every station
+        // to a new index, so the click's absolute positions name other stations
+        // now. `handle_set_offset` below clears only the focus marker — the
+        // selection set and its anchor have to go too, or the ring lands on the
+        // wrong station, or nowhere (a non-empty set suppresses the center ring).
+        self.radios_page.common.clear_selection_for_refresh();
+        self.radios_page
+            .common
+            .handle_set_offset(0, self.library.radio_stations.len());
+    }
+
+    /// Put the stations in the current order, the view's place left alone.
+    /// `false` when they are in it already.
+    pub(crate) fn order_radio_stations(&mut self) -> bool {
         let ascending = self.radios_page.common.sort_ascending;
         let len = self.library.radio_stations.len();
         let signature = (ascending, len);
 
         if self.radios_page.last_sort_signature == Some(signature) {
-            return;
+            return false;
         }
 
         debug!(
@@ -1340,16 +1374,7 @@ impl Nokkvi {
         }
 
         self.radios_page.last_sort_signature = Some(signature);
-
-        // The reverse (or a reload that changed the count) moves every station
-        // to a new index, so the click's absolute positions name other stations
-        // now. `handle_set_offset` below clears only the focus marker — the
-        // selection set and its anchor have to go too, or the ring lands on the
-        // wrong station, or nowhere (a non-empty set suppresses the center ring).
-        self.radios_page.common.clear_selection_for_refresh();
-        self.radios_page
-            .common
-            .handle_set_offset(0, self.library.radio_stations.len());
+        true
     }
 
     // =========================================================================
@@ -1362,6 +1387,31 @@ impl Nokkvi {
     /// an offset (the last tick's `PlaybackState::seekable`).
     pub(crate) fn seek_available(&self) -> bool {
         !self.active_playback.is_radio() && self.playback.seekable
+    }
+
+    /// The playhead every seek bar draws: the clock, and whether it moves.
+    pub(crate) fn playhead(&self) -> crate::widgets::progress_bar::Playhead {
+        use crate::{
+            state::SeekRequest,
+            widgets::progress_bar::{Motion, PlayId, Playhead},
+        };
+        let motion = match self.seek.awaited() {
+            Some(SeekRequest::Absolute(_)) => Motion::Seeking,
+            None if self.transport_running() => Motion::Running,
+            // A step's place is not known until it lands.
+            Some(SeekRequest::Relative(_)) | None => Motion::Resting,
+        };
+        Playhead {
+            secs: self.playback.playhead_secs(),
+            motion,
+            play: PlayId {
+                row: self
+                    .queue_current
+                    .entry_id
+                    .filter(|_| self.active_playback.is_queue()),
+                lap: self.playback.laps,
+            },
+        }
     }
 
     pub fn toast_info(&mut self, msg: impl Into<String>) {
@@ -1686,11 +1736,10 @@ pub fn main() -> iced::Result {
     // as it creates the window, before the settings load. So is the rest of
     // the look (rounded corners, row density, the strip, ...): a launch that
     // lands on the login screen loads no settings until a login, and drew the
-    // atomics' static values there (`theme::apply_settings_look`).
-    let config = nokkvi_data::services::toml_settings_io::read_toml_settings()
-        .ok()
-        .flatten();
-    let startup = nokkvi_data::services::settings::startup_live_settings(config.as_ref());
+    // atomics' static values there (`theme::apply_settings_look`). The panes,
+    // the card and the columns are the app's own state: `boot` starts it on
+    // them.
+    let startup = nokkvi_data::services::settings::startup_settings();
     update::seed_startup_ui_scale(startup.ui_scale);
     theme::apply_settings_look(&startup);
     // Apply the configured Theme Mode (Dark / Light / Auto) before the window
@@ -1699,7 +1748,7 @@ pub fn main() -> iced::Result {
 
     // `.settings()` replaces the whole struct, so it comes before the
     // builders below that fill in fonts and antialiasing.
-    iced::daemon(boot, Nokkvi::update, Nokkvi::view)
+    iced::daemon(move || boot(&startup), Nokkvi::update, Nokkvi::view)
         .settings(iced::Settings {
             line_height: theme::UI_LINE_HEIGHT,
             ..iced::Settings::default()
@@ -1847,7 +1896,7 @@ fn build_ipc_cli_args(verb: &str, positional: Option<&str>) -> serde_json::Value
 /// nokkvi instance, print the response, exit.
 ///
 /// Returns on success. Errors print to stderr and call
-/// [`std::process::exit(1)`] — we don't return `Err(iced::Error)` because the
+/// [`std::process::exit`]`(1)` — we don't return `Err(iced::Error)` because the
 /// caller would otherwise initialize iced just to surface the error.
 ///
 /// Exit codes:
@@ -2078,8 +2127,11 @@ fn refuse_starting_launch() -> ! {
 /// subscriptions (see `reference-iced/winit/src/lib.rs::run` — `runtime.run`
 /// happens at line ~119, `runtime.track(... subscriptions ...)` at ~123), so
 /// the `ResumeSession` message lands before any `Tick` would fire.
-fn boot() -> (Nokkvi, Task<Message>) {
-    let state = Nokkvi::default();
+fn boot(
+    startup: &nokkvi_data::types::player_settings::LivePlayerSettings,
+) -> (Nokkvi, Task<Message>) {
+    let mut state = Nokkvi::default();
+    state.start_on_saved_look(startup);
     let auto_login = state.should_auto_login;
     let (_id, open_task) = iced::window::open(main_window_settings());
     // Fire-and-forget cleanup of MPRIS art cache files for dead nokkvi PIDs.
@@ -2138,6 +2190,11 @@ pub(crate) fn main_window_settings() -> iced::window::Settings {
             titlebar_transparent: true,
             fullsize_content_view: true,
         },
+        // Wide enough for the layout a new install starts with: a cover as
+        // wide as the window is tall, and a list of ~500 px beside it, where
+        // every control still has its room. A compositor that places windows
+        // itself resizes it, and GNOME and KDE cap it to a smaller screen.
+        size: iced::Size::new(1280.0, 760.0),
         // Routed via `Message::WindowCloseRequested` so close-to-tray can
         // close + reopen the window instead of exiting the runtime.
         exit_on_close_request: false,

@@ -88,6 +88,9 @@ pub struct QueueManager {
     /// queue replace, a reload). An id whose row was removed since stays
     /// behind harmlessly: `entry_id`s are never reused within a session.
     pub(crate) autoplay_entries: HashSet<u64>,
+    /// The row that was playing when the queue last ran out
+    /// ([`Self::run_out`]).
+    ended_row: Option<u64>,
     /// What the queue holds that storage doesn't yet, for the writer
     /// ([`saver`]).
     pub(crate) unsaved: Unsaved,
@@ -247,6 +250,13 @@ fn order_is_identity_permutation(order: &[usize], len: usize) -> bool {
     PlayOrder::is_full_permutation(order, len)
 }
 
+/// What a reorder of the whole queue does to a shuffled play order.
+#[derive(Clone, Copy)]
+enum PlayOrderAfter {
+    Kept,
+    Reshuffled,
+}
+
 impl QueueManager {
     pub fn new(storage: StateStorage) -> Result<Self> {
         let (queue, pool, dirty) = Self::load_persisted(&storage);
@@ -260,6 +270,7 @@ impl QueueManager {
             max_history_size: 100,
             next_entry_id,
             autoplay_entries: HashSet::new(),
+            ended_row: None,
             unsaved: Unsaved::Nothing,
             save_wake: std::sync::Arc::default(),
         };
@@ -284,6 +295,7 @@ impl QueueManager {
         self.pool = pool;
         self.playback_history.clear();
         self.autoplay_entries.clear();
+        self.ended_row = None;
         // What was unsaved belonged to the queue the claim replaced (the
         // claim flushed it first).
         self.unsaved = Unsaved::Nothing;
@@ -902,6 +914,41 @@ impl QueueManager {
             return self.shuffle_queue();
         }
 
+        debug!(
+            " [QUEUE] Queue sorted by {:?} ({})",
+            mode,
+            if ascending { "ASC" } else { "DESC" }
+        );
+        // The key is the one the UI sorts its rows by at once
+        // (`QueueSortMode::sort_key`), so the Queue view's order is the
+        // order that plays and the view's next reload moves nothing. A row
+        // whose song is missing from the pool (the projection never shows
+        // it) keys as `None` and goes first.
+        self.reorder_rows(PlayOrderAfter::Reshuffled, |rows, pool| {
+            rows.sort_by_cached_key(|row| {
+                pool.get(&row.song_id)
+                    .map(|song| mode.sort_key(ascending, song))
+            });
+        })
+    }
+
+    /// Put the rows in `order` (their `entry_id`s), any it does not name after
+    /// them. Under shuffle the songs still play in the order they had.
+    pub fn arrange_rows(&mut self, order: &[u64]) -> NextTrackResetEffect {
+        if self.queue.rows.is_empty() {
+            return NextTrackResetEffect::new();
+        }
+        self.reorder_rows(PlayOrderAfter::Kept, |rows, _| {
+            crate::utils::reorder::put_back(rows, order, |row| row.entry_id);
+        })
+    }
+
+    /// Reorder the whole queue around the playing row, which stays current.
+    fn reorder_rows(
+        &mut self,
+        play_order: PlayOrderAfter,
+        reorder: impl FnOnce(&mut [QueueRow], &SongPool),
+    ) -> NextTrackResetEffect {
         let mut tx = self.write();
         // The sort_by closure needs a disjoint borrow of `pool` and
         // `queue.rows`. Field-disjoint borrows work through a real
@@ -914,37 +961,30 @@ impl QueueManager {
             .and_then(|idx| qm.queue.rows.get(idx))
             .map(|r| r.entry_id);
 
+        let shuffled = qm.queue.shuffle.then(|| qm.capture_play_order_entry_ids());
+
         // Sort whole rows — per-row identity (entry_id) follows the row
         // through the sort by construction. Take the backing storage out
         // via `mem::take` so the closure can borrow `pool` immutably
         // without overlapping these mutable accesses.
-        //
-        // The key is the one the UI sorts its rows by at once
-        // (`QueueSortMode::sort_key`), so the Queue view's order is the
-        // order that plays and the view's next reload moves nothing. A row
-        // whose song is missing from the pool (the projection never shows
-        // it) keys as `None` and goes first.
         let mut rows_buf = std::mem::take(&mut qm.queue.rows);
-        let pool = &qm.pool;
-        rows_buf.sort_by_cached_key(|row| {
-            pool.get(&row.song_id)
-                .map(|song| mode.sort_key(ascending, song))
-        });
+        reorder(&mut rows_buf, &qm.pool);
         qm.queue.rows = rows_buf;
 
         // Re-anchor the cursor on the playing row's new physical position (by
         // its entry id: the song can be queued twice) and rebuild the order
         // for the new physical layout.
         let new_row = playing_row.and_then(|entry_id| qm.index_of_entry(entry_id));
-        qm.rebuild_order_and_set_cursor(new_row);
-        if qm.queue.shuffle {
-            qm.shuffle_order();
+        match (shuffled, play_order) {
+            (Some(played), PlayOrderAfter::Kept) => {
+                qm.rebuild_order_from_play_sequence(&played, new_row);
+            }
+            (Some(_), PlayOrderAfter::Reshuffled) => {
+                qm.rebuild_order_and_set_cursor(new_row);
+                qm.shuffle_order();
+            }
+            (None, _) => qm.rebuild_order_and_set_cursor(new_row),
         }
-        debug!(
-            " [QUEUE] Queue sorted by {:?} ({})",
-            mode,
-            if ascending { "ASC" } else { "DESC" }
-        );
         tx.commit_save_order()
     }
 
@@ -1062,6 +1102,19 @@ impl QueueManager {
         tx.commit_no_save()
     }
 
+    /// The queue ended with `ended`: no row is current. The row is kept for the
+    /// next Play ([`Self::ended_row`]), named before Consume takes it.
+    pub fn run_out(&mut self, ended: Option<u64>) -> NextTrackResetEffect {
+        self.ended_row = ended;
+        self.reposition_to_index(None)
+    }
+
+    /// The row the queue last ended with, while the queue still holds it.
+    pub fn ended_row(&self) -> Option<u64> {
+        self.ended_row
+            .filter(|&entry_id| self.index_of_entry(entry_id).is_some())
+    }
+
     /// "Play from here" that begins a NEW playback session: reposition onto
     /// `index` and, under shuffle, re-anchor the play order so the chosen
     /// track becomes the head of a fresh shuffle (every remaining track
@@ -1106,62 +1159,21 @@ impl QueueManager {
     //  Queue Item Operations
     // ══════════════════════════════════════════════════════════════════════
 
-    /// Move a song from one position to another in the queue.
-    /// Used for drag-and-drop reordering.
-    /// Re-anchors the play cursor so the currently-playing song isn't lost.
+    /// [`Self::move_batch_by_entry_ids`] for one row by its place, above the
+    /// row at `to`. For tests: a caller outside the lock names rows by
+    /// `entry_id`, since its places can be stale.
+    #[cfg(test)]
     pub fn move_item(&mut self, from: usize, to: usize) -> NextTrackResetEffect {
         let len = self.queue.rows.len();
-        if from >= len || to > len || from == to {
+        if to > len || from == to {
             return NextTrackResetEffect::new();
         }
-
-        let mut tx = self.write();
-        // Under shuffle, snapshot the play-order as stable entry_ids BEFORE
-        // the physical move so the upcoming random order can be reproduced
-        // afterward — a move must not re-randomize next-up.
-        let play_order_eids = if tx.queue.shuffle {
-            Some(tx.capture_play_order_entry_ids())
-        } else {
-            None
+        let target = match self.entry_id_at(to) {
+            Some(row) => MoveBatchTarget::AboveEntry(row),
+            None => MoveBatchTarget::BelowEntry(self.entry_id_at(len - 1).expect("a last row")),
         };
-
-        // Track the playing song's physical position through the move so
-        // the cursor can re-anchor onto it after the order rebuild.
-        let cur_before = tx.queue.current_index();
-
-        let row = tx.queue.rows.remove(from);
-        let insert_at = if from < to { to - 1 } else { to };
-        // Per-row identity (entry_id) moves with the row by construction.
-        tx.queue.rows.insert(insert_at, row);
-
-        let cur_after = cur_before.map(|cur| {
-            if cur == from {
-                // The playing song itself was moved
-                insert_at
-            } else if from < cur && cur <= insert_at {
-                // Item moved forward past the playing song — playing song shifts back
-                cur - 1
-            } else if insert_at <= cur && cur < from {
-                // Item moved backward past the playing song — playing song shifts forward
-                cur + 1
-            } else {
-                cur
-            }
-        });
-
-        // Rebuild order after move (indices changed). Under shuffle, splice
-        // the moved row inside the existing order instead of reshuffling the
-        // whole tail so the user's manual move sticks and next-up stays
-        // deterministic.
-        match play_order_eids {
-            Some(eids) => tx.rebuild_order_from_play_sequence(&eids, cur_after),
-            None => tx.rebuild_order_and_set_cursor(cur_after),
-        }
-        debug!(
-            "📦 [QUEUE] Moved item from {} to {} (inserted at {})",
-            from, to, insert_at
-        );
-        tx.commit_save_order()
+        let moved: Vec<u64> = self.entry_id_at(from).into_iter().collect();
+        self.move_batch_by_entry_ids(&moved, target)
     }
 
     /// Multi-row reorder addressed by per-row `entry_id`s. Drift-immune
@@ -1169,8 +1181,7 @@ impl QueueManager {
     /// queue position resolution happens under the write guard, not at the
     /// dispatch site, so a stale UI snapshot cannot send a wrong raw index.
     ///
-    /// The moved rows keep their `entry_id`s (mirroring [`Self::move_item`]'s
-    /// single-row preservation), so a follow-up action that addresses any
+    /// The moved rows keep their `entry_id`s, so a follow-up action that addresses any
     /// of them by `entry_id` still resolves correctly before the projection
     /// catches up.
     ///
@@ -1199,19 +1210,20 @@ impl QueueManager {
             return NextTrackResetEffect::new();
         }
 
-        // Resolve target → raw position BEFORE any removal. `End` and an
-        // unknown `AboveEntry` both fall through to "append".
-        let target_idx = match target {
-            MoveBatchTarget::AboveEntry(eid) => {
-                self.index_of_entry(eid).unwrap_or(self.queue.rows.len())
-            }
-            MoveBatchTarget::End => self.queue.rows.len(),
+        // Resolve target → raw position BEFORE any removal. A target row that
+        // left the queue meanwhile (Consume, a removal) moves nothing: the
+        // rows were not sent to the end.
+        let (eid, below) = match target {
+            MoveBatchTarget::AboveEntry(eid) => (eid, 0),
+            MoveBatchTarget::BelowEntry(eid) => (eid, 1),
+        };
+        let Some(target_idx) = self.index_of_entry(eid).map(|idx| idx + below) else {
+            return NextTrackResetEffect::new();
         };
 
         // Capture the playing row's `entry_id` so current_index can be
         // restored by identity (not by position arithmetic) after the
-        // reorder. Handles the duplicate-row case `move_item`'s
-        // position-arithmetic cannot.
+        // reorder.
         let current_entry_id = self
             .queue
             .current_index()
@@ -1221,7 +1233,7 @@ impl QueueManager {
 
         // Under shuffle, snapshot the play-order as stable entry_ids BEFORE
         // the physical reorder so the upcoming random order can be reproduced
-        // afterward (mirrors `move_item`).
+        // afterward: a move must not re-randomize next-up.
         let play_order_eids = if tx.queue.shuffle {
             Some(tx.capture_play_order_entry_ids())
         } else {
@@ -1256,43 +1268,58 @@ impl QueueManager {
         tx.commit_save_order()
     }
 
-    /// Insert songs right after the currently playing position ("Play Next").
-    /// If nothing is playing, appends to the end.
-    /// Does NOT change `current_index` — the currently playing song stays the same.
-    pub fn insert_after_current(&mut self, mut songs: Vec<Song>) -> NextTrackResetEffect {
-        self.assign_original_positions(&mut songs);
-        let count = songs.len();
-        let fresh_entry_ids = self.allocate_entry_ids(count);
+    /// Play Next for rows of the queue: move them right after the current row,
+    /// in the order given (to the end with no current row). The current row
+    /// itself stays: taken out, the cursor would name the row after it while
+    /// the engine plays on. An unknown `entry_id` is skipped and a repeated
+    /// one counts once.
+    ///
+    /// The rows keep their `entry_id`s, as every move does: the UI's
+    /// selection and its order from before a sort name them by it. An
+    /// Autoplay row among them loses its mark, or Autoplay going off would
+    /// take a song the user asked for.
+    pub fn play_next(&mut self, entry_ids: &[u64]) -> NextTrackResetEffect {
+        let current = self
+            .queue
+            .current_index()
+            .and_then(|idx| self.entry_id_at(idx));
+        let mut seen: HashSet<u64> = current.into_iter().collect();
+        // The songs are read before the removal, which drops a song's pool
+        // entry along with its last row.
+        let moved: Vec<(u64, Song)> = entry_ids
+            .iter()
+            .filter(|&&entry_id| seen.insert(entry_id))
+            .filter_map(|&entry_id| {
+                let song_id = self.song_id_at(self.index_of_entry(entry_id)?)?;
+                Some((entry_id, self.get_song(song_id)?.clone()))
+            })
+            .collect();
+        if moved.is_empty() {
+            return NextTrackResetEffect::new().only_if(false);
+        }
+        let count = moved.len();
+        let taken: Vec<u64> = moved.iter().map(|(entry_id, _)| *entry_id).collect();
+        let removed = self.remove_entries_by_ids(&taken);
 
         let mut tx = self.write();
-        let insert_pos = tx
+        let at = tx
             .queue
             .current_index()
             .map_or(tx.queue.rows.len(), |idx| idx + 1);
-
-        let clamped = insert_pos.min(tx.queue.rows.len());
-
-        // Insert rows in reverse so they end up in original forward order
-        // at `clamped`.
-        for (song, entry_id) in songs.into_iter().zip(fresh_entry_ids).rev() {
-            tx.queue.rows.insert(
-                clamped,
-                QueueRow {
-                    song_id: song.id.clone(),
-                    entry_id,
-                },
-            );
+        let mut rows = Vec::with_capacity(count);
+        for (entry_id, song) in moved {
+            tx.autoplay_entries.remove(&entry_id);
+            rows.push(QueueRow {
+                song_id: song.id.clone(),
+                entry_id,
+            });
             tx.pool.insert(song);
         }
+        tx.queue.rows.splice(at..at, rows);
+        tx.insert_into_order(at, count);
 
-        // Update order array for the insertion. insert_into_order bumps
-        // the row indices inside `order` and the cursor where needed; the
-        // derived current_index follows automatically — the old manual
-        // "+= count" bookkeeping is structurally gone.
-        tx.insert_into_order(clamped, count);
-
-        debug!("📦 [QUEUE] Inserted songs after current (pos {})", clamped);
-        tx.commit_save_all()
+        debug!("📦 [QUEUE] Moved {count} rows after current (pos {at})");
+        removed.and(tx.commit_save_all())
     }
 
     /// Insert a song at `index` and set it as the currently-playing song.
@@ -1387,6 +1414,10 @@ pub(crate) mod tests {
 
     pub(crate) fn make_test_song(id: &str) -> Song {
         Song::test_default(id, &format!("Song {id}"))
+    }
+
+    fn below_the_last(qm: &QueueManager) -> MoveBatchTarget {
+        MoveBatchTarget::BelowEntry(qm.entry_ids().last().copied().expect("a row"))
     }
 
     pub(crate) fn make_test_manager(
@@ -1778,7 +1809,8 @@ pub(crate) mod tests {
                     .iter()
                     .filter_map(|&i| qm.entry_id_at(i))
                     .collect();
-                let _ = qm.move_batch_by_entry_ids(&eids, MoveBatchTarget::End);
+                let last = below_the_last(qm);
+                let _ = qm.move_batch_by_entry_ids(&eids, last);
             }),
             ("sort_queue", |qm| {
                 let _ = qm.sort_queue(QueueSortMode::Title, false);
@@ -1807,8 +1839,9 @@ pub(crate) mod tests {
             ("reanchor_shuffle_to_index", |qm| {
                 let _ = qm.reanchor_shuffle_to_index(4);
             }),
-            ("insert_after_current", |qm| {
-                let _ = qm.insert_after_current(vec![make_test_song("i1")]);
+            ("play_next", |qm| {
+                let moved = qm.entry_id_at(0).unwrap();
+                let _ = qm.play_next(&[moved]);
             }),
             ("insert_songs_at", |qm| {
                 let _ = qm.insert_songs_at(2, vec![make_test_song("i2"), make_test_song("i3")]);
@@ -2365,7 +2398,7 @@ pub(crate) mod tests {
         let (mut qm, _t) = make_test_manager(songs_n(4), None);
         let eids = qm.entry_ids();
 
-        let _ = qm.move_batch_by_entry_ids(&[eids[0], eids[2]], MoveBatchTarget::End);
+        let _ = qm.move_batch_by_entry_ids(&[eids[0], eids[2]], below_the_last(&qm));
 
         let ids = qm.song_ids_snapshot();
         assert_eq!(ids, vec!["s1", "s3", "s0", "s2"]);
@@ -2378,10 +2411,22 @@ pub(crate) mod tests {
         let eids = qm.entry_ids();
 
         // 9999 is a fresh u64 that hasn't been handed out.
-        let _ = qm.move_batch_by_entry_ids(&[eids[0], 9999, eids[2]], MoveBatchTarget::End);
+        let _ = qm.move_batch_by_entry_ids(&[eids[0], 9999, eids[2]], below_the_last(&qm));
 
         let ids = qm.song_ids_snapshot();
         assert_eq!(ids, vec!["s1", "s0", "s2"]);
+    }
+
+    /// The row named as the target can be gone by the time the move arrives
+    /// (Consume took it, a removal went first): the end is not where the rows
+    /// were sent.
+    #[test]
+    fn move_batch_by_entry_ids_stays_put_when_the_target_is_gone() {
+        let (mut qm, _temp) = make_test_manager(songs_n(5), Some(0));
+        let before = row_pairs(&qm);
+        let moved = [qm.entry_id_at(1).unwrap(), qm.entry_id_at(2).unwrap()];
+        let _ = qm.move_batch_by_entry_ids(&moved, MoveBatchTarget::AboveEntry(u64::MAX));
+        assert_eq!(row_pairs(&qm), before);
     }
 
     #[test]
@@ -2390,7 +2435,7 @@ pub(crate) mod tests {
         let before_ids = qm.song_ids_snapshot();
         let before_eids = qm.entry_ids();
 
-        let _ = qm.move_batch_by_entry_ids(&[], MoveBatchTarget::End);
+        let _ = qm.move_batch_by_entry_ids(&[], below_the_last(&qm));
 
         assert_eq!(qm.song_ids_snapshot(), before_ids);
         assert_eq!(qm.entry_ids(), before_eids.as_slice());
@@ -2402,7 +2447,7 @@ pub(crate) mod tests {
         let eids = qm.entry_ids();
 
         // Same entry_id passed twice → resolves to one move.
-        let _ = qm.move_batch_by_entry_ids(&[eids[0], eids[0]], MoveBatchTarget::End);
+        let _ = qm.move_batch_by_entry_ids(&[eids[0], eids[0]], below_the_last(&qm));
 
         let ids = qm.song_ids_snapshot();
         assert_eq!(ids, vec!["s1", "s2", "s0"]);
@@ -2414,7 +2459,7 @@ pub(crate) mod tests {
         let (mut qm, _t) = make_test_manager(songs_n(4), Some(1));
         let eids = qm.entry_ids();
 
-        let _ = qm.move_batch_by_entry_ids(&[eids[0]], MoveBatchTarget::End);
+        let _ = qm.move_batch_by_entry_ids(&[eids[0]], below_the_last(&qm));
 
         assert_eq!(qm.song_ids_snapshot(), vec!["s1", "s2", "s3", "s0"]);
         assert_eq!(qm.queue.current_index(), Some(0));
@@ -2427,7 +2472,7 @@ pub(crate) mod tests {
         let (mut qm, _t) = make_test_manager(songs_n(4), Some(2));
         let eids = qm.entry_ids();
 
-        let _ = qm.move_batch_by_entry_ids(&[eids[1], eids[2]], MoveBatchTarget::End);
+        let _ = qm.move_batch_by_entry_ids(&[eids[1], eids[2]], below_the_last(&qm));
 
         assert_eq!(qm.song_ids_snapshot(), vec!["s0", "s3", "s1", "s2"]);
         assert_eq!(qm.queue.current_index(), Some(3));
@@ -2446,7 +2491,7 @@ pub(crate) mod tests {
         let eids = qm.entry_ids();
 
         // Move only the FIRST "a" to end; the second "a" stays put.
-        let _ = qm.move_batch_by_entry_ids(&[eids[0]], MoveBatchTarget::End);
+        let _ = qm.move_batch_by_entry_ids(&[eids[0]], below_the_last(&qm));
 
         assert_eq!(qm.song_ids_snapshot(), vec!["b", "a", "a"]);
         assert_eq!(
@@ -2470,7 +2515,7 @@ pub(crate) mod tests {
         assert_eq!(qm.rows()[3].song_id, "s2");
 
         // The pre-shift entry_id still resolves to s2.
-        let _ = qm.move_batch_by_entry_ids(&[target_eid], MoveBatchTarget::End);
+        let _ = qm.move_batch_by_entry_ids(&[target_eid], below_the_last(&qm));
 
         assert_eq!(qm.song_ids_snapshot().last(), Some(&"s2".to_string()));
     }
@@ -2568,7 +2613,7 @@ pub(crate) mod tests {
         let before_order = qm.queue.order.clone();
 
         // Move two non-current rows to the end.
-        let _ = qm.move_batch_by_entry_ids(&[eids[3], eids[4]], MoveBatchTarget::End);
+        let _ = qm.move_batch_by_entry_ids(&[eids[3], eids[4]], below_the_last(&qm));
 
         // Still a valid permutation.
         let mut sorted_before = before_order.to_vec();
@@ -3336,6 +3381,36 @@ pub(crate) mod tests {
         }
     }
 
+    /// Moving rows about under shuffle leaves what plays next alone.
+    #[test]
+    fn arranging_the_rows_keeps_a_shuffled_play_order() {
+        let (mut qm, _temp) = make_test_manager(songs_n(30), Some(4));
+        let _ = qm.toggle_shuffle();
+        let playing = qm.capture_play_order_entry_ids();
+        let mut order = qm.entry_ids();
+        order.reverse();
+        let _ = qm.arrange_rows(&order);
+        assert_eq!(qm.entry_ids(), order);
+        assert_eq!(qm.capture_play_order_entry_ids(), playing);
+        let current = qm.current_index().and_then(|row| qm.entry_id_at(row));
+        assert_eq!(current, Some(order[25]), "the same song plays");
+    }
+
+    /// Undoing a sort puts the rows back, keeps the playing row current and
+    /// leaves a song queued after the sort last.
+    #[test]
+    fn restore_order_undoes_a_sort() {
+        let songs = ["c", "a", "b"].map(|id| Song::test_default(id, id));
+        let (mut qm, _temp) = make_test_manager(songs.to_vec(), Some(0));
+        let before: Vec<u64> = qm.rows().iter().map(|row| row.entry_id).collect();
+        let _ = qm.sort_queue(QueueSortMode::Title, true);
+        let _ = qm.add_songs(vec![Song::test_default("new", "new")]);
+        let _ = qm.arrange_rows(&before);
+        let ids: Vec<_> = qm.rows().iter().map(|row| row.song_id.clone()).collect();
+        assert_eq!(ids, ["c", "a", "b", "new"]);
+        assert_eq!(qm.current_index(), Some(0), "c still plays");
+    }
+
     /// The backend's physical sort and the UI's sort of the projected rows
     /// put every row in the same place, ties included, for every
     /// deterministic mode in both directions. The Queue view shows its own
@@ -3483,38 +3558,49 @@ pub(crate) mod tests {
         );
     }
 
+    /// Play Next moves rows, so they keep their `entry_id`s: the UI's order from
+    /// before a sort names them by it. A pending Autoplay row the user asks for
+    /// is theirs from then on, and Autoplay going off leaves it.
     #[test]
-    fn insert_after_current_does_not_shift_playing_song() {
-        let songs = vec![
-            make_test_song("a"),
-            make_test_song("b"),
-            make_test_song("c"),
-        ];
-        let (mut qm, _temp) = make_test_manager(songs, Some(1)); // playing "b" at 1
+    fn play_next_moves_the_rows_and_keeps_their_ids() {
+        let songs: Vec<Song> = ["a", "b", "c", "d"].map(make_test_song).into();
+        let (mut qm, _temp) = make_test_manager(songs, Some(0));
+        let auto = qm
+            .append_autoplay_songs(vec![make_test_song("x")])
+            .entry_ids[0];
+        let d = qm.entry_id_at(3).unwrap();
 
-        let new_songs = vec![make_test_song("x"), make_test_song("y")];
-        let _ = qm.insert_after_current(new_songs);
+        // An id twice, and one no row has.
+        let _ = qm.play_next(&[d, auto, d, u64::MAX]);
 
-        // insert_after_current inserts at pos 2 (after current=1)
-        // Since 2 > 1, current_index should NOT shift
-        assert_eq!(qm.queue.current_index(), Some(1));
-        assert_eq!(qm.rows()[1].song_id, "b");
-        // New songs at 2,3
-        assert_eq!(qm.rows()[2].song_id, "x");
-        assert_eq!(qm.rows()[3].song_id, "y");
+        let ids = song_ids_of(&qm.queue);
+        assert_eq!(ids, ["a", "d", "x", "b", "c"]);
+        assert_eq!(qm.entry_id_at(1), Some(d));
+        assert_eq!(qm.entry_id_at(2), Some(auto));
+        assert!(qm.get_song("d").is_some(), "its song stays in the pool");
+        assert_eq!(qm.queue.current_index(), Some(0));
+        assert!(qm.pending_autoplay_entries().is_empty());
+        assert_queue_invariants(&qm, "play_next");
+
+        // The playing row stays where it is and stays current: an album
+        // picked by its header has it among its songs.
+        let a = qm.entry_id_at(0).unwrap();
+        let c = qm.entry_id_at(4).unwrap();
+        let _ = qm.play_next(&[a, c]);
+        assert_eq!(song_ids_of(&qm.queue), ["a", "c", "d", "x", "b"]);
+        assert_eq!(qm.queue.current_index(), Some(0));
+        let _ = qm.play_next(&[a]);
+        assert_eq!(song_ids_of(&qm.queue), ["a", "c", "d", "x", "b"]);
+        assert_eq!(qm.queue.current_index(), Some(0));
     }
 
     #[test]
-    fn insert_after_current_when_nothing_playing() {
+    fn play_next_with_nothing_playing_moves_to_the_end() {
         let songs = vec![make_test_song("a"), make_test_song("b")];
         let (mut qm, _temp) = make_test_manager(songs, None);
-
-        let new_songs = vec![make_test_song("x")];
-        let _ = qm.insert_after_current(new_songs);
-
-        // With no current_index, inserts at end
-        assert_eq!(qm.queue_len(), 3);
-        assert_eq!(qm.rows()[2].song_id, "x");
+        let a = qm.entry_id_at(0).unwrap();
+        let _ = qm.play_next(&[a]);
+        assert_eq!(song_ids_of(&qm.queue), ["b", "a"]);
         assert_eq!(qm.queue.current_index(), None);
     }
 
@@ -4359,7 +4445,7 @@ pub(crate) mod tests {
         let _: NextTrackResetEffect = qm.move_item(0, 2);
         let _: NextTrackResetEffect = qm.add_songs(vec![make_test_song("d")]);
         let _: NextTrackResetEffect = qm.insert_songs_at(0, vec![make_test_song("e")]);
-        let _: NextTrackResetEffect = qm.insert_after_current(vec![make_test_song("f")]);
+        let _: NextTrackResetEffect = qm.play_next(&[0]);
         let _: NextTrackResetEffect = qm.remove_song(0);
         let _: NextTrackResetEffect = qm.insert_song_and_make_current(0, make_test_song("g"));
         let _: NextTrackResetEffect = qm.remove_song_by_id("a");
@@ -4373,7 +4459,7 @@ pub(crate) mod tests {
         let _: NextTrackResetEffect = qm.set_repeat(RepeatMode::Track);
         let _: NextTrackResetEffect = qm.reposition_to_index(Some(0));
         let _: NextTrackResetEffect = qm.set_queue(vec![make_test_song("h")], Some(0));
-        let _: NextTrackResetEffect = qm.move_batch_by_entry_ids(&[], MoveBatchTarget::End);
+        let _: NextTrackResetEffect = qm.move_batch_by_entry_ids(&[], below_the_last(&qm));
     }
 
     /// Whether applying a queue mutation's effect threw the engine's

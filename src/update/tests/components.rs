@@ -332,7 +332,7 @@ fn similar_replace_queue_with_all_found_leaves_radio() {
 
     let mut app = radio_app_with_stale_context();
     app.similar_songs = Some(crate::state::SimilarSongsState {
-        songs: vec![make_song("s1", "Song 1", "Artist").into()],
+        songs: vec![make_song("s1", "Song 1", "Artist").into()].into(),
         source: crate::state::SimilarSource::SimilarTo("Song 0".into()),
         loading: false,
     });
@@ -698,7 +698,7 @@ fn in_queue_play_keeps_the_songs_load_running() {
     use crate::{views::QueueMessage, widgets::SlotListPageMessage};
 
     let (mut app, chain) = app_with_running_songs_load();
-    app.library.queue_songs = vec![make_queue_song("s1", "One", "Artist", "Album")];
+    app.library.queue_songs = vec![make_queue_song("s1", "One", "Artist", "Album")].into();
 
     let _ = app.update(crate::app_message::Message::Queue(QueueMessage::SlotList(
         SlotListPageMessage::ActivateCenter(false),

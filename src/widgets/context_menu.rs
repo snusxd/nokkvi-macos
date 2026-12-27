@@ -27,7 +27,9 @@ use iced::{
 use crate::{
     theme,
     widgets::{
-        menu_constants::{MENU_ICON_SIZE, MENU_MIN_WIDTH, MENU_TEXT_SIZE, menu_layer_bounds},
+        menu_constants::{
+            MENU_ICON_SIZE, MENU_MIN_WIDTH, MENU_TEXT_SIZE, menu_layer_bounds, row_gives_up,
+        },
         menu_dismiss,
     },
 };
@@ -35,6 +37,13 @@ use crate::{
 // ============================================================================
 // Shared Library Context Menu Entry
 // ============================================================================
+
+/// What the rows under a row that opens are, as its menu names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowHolds {
+    Songs,
+    Albums,
+}
 
 /// Context menu entries shared across all library views (albums, songs, artists, genres, playlists).
 /// Queue view has its own `QueueContextEntry` with queue-specific actions.
@@ -59,6 +68,12 @@ pub enum LibraryContextEntry {
     TopSongs,
     /// Open the Similar Artists modal for the row's artist (ListenBrainz).
     SimilarArtists,
+    /// Show the rows under this one, or hide them while it is `open`: what
+    /// Shift+Enter does. In lists only ([`with_unfold`]).
+    Unfold {
+        holds: RowHolds,
+        open: bool,
+    },
     /// Remove this track (by playlist position) from its parent playlist.
     /// Emitted only on child rows under a NON-smart playlist parent — the
     /// server rejects track mutations on smart playlists.
@@ -86,6 +101,7 @@ impl LibraryContextEntry {
             | Self::FindSimilar
             | Self::TopSongs
             | Self::SimilarArtists
+            | Self::Unfold { .. }
             | Self::RemoveFromPlaylist
             // The Similar tab's whole-list entries take every result.
             | Self::ReplaceQueueWithAllFound
@@ -152,6 +168,30 @@ pub(crate) fn library_entries_with_folder() -> Vec<LibraryContextEntry> {
             LibraryContextEntry::ShowInFolder,
         ],
     ])
+}
+
+/// `entries`, the menu of a row that opens, with the one that shows or hides
+/// the rows it `holds`: the first of those that open something. For a list,
+/// where the count that opens a slot can have left a narrow row.
+pub(crate) fn with_unfold(
+    entries: &[LibraryContextEntry],
+    holds: RowHolds,
+    open: bool,
+) -> Vec<LibraryContextEntry> {
+    let unfold = LibraryContextEntry::Unfold { holds, open };
+    let mut groups: Vec<Vec<LibraryContextEntry>> = entries
+        .split(|entry| matches!(entry, LibraryContextEntry::Separator))
+        .map(<[_]>::to_vec)
+        .collect();
+    let panels = groups
+        .iter_mut()
+        .find(|group| matches!(group.first(), Some(LibraryContextEntry::FindSimilar)));
+    match panels {
+        Some(panels) => panels.insert(0, unfold),
+        None => groups.push(vec![unfold]),
+    }
+    let groups: Vec<_> = groups.iter().map(Vec::as_slice).collect();
+    library_groups(&groups)
 }
 
 /// Opens a panel about a song: songs like it, its artist's top songs and
@@ -283,6 +323,20 @@ pub(crate) fn library_entry_view<'a, Message: Clone + 'a>(
             Some("assets/icons/radar.svg"),
             "Find Similar",
             on_action(LibraryContextEntry::FindSimilar),
+        ),
+        LibraryContextEntry::Unfold { holds, open } => menu_button(
+            Some(if open {
+                "assets/icons/chevron-up.svg"
+            } else {
+                "assets/icons/chevron-down.svg"
+            }),
+            match (holds, open) {
+                (RowHolds::Songs, false) => "Show Songs",
+                (RowHolds::Songs, true) => "Hide Songs",
+                (RowHolds::Albums, false) => "Show Albums",
+                (RowHolds::Albums, true) => "Hide Albums",
+            },
+            on_action(entry),
         ),
         LibraryContextEntry::RemoveFromPlaylist => menu_button(
             Some("assets/icons/list-minus.svg"),
@@ -805,9 +859,18 @@ impl<Message> PanelMenuEntry<Message> {
     where
         Message: Clone + 'a,
     {
+        self.view_with_air(ROW_AIR)
+    }
+
+    /// [`Self::view`] with `air` px over and under the row's words
+    /// ([`ContextMenu::tightening`]).
+    pub(crate) fn view_with_air<'a>(self, air: f32) -> Element<'a, Message>
+    where
+        Message: Clone + 'a,
+    {
         let row = match self.mark {
-            PanelMenuMark::Icon => menu_button(Some(self.icon), self.label, self.message),
-            PanelMenuMark::Choice(checked) => menu_choice(self.label, checked, self.message),
+            PanelMenuMark::Icon => icon_row(Some(self.icon), self.label, self.message, air),
+            PanelMenuMark::Choice(checked) => choice_row(self.label, checked, self.message, air),
         };
         match self.lead {
             PanelMenuLead::None => row,
@@ -901,7 +964,7 @@ pub(crate) fn join_panel_groups_under<Message>(
     entries
 }
 
-/// The MilkDrop rows appended to the Queue and Theater panel menus, in menu
+/// The MilkDrop rows of the cover panels' menus and the Now Playing card's, in menu
 /// order; `map` wraps each control in the host's message type.
 pub(crate) fn milkdrop_panel_entries<Message>(
     locked: bool,
@@ -1016,16 +1079,14 @@ pub(crate) fn context_menu<'a, T, Message>(
         open_position,
         menu: None,
         inner_first: false,
+        tight_view: None,
     }
 }
 
 /// Wrap a slot-list row with a standard library context menu.
 ///
-/// Handles `ContextMenuId::LibraryRow` construction, `open_state_for`, and the
-/// `OpenMenu::Context` open/close messages in one place.
-///
 /// Pass the bare `XxxMessage::ContextMenuAction` tuple-variant constructor as
-/// `on_context_action` — the helper supplies `item_index` as the first argument.
+/// `on_context_action`: the helper supplies `item_index` as the first argument.
 /// Pass `XxxMessage::SetOpenMenu` as `on_set_open_menu`.
 pub(crate) fn wrap_library_row<'a, Message>(
     view: crate::View,
@@ -1039,25 +1100,14 @@ pub(crate) fn wrap_library_row<'a, Message>(
 where
     Message: Clone + 'a,
 {
-    let cm_id = crate::app_message::ContextMenuId::LibraryRow { view, item_index };
-    let (cm_open, cm_position) = open_state_for(open_menu, &cm_id);
-    context_menu(
+    wrap_with_library_menu(
+        crate::app_message::ContextMenuId::LibraryRow { view, item_index },
         base,
         entries,
-        move |entry, length| {
-            library_entry_view(entry, length, |e| on_context_action(item_index, e))
-        },
-        cm_open,
-        cm_position,
-        move |position| match position {
-            Some(p) => on_set_open_menu(Some(crate::app_message::OpenMenu::Context {
-                id: cm_id.clone(),
-                position: p,
-            })),
-            None => on_set_open_menu(None),
-        },
+        open_menu,
+        move |entry| on_context_action(item_index, entry),
+        on_set_open_menu,
     )
-    .boxed()
 }
 
 /// Like [`wrap_library_row`] for Similar/TopSongs rows, which use
@@ -1073,14 +1123,34 @@ pub(crate) fn wrap_similar_row<'a, Message>(
 where
     Message: Clone + 'a,
 {
-    let cm_id = crate::app_message::ContextMenuId::SimilarRow(item_index);
+    wrap_with_library_menu(
+        crate::app_message::ContextMenuId::SimilarRow(item_index),
+        base,
+        entries,
+        open_menu,
+        move |entry| on_context_action(item_index, entry),
+        on_set_open_menu,
+    )
+}
+
+/// `base` under the right-click menu `cm_id`, its `entries` the library's. Its
+/// open state and its opening and closing are handled here, in one place.
+pub(crate) fn wrap_with_library_menu<'a, Message>(
+    cm_id: crate::app_message::ContextMenuId,
+    base: Element<'a, Message>,
+    entries: Vec<LibraryContextEntry>,
+    open_menu: Option<&'a crate::app_message::OpenMenu>,
+    on_entry: impl Fn(LibraryContextEntry) -> Message + 'a,
+    on_set_open_menu: impl Fn(Option<crate::app_message::OpenMenu>) -> Message + 'a,
+) -> Element<'a, Message>
+where
+    Message: Clone + 'a,
+{
     let (cm_open, cm_position) = open_state_for(open_menu, &cm_id);
     context_menu(
         base,
         entries,
-        move |entry, length| {
-            library_entry_view(entry, length, |e| on_context_action(item_index, e))
-        },
+        move |entry, length| library_entry_view(entry, length, &on_entry),
         cm_open,
         cm_position,
         move |position| match position {
@@ -1200,9 +1270,15 @@ pub(crate) struct ContextMenu<'a, T, Message> {
     menu: Option<Element<'a, Message>>,
     /// Set by [`Self::inner_menus_first`].
     inner_first: bool,
+    /// Set by [`Self::tightening`].
+    tight_view: Option<TightView<'a, T, Message>>,
 }
 
-impl<T, Message> ContextMenu<'_, T, Message> {
+/// A row with the given air over and under its words, in place of
+/// [`ROW_AIR`].
+type TightView<'a, T, Message> = Box<dyn Fn(T, f32) -> Element<'a, Message> + 'a>;
+
+impl<'a, T, Message> ContextMenu<'a, T, Message> {
     /// Let a right press reach the base first, and open this menu only when
     /// nothing in the base took it. For a menu around a surface that holds
     /// menus of its own (the player bar's, around a metadata strip with its
@@ -1269,6 +1345,17 @@ where
         self.base.layout(&mut tree.children[0], renderer, limits);
 
         tree.size = tree.children[0].size;
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut widget::Tree,
+        layout: Layout,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+        operation: &mut dyn widget::Operation,
+    ) {
+        (self.base).operate(&mut tree.children[0], layout, viewport, renderer, operation);
     }
 
     fn draw(
@@ -1391,6 +1478,7 @@ where
                 &mut self.menu,
                 &self.entries,
                 &self.entry_view,
+                self.tight_view.as_deref(),
                 &*self.on_open_change,
                 position + translation,
                 renderer,
@@ -1416,7 +1504,7 @@ where
 
 fn build_menu_element<'a, T, Message>(
     entries: &[T],
-    entry_view: &(dyn Fn(T, Length) -> Element<'a, Message> + 'a),
+    entry_view: &dyn Fn(T, Length) -> Element<'a, Message>,
 ) -> Element<'a, Message>
 where
     T: Clone + 'a,
@@ -1445,6 +1533,31 @@ where
     .boxed()
 }
 
+/// The air over and under a row's words.
+const ROW_AIR: f32 = 4.0;
+/// ... and the least of it in a low window, which makes a row as tall as the
+/// least one of the playback modes' menu (`player_modes_menu`).
+const LEAST_ROW_AIR: f32 = 1.5;
+/// Between a menu and the window's edges.
+const WINDOW_INSET: f32 = 5.0;
+
+/// The air each of `rows` rows keeps for `menu`, drawn with [`ROW_AIR`], to
+/// fit a `window` it is too tall for; `None` where it fits.
+fn tight_air<Message>(
+    menu: &mut Element<'_, Message>,
+    rows: usize,
+    renderer: &iced::Renderer,
+    window: Size,
+) -> Option<f32> {
+    let mut tree = widget::Tree::new(&*menu);
+    tree.diff(menu);
+    let limits = layout::Limits::new(Size::ZERO, Size::new(window.width, f32::INFINITY));
+    menu.layout(&mut tree, renderer, &limits);
+    let over = tree.size.height - (window.height - 2.0 * WINDOW_INSET);
+    let given = row_gives_up(over, rows, 2.0 * (ROW_AIR - LEAST_ROW_AIR));
+    (given > 0.0).then_some(ROW_AIR - given / 2.0)
+}
+
 /// The scrollbar of a menu taller than the window: thin, over the rows'
 /// right padding (the rows keep their width).
 const MENU_SCROLLBAR_WIDTH: f32 = 3.0;
@@ -1458,6 +1571,7 @@ fn build_overlay<'a, 'b, T, Message>(
     menu: &'b mut Option<Element<'a, Message>>,
     entries: &[T],
     entry_view: &(dyn Fn(T, Length) -> Element<'a, Message> + 'a),
+    tight_view: Option<&dyn Fn(T, f32) -> Element<'a, Message>>,
     on_open_change: &'b dyn Fn(Option<Point>) -> Message,
     position: Point,
     renderer: &iced::Renderer,
@@ -1474,7 +1588,14 @@ where
     // Always (re)build the menu Element — it's cheap and ensures the view
     // closure captures fresh data. We diff against the persisted `menu_tree`
     // so button widget state (is_pressed, hover) survives the view rebuild.
-    let m = menu.get_or_insert_with(|| build_menu_element(entries, entry_view));
+    let m = menu.get_or_insert_with(|| {
+        let mut whole = build_menu_element(entries, entry_view);
+        let tight = tight_view.and_then(|view| {
+            let air = tight_air(&mut whole, entries.len(), renderer, window)?;
+            Some(build_menu_element(entries, &|entry, _| view(entry, air)))
+        });
+        tight.unwrap_or(whole)
+    });
     // diff against the persisted `menu_tree` unconditionally: on a fresh (empty)
     // tree it allocates+populates the child state; on a populated tree it reconciles
     // while preserving button state (is_pressed, hover). Since iced's `Tree::new` no
@@ -1520,12 +1641,11 @@ impl<'a, 'b, Message> MenuOverlay<'a, 'b, Message> {
         renderer: &iced::Renderer,
         window: Size,
     ) -> Self {
-        let padding = 5.0;
         let viewport = Rectangle::new(
-            Point::new(padding, padding),
+            Point::new(WINDOW_INSET, WINDOW_INSET),
             Size::new(
-                (window.width - 2.0 * padding).max(0.0),
-                (window.height - 2.0 * padding).max(0.0),
+                (window.width - 2.0 * WINDOW_INSET).max(0.0),
+                (window.height - 2.0 * WINDOW_INSET).max(0.0),
             ),
         );
         let limits = layout::Limits::new(Size::ZERO, viewport.size())
@@ -1670,6 +1790,16 @@ pub(crate) fn menu_button<'a, Message: Clone + 'a>(
     label: &str,
     message: Message,
 ) -> Element<'a, Message> {
+    icon_row(icon_path, label, message, ROW_AIR)
+}
+
+/// [`menu_button`] with `air` px over and under its words.
+fn icon_row<'a, Message: Clone + 'a>(
+    icon_path: Option<&str>,
+    label: &str,
+    message: Message,
+    air: f32,
+) -> Element<'a, Message> {
     use iced::widget::svg;
 
     let content: Element<'a, Message> = if let Some(icon) = icon_path {
@@ -1708,8 +1838,8 @@ pub(crate) fn menu_button<'a, Message: Clone + 'a>(
     )
     .on_press(message)
     .padding(iced::Padding {
-        top: 4.0,
-        bottom: 4.0,
+        top: air,
+        bottom: air,
         left: 0.0,
         right: 0.0,
     })
@@ -1737,11 +1867,12 @@ pub(crate) fn menu_button<'a, Message: Clone + 'a>(
 
 /// Render one of a set of choices: the menus' check box (ticked on the
 /// choice in force) where an action has its icon, the label on the same
-/// column as the actions' labels.
-pub(crate) fn menu_choice<'a, Message: Clone + 'a>(
+/// column as the actions' labels, with `air` px over and under it.
+fn choice_row<'a, Message: Clone + 'a>(
     label: &str,
     checked: bool,
     message: Message,
+    air: f32,
 ) -> Element<'a, Message> {
     use super::checkbox_glyph::GLYPH_SIZE;
     // The box is wider than an icon and centred on the icons' column: half
@@ -1770,8 +1901,8 @@ pub(crate) fn menu_choice<'a, Message: Clone + 'a>(
     )
     .on_press(message)
     .padding(iced::Padding {
-        top: 4.0,
-        bottom: 4.0,
+        top: air,
+        bottom: air,
         left: 0.0,
         right: 0.0,
     })
@@ -2264,6 +2395,61 @@ mod tests {
                 bounds.center(),
             );
             assert_eq!(click(&mut overlay, &renderer, bottom), vec![19]);
+        }
+
+        /// A menu that tightens gives up the air of its rows before it
+        /// scrolls: one that fits is laid out as it always was, and a window
+        /// down to its least height holds every row.
+        #[tokio::test]
+        async fn a_menu_that_tightens_scrolls_only_what_is_left_over() {
+            let renderer = software_renderer().await;
+            let rows: Vec<_> = (0..20)
+                .map(|row| match row % 5 {
+                    0 => PanelMenuEntry::reset_to_defaults(row).starts_titled_group("Group"),
+                    _ => PanelMenuEntry::reset_to_defaults(row),
+                })
+                .collect();
+            let whole = |air: f32| {
+                let mut menu = build_menu_element(&rows, &|entry, _| entry.view_with_air(air));
+                let mut tree = widget::Tree::new(&menu);
+                tree.diff(&mut menu);
+                let limits = layout::Limits::new(Size::ZERO, Size::new(400.0, 5000.0));
+                menu.layout(&mut tree, &renderer, &limits);
+                tree.size.height
+            };
+            let (tall, least) = (whole(ROW_AIR), whole(LEAST_ROW_AIR));
+            assert!(tall - least >= 99.0, "{tall} to {least}");
+            for height in (200..800_u16).map(f32::from) {
+                let mut state = State::new();
+                let mut menu = None;
+                let window = Size::new(400.0, height);
+                let shown = build_overlay(
+                    &mut state,
+                    &mut menu,
+                    &rows,
+                    &|entry, _| entry.view(),
+                    Some(&PanelMenuEntry::view_with_air),
+                    &|_| CLOSE,
+                    Point::new(20.0, 40.0),
+                    &renderer,
+                    window,
+                );
+                assert!(shown.is_some());
+                drop(shown);
+                let drawn = state.menu_tree.size.height;
+                let room = height - 2.0 * WINDOW_INSET;
+                assert!((drawn - tall.min(room)).abs() < 0.1, "{height}: {drawn}");
+                // What the rows need beside what they are shown in.
+                let scrolling = &state.menu_tree.children[0];
+                let content = scrolling.children[0].size.height;
+                // iced draws the scrollbar over the least hair too many.
+                assert_eq!(content > scrolling.size.height, room < least, "{height}");
+                let content = content + 8.0;
+                assert!(
+                    (content - tall.min(room.max(least))).abs() < 0.1,
+                    "{height}: {content}"
+                );
+            }
         }
 
         /// The scrollbar of a menu taller than the window scrolls it without

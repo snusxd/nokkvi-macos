@@ -156,14 +156,25 @@ pub struct InterfaceSettingsData {
     pub player_bar_card_position: Cow<'static, str>,
     /// Over the Cover's Auto-Hide toggle.
     pub player_bar_over_cover_auto_hide: bool,
+    /// A pane of the layout holds the player, so a pick of the Player Style
+    /// changes that pane. No setting: which rows show, and their words.
+    pub player_in_pane: bool,
     /// Lock Pane Sizes toggle.
     pub lock_pane_sizes: bool,
     /// One Strip toggle.
     pub nav_one_strip: bool,
+    /// Single View Button toggle.
+    pub nav_view_button: bool,
     /// App Menu Button at End toggle.
     pub nav_menu_at_end: bool,
     /// Scrollbar visibility label (On hover / Always / Hidden).
     pub scrollbar_visibility: Cow<'static, str>,
+    /// Queue layout label (Slots / List / Albums).
+    pub queue_layout: Cow<'static, str>,
+    pub list_row_height: Cow<'static, str>,
+    pub list_spacing: Cow<'static, str>,
+    /// The views shown as lists: the lit badges of Show as a List.
+    pub library_lists: crate::types::name_set::NameSet,
     /// Icon set label (Lucide / Phosphor).
     pub icon_set: Cow<'static, str>,
     /// UI font size in px.
@@ -245,10 +256,17 @@ impl InterfaceSettingsData {
             player_bar_card_surface: live.player_bar_card_surface.as_label().into(),
             player_bar_card_position: live.player_bar_card_position.as_label().into(),
             player_bar_over_cover_auto_hide: live.player_bar_over_cover_auto_hide,
+            // The app's panes know; the settings hold only a layout's text.
+            player_in_pane: false,
             lock_pane_sizes: live.lock_pane_sizes,
             nav_one_strip: live.nav_one_strip,
+            nav_view_button: live.nav_view_button,
             nav_menu_at_end: live.nav_menu_at_end,
             scrollbar_visibility: live.scrollbar_visibility.as_label().into(),
+            queue_layout: live.queue_layout.as_label().into(),
+            list_row_height: live.list_row_height.as_label().into(),
+            list_spacing: live.list_spacing.as_label().into(),
+            library_lists: live.library_lists.clone(),
             icon_set: live.icon_set.as_label().into(),
             font_size_px: i64::from(live.font_size_px),
             font_weight: live.font_weight.as_label().into(),
@@ -314,10 +332,16 @@ impl Default for InterfaceSettingsData {
             player_bar_card_surface: Cow::Borrowed("test-default"),
             player_bar_card_position: Cow::Borrowed("test-default"),
             player_bar_over_cover_auto_hide: true,
+            player_in_pane: false,
             lock_pane_sizes: false,
             nav_one_strip: true,
+            nav_view_button: false,
             nav_menu_at_end: false,
             scrollbar_visibility: Cow::Borrowed("test-default"),
+            queue_layout: Cow::Borrowed("test-default"),
+            list_row_height: Cow::Borrowed("test-default"),
+            list_spacing: Cow::Borrowed("test-default"),
+            library_lists: Default::default(),
             icon_set: Cow::Borrowed("test-default"),
             font_size_px: 14,
             font_weight: Cow::Borrowed("test-default"),
@@ -403,6 +427,8 @@ pub struct PlaybackSettingsData {
     pub rewind_on_previous: bool,
     /// Whether Autoplay adds songs when the queue runs low (default false).
     pub autoplay_enabled: bool,
+    /// Skip Low-Rated Songs label ("1 star" / "2 stars and below" / "3 stars and below").
+    pub skip_low_rated: Cow<'static, str>,
     /// Stream format label ("Original" / "Opus" / "MP3").
     pub stream_format: Cow<'static, str>,
     /// Max bitrate label ("64 kbps" … "320 kbps").
@@ -453,6 +479,8 @@ pub struct PlaybackSettingsData {
     /// the love hotkey or the `nokkvi love` IPC verb.
     pub love_change_notification_enabled: bool,
     /// Song change notification label ("Off" / "When Unfocused" / "Always").
+    /// The app's own sounds' volume (0..=1; the row shows it as a percent).
+    pub sfx_volume: f64,
     pub song_change_notification: Cow<'static, str>,
     /// Reminder trigger label ("On Scrobble" / "Percentage Played").
     pub rating_reminder_trigger: Cow<'static, str>,
@@ -497,6 +525,7 @@ impl PlaybackSettingsData {
             crossfade_bar_snap: live.crossfade_bar_snap,
             rewind_on_previous: live.rewind_on_previous,
             autoplay_enabled: live.autoplay_enabled,
+            skip_low_rated: live.skip_low_rated.as_label().into(),
             stream_format: live.stream_format.as_label().into(),
             stream_max_bitrate: live.stream_max_bitrate.as_label().into(),
             volume_normalization: live.volume_normalization.as_label().into(),
@@ -522,6 +551,7 @@ impl PlaybackSettingsData {
             rating_reminder_enabled: live.rating_reminder_enabled,
             rating_change_notification_enabled: live.rating_change_notification_enabled,
             love_change_notification_enabled: live.love_change_notification_enabled,
+            sfx_volume: f64::from(live.sfx_volume),
             song_change_notification: live.song_change_notification.as_label().into(),
             rating_reminder_trigger: live.rating_reminder_trigger.as_label().into(),
             rating_reminder_percent: i64::from(live.rating_reminder_percent),
@@ -559,6 +589,7 @@ impl Default for PlaybackSettingsData {
             crossfade_bar_snap: false,
             rewind_on_previous: false,
             autoplay_enabled: false,
+            skip_low_rated: Cow::Borrowed("test-default"),
             stream_format: Cow::Borrowed("test-default"),
             stream_max_bitrate: Cow::Borrowed("test-default"),
             volume_normalization: Cow::Borrowed("test-default"),
@@ -584,6 +615,7 @@ impl Default for PlaybackSettingsData {
             rating_reminder_enabled: false,
             rating_change_notification_enabled: false,
             love_change_notification_enabled: false,
+            sfx_volume: 0.0,
             song_change_notification: Cow::Borrowed("test-default"),
             rating_reminder_trigger: Cow::Borrowed("test-default"),
             rating_reminder_percent: 0,

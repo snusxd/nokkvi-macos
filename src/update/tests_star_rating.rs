@@ -17,7 +17,8 @@ fn star_propagates_to_queue_songs() {
     app.library.queue_songs = vec![
         make_queue_song("s1", "Song A", "Artist", "Album"),
         make_queue_song("s2", "Song B", "Artist", "Album"),
-    ];
+    ]
+    .into();
 
     let _ = app.handle_song_starred_status_updated("s1".to_string(), true);
     assert!(app.library.queue_songs[0].starred);
@@ -40,7 +41,7 @@ fn star_propagates_to_similar_songs() {
     let mut app = test_app();
     let song = make_song("s1", "Song A", "Artist").into();
     app.similar_songs = Some(crate::state::SimilarSongsState {
-        songs: vec![song],
+        songs: vec![song].into(),
         source: crate::state::SimilarSource::SimilarTo("Song A".into()),
         loading: false,
     });
@@ -55,7 +56,7 @@ fn star_propagates_to_album_expansion_children() {
     // Simulate expanded album with track children
     let mut track = make_song("s1", "Track 1", "Artist");
     track.is_starred = false;
-    app.albums_page.expansion.children = vec![track];
+    app.albums_page.expansion.children = vec![track].into();
     app.albums_page.expansion.expanded_id = Some("album-1".to_string());
 
     let _ = app.handle_song_starred_status_updated("s1".to_string(), true);
@@ -70,7 +71,7 @@ fn star_propagates_to_playlist_expansion_children() {
     let mut app = test_app();
     let mut track = make_song("s1", "Track 1", "Artist");
     track.is_starred = false;
-    app.playlists_page.expansion.children = vec![track];
+    app.playlists_page.expansion.children = vec![track].into();
     app.playlists_page.expansion.expanded_id = Some("pl-1".to_string());
 
     let _ = app.handle_song_starred_status_updated("s1".to_string(), true);
@@ -83,7 +84,7 @@ fn star_propagates_to_playlist_expansion_children() {
 #[test]
 fn star_song_not_in_any_list_is_noop() {
     let mut app = test_app();
-    app.library.queue_songs = vec![make_queue_song("s1", "Song A", "Artist", "Album")];
+    app.library.queue_songs = vec![make_queue_song("s1", "Song A", "Artist", "Album")].into();
     app.library
         .songs
         .set_from_vec(vec![make_song("s1", "Song A", "Artist")]);
@@ -101,14 +102,14 @@ fn star_song_not_in_any_list_is_noop() {
 #[test]
 fn rating_propagates_to_all_song_views() {
     let mut app = test_app();
-    app.library.queue_songs = vec![make_queue_song("s1", "Song A", "Artist", "Album")];
+    app.library.queue_songs = vec![make_queue_song("s1", "Song A", "Artist", "Album")].into();
     app.library
         .songs
         .set_from_vec(vec![make_song("s1", "Song A", "Artist")]);
 
     // Set up expansion children
-    app.albums_page.expansion.children = vec![make_song("s1", "Song A", "Artist")];
-    app.playlists_page.expansion.children = vec![make_song("s1", "Song A", "Artist")];
+    app.albums_page.expansion.children = vec![make_song("s1", "Song A", "Artist")].into();
+    app.playlists_page.expansion.children = vec![make_song("s1", "Song A", "Artist")].into();
 
     let _ = app.handle_song_rating_updated("s1".to_string(), 4);
 
@@ -131,7 +132,7 @@ fn rating_propagates_to_similar_songs() {
     let mut app = test_app();
     let song = make_song("s1", "Song A", "Artist").into();
     app.similar_songs = Some(crate::state::SimilarSongsState {
-        songs: vec![song],
+        songs: vec![song].into(),
         source: crate::state::SimilarSource::SimilarTo("Song A".into()),
         loading: false,
     });
@@ -173,7 +174,8 @@ fn album_star_propagates_to_albums_list() {
 #[test]
 fn album_star_propagates_to_artist_expansion() {
     let mut app = test_app();
-    app.artists_page.expansion.children = vec![make_album("a1", "My Album", "Artist").into()];
+    app.artists_page.expansion.children =
+        vec![make_album("a1", "My Album", "Artist").into()].into();
     app.artists_page.expansion.expanded_id = Some("artist-1".to_string());
 
     let _ = app.handle_album_starred_status_updated("a1".to_string(), true);
@@ -190,7 +192,7 @@ fn album_star_propagates_to_artist_expansion() {
 #[test]
 fn album_star_propagates_to_genre_expansion() {
     let mut app = test_app();
-    app.genres_page.expansion.children = vec![make_album("a1", "My Album", "Artist")];
+    app.genres_page.expansion.children = vec![make_album("a1", "My Album", "Artist")].into();
     app.genres_page.expansion.expanded_id = Some("genre-1".to_string());
 
     let _ = app.handle_album_starred_status_updated("a1".to_string(), true);
@@ -206,8 +208,9 @@ fn album_rating_propagates_to_all_views() {
     app.library
         .albums
         .set_from_vec(vec![make_album("a1", "My Album", "Artist")]);
-    app.artists_page.expansion.children = vec![make_album("a1", "My Album", "Artist").into()];
-    app.genres_page.expansion.children = vec![make_album("a1", "My Album", "Artist")];
+    app.artists_page.expansion.children =
+        vec![make_album("a1", "My Album", "Artist").into()].into();
+    app.genres_page.expansion.children = vec![make_album("a1", "My Album", "Artist")].into();
 
     let _ = app.handle_album_rating_updated("a1".to_string(), 5);
 

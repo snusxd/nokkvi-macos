@@ -90,7 +90,7 @@ pub fn live_from_persisted(
 }
 
 /// What a fresh install runs with: [`PersistedPlayerSettings::default`] and
-/// [`VisualizerConfig::default`], projected as a load projects them. Every
+/// [`VisualizerConfig::default()`], projected as a load projects them. Every
 /// Settings row resets to its value here (`define_settings!`'s `shipped:`),
 /// and the UI starts from it before the first load.
 pub fn shipped_live_settings() -> LivePlayerSettings {
@@ -104,11 +104,11 @@ pub fn shipped_live_settings() -> LivePlayerSettings {
 mod reset_tests {
     use crate::types::{
         setting_item::SettingsEntry,
+        setting_value::SettingValue,
         settings_data::{
             GeneralSettingsData, InterfaceSettingsData, PlaybackSettingsData,
             VisualizerSettingsData,
         },
-        visualizer_config::VisualizerConfig,
     };
 
     fn default_of(entries: Vec<SettingsEntry>, key: &str) -> String {
@@ -142,6 +142,38 @@ mod reset_tests {
         );
     }
 
+    /// A choice says Default only where a new install starts on it. Row
+    /// Density's 70 px step kept the name for months after Compact shipped.
+    #[test]
+    fn a_choice_called_default_is_the_one_a_new_install_has() {
+        let live = super::shipped_live_settings();
+        let tabs = [
+            super::general::build_general_tab_settings_items(&GeneralSettingsData::from_live(
+                &live,
+            )),
+            super::interface::build_interface_tab_settings_items(
+                &InterfaceSettingsData::from_live(&live),
+            ),
+            super::playback::build_playback_tab_settings_items(&PlaybackSettingsData::from_live(
+                &live,
+            )),
+        ];
+        let mut found = 0;
+        for entry in tabs.into_iter().flatten() {
+            let SettingsEntry::Item(item) = entry else {
+                continue;
+            };
+            let SettingValue::Enum { val, options } = &item.value else {
+                continue;
+            };
+            for choice in options.iter().filter(|each| each.starts_with("Default")) {
+                found += 1;
+                assert_eq!(*choice, val, "{}", item.key);
+            }
+        }
+        assert_eq!(found, 2, "Library Page Size and Artwork Resolution");
+    }
+
     /// On a fresh install every row reads its reset value, so Reset to
     /// Default is a no-op there (the Settings page skips the write when the
     /// two display alike). A row's default is its own `read_field` over the
@@ -161,7 +193,7 @@ mod reset_tests {
                 &live,
             )),
             super::visualizer::build_visualizer_tab_settings_items(&VisualizerSettingsData::from(
-                &VisualizerConfig::default(),
+                &live.visualizer,
             )),
         ];
         let mut rows = 0;

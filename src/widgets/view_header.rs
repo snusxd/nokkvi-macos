@@ -7,7 +7,7 @@ use iced::{
 };
 // Re-export SortMode from data crate (canonical definition)
 pub(crate) use nokkvi_data::types::sort_mode::SortMode;
-use nokkvi_data::utils::noun::Noun;
+use nokkvi_data::{types::player_settings::QueueLayout, utils::noun::Noun};
 
 use super::{
     checkbox_dropdown::HeaderMenu,
@@ -16,15 +16,17 @@ use super::{
 };
 use crate::theme;
 
-/// Wrapper used internally by `view_header` to splice a "Roulette" entry
-/// into the sort dropdown without polluting any per-view sort enum. The
-/// `current_view` is always `Mode(_)`; `Roulette` only appears in the
-/// option list and is intercepted by the `pick_list` select handler so it
+/// Wrapper used internally by `view_header` to splice action entries
+/// ("Roulette", the view's own) into the sort dropdown without
+/// polluting any per-view sort enum. The `current_view` is always `Mode(_)`;
+/// an action only appears in the option list and is intercepted by the `pick_list` select handler so it
 /// never becomes the persisted sort.
 #[derive(Debug, Clone, PartialEq)]
 enum SortPickerEntry<V> {
     Mode(V),
     Roulette,
+    /// One of the view's own ([`ViewHeaderConfig::sort_actions`]).
+    Action(&'static str),
 }
 
 impl<V: std::fmt::Display> std::fmt::Display for SortPickerEntry<V> {
@@ -35,6 +37,7 @@ impl<V: std::fmt::Display> std::fmt::Display for SortPickerEntry<V> {
             // which has no inline SVG support; a dice icon would need a
             // separate header button rather than dropdown decoration.
             Self::Roulette => f.write_str("Roulette"),
+            Self::Action(label) => f.write_str(label),
         }
     }
 }
@@ -62,6 +65,9 @@ pub(crate) enum HeaderButton<'a, Message> {
     /// `(name, on_press)` — the pin opening the default-playlist picker, with
     /// the default playlist's name (empty when none is set).
     DefaultPlaylist(&'a str, Message),
+    /// The layout the view is drawn in, stepping to the next one per press:
+    /// Slots and List, and Albums in the Queue alone.
+    Layout(QueueLayout, Message),
     /// A button that opens a menu of its own: the columns cog, the queue's
     /// server sync, the Playlists view's create menu.
     Menu(HeaderMenu<'a, Message>),
@@ -103,6 +109,14 @@ impl<'a, Message> HeaderButton<'a, Message> {
             Self::CenterOnPlaying(_) => ("assets/icons/locate.svg", "Center on Playing", None),
             Self::Add(label, _) => ("assets/icons/plus.svg", *label, None),
             Self::Trawl(_) => ("assets/icons/anchor.svg", "Trawl — build a mix", None),
+            Self::Layout(layout, _) => {
+                let icon = match layout {
+                    QueueLayout::Slots => "assets/icons/rows-3.svg",
+                    QueueLayout::List => "assets/icons/list.svg",
+                    QueueLayout::Albums => "assets/icons/disc-3.svg",
+                };
+                (icon, "Layout", Some(layout.as_label()))
+            }
             Self::DefaultPlaylist(name, _) => {
                 let detail = if name.is_empty() {
                     "(none) — click to set"
@@ -143,6 +157,7 @@ impl<'a, Message> HeaderButton<'a, Message> {
             | Self::Add(..)
             | Self::Trawl(_)
             | Self::DefaultPlaylist(..)
+            | Self::Layout(..)
             | Self::Menu(_) => self.face(sort_ascending),
         }
     }
@@ -157,7 +172,9 @@ impl<'a, Message> HeaderButton<'a, Message> {
             | Self::CenterOnPlaying(_)
             | Self::Add(..)
             | Self::Trawl(_) => true,
-            Self::SortToggle(_) | Self::DefaultPlaylist(..) | Self::Menu(_) => false,
+            Self::SortToggle(_) | Self::DefaultPlaylist(..) | Self::Layout(..) | Self::Menu(_) => {
+                false
+            }
         }
     }
 }
@@ -188,6 +205,8 @@ pub(crate) struct ViewHeaderConfig<'a, V, Message> {
     /// that emits this message on selection. The dropdown's persisted sort
     /// is left untouched.
     pub on_roulette: Option<Message>,
+    /// The view's own actions at the end of the sort dropdown: label, message.
+    pub sort_actions: Vec<(&'static str, Message)>,
     /// Auto-hide toolbar: hover-reveal callbacks. When both are `Some` the
     /// header (hairline or full) is wrapped in a `mouse_area` so entering it
     /// reveals the toolbar and leaving it collapses again. `None` (the
@@ -619,6 +638,7 @@ fn view_header_with_identity_inner<
         on_search_change,
         buttons,
         on_roulette,
+        sort_actions,
         on_hover_enter,
         on_hover_exit,
         on_dropdown_open,
@@ -646,6 +666,7 @@ fn view_header_with_identity_inner<
                 on_search_change,
                 buttons,
                 on_roulette,
+                sort_actions,
                 sort_placeholder,
                 library_picker,
                 count: count_strip.count,
@@ -789,8 +810,8 @@ fn view_header_with_identity_inner<
     } else {
         // Wrap V into SortPickerEntry so we can splice a trailing
         // "Roulette" action without polluting the per-view sort enum.
-        let entries = sort_entries(view_options, on_roulette.is_some());
-        let select_handler = sort_select_handler(on_view_selected, on_roulette);
+        let entries = sort_entries(view_options, on_roulette.is_some(), &sort_actions);
+        let select_handler = sort_select_handler(on_view_selected, on_roulette, sort_actions);
 
         // The pick_list itself is transparent — the surrounding cell
         // wrapper supplies the divider hairline (flat) or capsule
@@ -842,7 +863,7 @@ fn view_header_with_identity_inner<
         if let Some(msg) = on_dropdown_close {
             sort_picker = sort_picker.on_close(msg);
         }
-        container(sort_picker)
+        container(crate::widgets::dropdown::Dropdown::new(sort_picker).press_through())
             .height(Length::Fixed(HEADER_HEIGHT))
             .align_y(Alignment::Center)
             .padding([0, 6])
@@ -1025,9 +1046,13 @@ fn view_header_with_identity_inner<
     maybe_hover_wrap(full, on_hover_enter, on_hover_exit)
 }
 
-/// The sort dropdown's entries: the view's modes, then the "Roulette" action
-/// when the view offers one.
-fn sort_entries<V: Clone>(view_options: &[V], roulette: bool) -> Vec<SortPickerEntry<V>> {
+/// The sort dropdown's entries: the view's modes, then the actions the view
+/// offers.
+fn sort_entries<V: Clone, Message>(
+    view_options: &[V],
+    roulette: bool,
+    actions: &[(&'static str, Message)],
+) -> Vec<SortPickerEntry<V>> {
     let mut entries: Vec<SortPickerEntry<V>> = view_options
         .iter()
         .cloned()
@@ -1036,20 +1061,31 @@ fn sort_entries<V: Clone>(view_options: &[V], roulette: bool) -> Vec<SortPickerE
     if roulette {
         entries.push(SortPickerEntry::Roulette);
     }
+    entries.extend(
+        actions
+            .iter()
+            .map(|(label, _)| SortPickerEntry::Action(label)),
+    );
     entries
 }
 
 /// What a pick in the sort dropdown sends: the view's own message for a mode,
-/// the roulette message for the spliced action entry.
+/// the action's own message for a spliced entry.
 fn sort_select_handler<'a, V: 'a, Message: Clone + 'a>(
     on_view_selected: Box<dyn Fn(V) -> Message + 'a>,
     on_roulette: Option<Message>,
+    sort_actions: Vec<(&'static str, Message)>,
 ) -> impl Fn(SortPickerEntry<V>) -> Message + 'a {
     move |entry| match entry {
         SortPickerEntry::Mode(v) => on_view_selected(v),
         SortPickerEntry::Roulette => on_roulette
             .clone()
             .expect("Roulette entry only present when on_roulette is Some"),
+        SortPickerEntry::Action(picked) => sort_actions
+            .iter()
+            .find(|(label, _)| *label == picked)
+            .map(|(_, message)| message.clone())
+            .expect("an action entry comes from sort_actions"),
     }
 }
 
@@ -1087,7 +1123,8 @@ fn header_button_cells<'a, Message: Clone + 'a>(
                 | HeaderButton::CenterOnPlaying(on_press)
                 | HeaderButton::Add(_, on_press)
                 | HeaderButton::Trawl(on_press)
-                | HeaderButton::DefaultPlaylist(_, on_press) => {
+                | HeaderButton::DefaultPlaylist(_, on_press)
+                | HeaderButton::Layout(_, on_press) => {
                     header_icon_cell(cell, face.icon, &face.tooltip(), on_press)
                 }
                 HeaderButton::Favorites { active, on_press } => {
@@ -1160,6 +1197,7 @@ struct CompactParts<'a, V, Message> {
     on_search_change: Box<dyn Fn(String) -> Message + 'a>,
     buttons: Vec<HeaderButton<'a, Message>>,
     on_roulette: Option<Message>,
+    sort_actions: Vec<(&'static str, Message)>,
     sort_placeholder: Option<&'a str>,
     library_picker: Option<LibraryCell<Message>>,
     /// The item count, with the total duration when the view supplies one.
@@ -1192,6 +1230,7 @@ fn compact_toolbar<'a, Message: 'a + Clone, V: 'a + std::fmt::Display + Clone + 
         on_search_change,
         buttons,
         on_roulette,
+        sort_actions,
         sort_placeholder,
         library_picker,
         count,
@@ -1243,11 +1282,16 @@ fn compact_toolbar<'a, Message: 'a + Clone, V: 'a + std::fmt::Display + Clone + 
             Cow::<'a, [SortPickerEntry<V>]>::Owned(sort_entries(
                 view_options,
                 on_roulette.is_some(),
+                &sort_actions,
             )),
             |entry: &SortPickerEntry<V>| entry.to_string(),
         )
         .placeholder(sort_placeholder.unwrap_or_default())
-        .on_select(sort_select_handler(on_view_selected, on_roulette))
+        .on_select(sort_select_handler(
+            on_view_selected,
+            on_roulette,
+            sort_actions,
+        ))
         .width(Length::Shrink)
         .text_size(STRIP_TEXT_SIZE)
         .font(theme::ui_font())
@@ -1315,24 +1359,26 @@ fn compact_toolbar<'a, Message: 'a + Clone, V: 'a + std::fmt::Display + Clone + 
                 0.0,
                 0.0,
             );
+            let control = crate::widgets::dropdown::Dropdown::new(control).press_through();
             container(iced::widget::stack![control, glyph])
                 .height(Length::Fill)
                 .align_y(Alignment::Center)
                 .boxed()
         } else {
-            container(crate::widgets::hug_label::HugLabel::new(
+            let control = crate::widgets::hug_label::HugLabel::new(
                 measure.boxed(),
                 picker.boxed(),
                 COMPACT_SORT_INSET,
                 room.sort_trail(),
-            ))
-            .padding(iced::Padding {
-                left: room.sort_lead(),
-                ..iced::Padding::ZERO
-            })
-            .height(Length::Fill)
-            .align_y(Alignment::Center)
-            .boxed()
+            );
+            container(crate::widgets::dropdown::Dropdown::new(control).press_through())
+                .padding(iced::Padding {
+                    left: room.sort_lead(),
+                    ..iced::Padding::ZERO
+                })
+                .height(Length::Fill)
+                .align_y(Alignment::Center)
+                .boxed()
         }
     };
 
@@ -1495,11 +1541,11 @@ pub(crate) const STRIP_TEXT_SIZE: f32 = 11.0;
 /// and the tabs' (px, each side).
 pub(crate) const LINE_TEXT_PAD: u16 = 11;
 
-/// The most buttons any view's toolbar has (the Queue's six), counted into
+/// The most buttons any view's toolbar has (the Queue's seven), counted into
 /// [`line_tools_reserve`]. `line_tool_cells_is_the_most_buttons_any_toolbar_has`
-/// counts every page's own `toolbar_config`: a seventh button on a view fails
+/// counts every page's own `toolbar_config`: an eighth button on a view fails
 /// it until this holds it.
-pub(crate) const LINE_TOOL_CELLS: usize = 6;
+pub(crate) const LINE_TOOL_CELLS: usize = 7;
 
 /// The room a line shared with the tabs keeps for the tools before the tabs
 /// give up their labels: the widest sort name in the current font, the most
@@ -1718,6 +1764,7 @@ fn more_cell<'a, Message: Clone + 'a>(
             | HeaderButton::CenterOnPlaying(message)
             | HeaderButton::Add(_, message)
             | HeaderButton::Trawl(message)
+            | HeaderButton::Layout(_, message)
             | HeaderButton::DefaultPlaylist(_, message) => message,
             HeaderButton::Menu(menu) => {
                 let message = (menu.on_open_change)(Some(at));
@@ -1953,6 +2000,7 @@ fn header_icon_cell<'a, Message: Clone + 'a>(
     on_press: Message,
 ) -> Element<'a, Message> {
     use iced::widget::svg;
+
     let icon_svg = crate::embedded_svg::svg_widget(icon_path)
         .width(Length::Fixed(cell.icon))
         .height(Length::Fixed(cell.icon))
@@ -2058,6 +2106,7 @@ mod tests {
             on_search_change: Box::new(|q| q),
             buttons: vec![HeaderButton::SortToggle("sort".to_string())],
             on_roulette: None,
+            sort_actions: Vec::new(),
             on_hover_enter: None,
             on_hover_exit: None,
             on_dropdown_open: None,
@@ -2197,6 +2246,12 @@ mod tests {
             "Sort: Descending"
         );
 
+        // The Queue's tab beside it wears `list-video`.
+        for layout in [QueueLayout::Slots, QueueLayout::List, QueueLayout::Albums] {
+            let icon = HeaderButton::Layout(layout, m()).face(true).icon;
+            assert_ne!(icon, "assets/icons/list-video.svg", "{layout:?}");
+        }
+
         let HeaderButton::Menu(menu) = &buttons[6] else {
             panic!("the columns cog is a menu");
         };
@@ -2249,6 +2304,7 @@ mod tests {
                 HeaderButton::Refresh("refresh".to_string()),
             ],
             on_roulette: None,
+            sort_actions: Vec::new(),
             sort_placeholder: None,
             library_picker,
             count: "59 songs".to_string(),
@@ -2398,6 +2454,7 @@ mod tests {
             on_search_change: Box::new(|q| q),
             buttons,
             on_roulette: None,
+            sort_actions: Vec::new(),
             on_hover_enter: None,
             on_hover_exit: None,
             on_dropdown_open: None,
@@ -2575,7 +2632,10 @@ mod tests {
         // Typing into the Queue's search turns "59 songs" into "12 of 59
         // songs"; on a narrow pane the wider label makes the playlist identity
         // drop the count cell. The search input's state (its focus) must
-        // survive that re-render, or the field blurs after one keystroke.
+        // survive that re-render, or the field blurs after one keystroke. The
+        // headers are built one by one, and the toolbar's style is part of
+        // their shape: no other test may switch it in between.
+        let _mode = crate::theme::THEME_MODE_LOCK.lock();
         let tag =
             Tree::new::<String, iced::Theme, iced::Renderer>(&iced::widget::text_input("", "")).tag;
         let mut shown = identity_header(false);

@@ -3,7 +3,7 @@
 //! The shared header-anchored dropdown chassis: a left-click trigger button that
 //! opens an overlay panel anchored below it (single-active `OpenMenu` mutual
 //! exclusion, Escape / outside-press dismissal, click-time trigger-bounds
-//! anchoring, shadow-halo). It hosts two row families off one widget so the
+//! anchoring, shadow-halo). It hosts four row families off one widget so the
 //! subtle overlay/dismiss/anchor machinery lives at one site:
 //!
 //! - **Checkbox rows** (multi-toggle UIs, e.g. per-column visibility): a styled
@@ -11,17 +11,26 @@
 //!   menu **stays open** on click so the user can flip several toggles in one
 //!   open (`close_on_click = false`). See [`MenuRows::Checks`] /
 //!   [`library_selector_popover`].
+//! - **Choice rows** (one of a few each, e.g. a list's Row Height and Spacing
+//!   over its columns): a small title over the app's pill switch
+//!   ([`super::pill_segmented_button`]). They stay open like the checkbox rows
+//!   they stand above, which go two to a line under a title of their own. See
+//!   [`MenuRows::ChoicesAndChecks`].
 //! - **Action rows** (one-shot fire-and-close, e.g. the Queue server-sync
 //!   push/pull menu): a leading action icon + label + optional dim consequence
 //!   subtitle, **no** checkbox glyph. The menu **closes** on click
 //!   (`close_on_click = true`, publishing `on_open_change(None)` alongside the
 //!   row's action). See [`action_menu`].
+//! - **View rows** (the navigation's view button, One Strip's Single View
+//!   Button): icon, label, the view's key dim at the right, and the current
+//!   view's row marked as a navigation's item is. Closes on click like the
+//!   action rows. See [`view_menu`].
 //!
 //! Mirrors [`crate::widgets::context_menu`] but with a **left-click trigger**
 //! (vs right-click) **anchored below the trigger** (vs at the cursor).
 //!
 //! A view header's menu button is data, a [`HeaderMenu`], until the toolbar
-//! draws it ([`HeaderMenu::button`]): an icon cell that opens either family.
+//! draws it ([`HeaderMenu::button`]): an icon cell that opens its rows.
 //! Two more doors onto the chassis take a trigger drawn elsewhere:
 //! [`action_menu`] (the queue's playlist name) and [`library_selector_popover`],
 //! whose **two-column rows** have an owned `String` name + right-aligned dim
@@ -44,6 +53,10 @@ use crate::{
     widgets::{
         menu_constants::{MENU_ICON_SIZE, MENU_MIN_WIDTH, MENU_TEXT_SIZE, menu_layer_bounds},
         menu_dismiss,
+        nav_tab::TabState,
+        pill_segmented_button::{
+            PillOption, PillRowParams, PillVariant, pill_row_width, pill_segmented_button,
+        },
         view_header::IconCell,
     },
 };
@@ -51,11 +64,6 @@ use crate::{
 /// The columns cog every column-visibility menu opens from.
 const COLUMNS_ICON: &str = "assets/icons/columns-3-cog.svg";
 const COLUMNS_LABEL: &str = "Show/hide columns";
-
-/// Max width of the name column in two-column rows (px). Sized for the
-/// wider `LIBRARY_SELECTOR_WIDTH` so longer library names ("Longmont
-/// Potion Castle") don't ellipsize unnecessarily.
-const MAX_NAME_WIDTH: f32 = 220.0;
 
 /// Wider popover width used by [`library_selector_popover`]. The column
 /// dropdowns (Albums/Artists/Songs header gear) keep using
@@ -73,8 +81,17 @@ const ACTION_ICON_GAP: f32 = 10.0;
 /// An action row's side padding.
 const ACTION_PAD_LEFT: f32 = 10.0;
 const ACTION_PAD_RIGHT: f32 = 16.0;
+/// Least gap between a view row's label and its key.
+const VIEW_KEY_GAP: f32 = 24.0;
 /// Padding between a menu's rows and its frame.
 const MENU_PADDING: f32 = 4.0;
+/// Text size of the small titles over a choice and over a group of rows.
+const GROUP_TITLE_SIZE: f32 = MENU_TEXT_SIZE - 2.0;
+/// Text size of a choice's chips, as the EQ's switch has them.
+const CHOICE_TEXT_SIZE: f32 = 11.0;
+/// Space on the left of a title and a choice (a checkbox row's), and the least
+/// on their right.
+const GROUP_PAD: f32 = 8.0;
 
 /// One row in the dropdown menu. Single-column rows carry a static label
 /// (used by view-header column dropdowns); two-column rows carry an owned
@@ -104,6 +121,32 @@ enum DropdownItemData<Key> {
         /// Dim second line naming the action's effect; an empty string renders
         /// no subtitle (keeps the row single-line).
         subtitle: &'static str,
+    },
+    /// Two toggles on one line, `(key, label, checked)`; the last may be alone.
+    CheckPair(Vec<(Key, &'static str, bool)>),
+    /// A toggle that does nothing for now, dim, and why.
+    IdleCheck {
+        key: Key,
+        label: &'static str,
+        checked: bool,
+        reason: &'static str,
+    },
+    /// One of a few side by side, `(key, label, picked)`, under a title
+    /// ([`dropdown_choice`]).
+    Choice {
+        title: &'static str,
+        options: Vec<(Key, &'static str, bool)>,
+    },
+    /// A divider and the title of the rows after it.
+    Group(&'static str),
+    /// A view to go to, marked by its [`TabState`] ([`dropdown_item_view`]).
+    View {
+        key: Key,
+        icon: &'static str,
+        label: &'static str,
+        /// The key that opens the view, dim at the right.
+        hotkey: Option<String>,
+        state: TabState,
     },
 }
 
@@ -169,6 +212,15 @@ pub(crate) struct HeaderMenu<'a, Message> {
 pub(crate) enum MenuRows<Message> {
     /// Toggles, `(message, label, checked)`: the menu stays open across them.
     Checks(Vec<(Message, &'static str, bool)>),
+    /// Choices over a titled group of toggles, two to a line. The menu stays
+    /// open across all of them.
+    ChoicesAndChecks {
+        choices: Vec<MenuChoice<Message>>,
+        /// The title over the toggles.
+        group: &'static str,
+        /// None for a view without columns: the choices stand alone.
+        checks: Vec<MenuCheck<Message>>,
+    },
     /// One-shot commands, `(message, icon, label, subtitle)`: picking one
     /// closes the menu. An empty subtitle keeps the row to one line.
     ///
@@ -178,7 +230,28 @@ pub(crate) enum MenuRows<Message> {
     Actions(Vec<(Message, &'static str, &'static str, &'static str)>),
 }
 
+/// One of a few, side by side: `(message, label, picked)` each.
+pub(crate) struct MenuChoice<Message> {
+    pub title: &'static str,
+    pub options: Vec<(Message, &'static str, bool)>,
+}
+
+/// A toggle under a [`MenuRows::ChoicesAndChecks`]'s choices.
+pub(crate) struct MenuCheck<Message> {
+    pub message: Message,
+    pub label: &'static str,
+    pub checked: bool,
+    /// Why it does nothing for now. It is dim then, on a line of its own, and
+    /// can still be ticked.
+    pub idle: Option<&'static str>,
+}
+
 impl<'a, Message: Clone + 'a> HeaderMenu<'a, Message> {
+    /// The same button over other rows.
+    pub(crate) fn with_rows(self, rows: MenuRows<Message>) -> Self {
+        Self { rows, ..self }
+    }
+
     /// A menu of one-shot commands. `opens` names the `OpenMenu` it is while
     /// open.
     pub(crate) fn actions(
@@ -285,6 +358,67 @@ impl<'a, Message: Clone + 'a> HeaderMenu<'a, Message> {
                     open_at,
                 )
             }
+            MenuRows::ChoicesAndChecks {
+                choices,
+                group,
+                checks,
+            } => {
+                // Measured only for a menu that is drawn.
+                let menu_width = if open_at.is_some() {
+                    choices_menu_width(&choices, group, &checks)
+                } else {
+                    MENU_MIN_WIDTH
+                };
+                let mut messages = Vec::new();
+                let mut key = |message| {
+                    messages.push(message);
+                    messages.len() - 1
+                };
+                let mut items: Vec<_> = choices
+                    .into_iter()
+                    .map(|choice| DropdownItemData::Choice {
+                        title: choice.title,
+                        options: choice
+                            .options
+                            .into_iter()
+                            .map(|(message, label, picked)| (key(message), label, picked))
+                            .collect(),
+                    })
+                    .collect();
+                if !checks.is_empty() {
+                    items.push(DropdownItemData::Group(group));
+                }
+                let (idle, pairs): (Vec<_>, Vec<_>) =
+                    checks.into_iter().partition(|check| check.idle.is_some());
+                let pairs: Vec<_> = pairs
+                    .into_iter()
+                    .map(|check| (key(check.message), check.label, check.checked))
+                    .collect();
+                items.extend(
+                    pairs
+                        .chunks(2)
+                        .map(|pair| DropdownItemData::CheckPair(pair.to_vec())),
+                );
+                items.extend(idle.into_iter().map(|check| DropdownItemData::IdleCheck {
+                    key: key(check.message),
+                    label: check.label,
+                    checked: check.checked,
+                    reason: check.idle.unwrap_or_default(),
+                }));
+                CheckboxDropdown {
+                    trigger,
+                    edge: MenuEdge::Right,
+                    items,
+                    on_item_toggle: Box::new(move |row: usize| messages[row].clone()),
+                    on_open_change,
+                    is_open: open_at.is_some(),
+                    trigger_bounds: open_at,
+                    header: None,
+                    menu_width,
+                    menu: None,
+                    close_on_click: false,
+                }
+            }
             MenuRows::Actions(rows) => {
                 let (messages, items): (Vec<_>, Vec<_>) = rows
                     .into_iter()
@@ -358,6 +492,67 @@ where
     }
 }
 
+/// One row of a [`view_menu`].
+#[derive(Debug, Clone)]
+pub(crate) struct ViewRow<Message> {
+    pub message: Message,
+    pub icon: &'static str,
+    pub label: &'static str,
+    /// The key that opens the view, as Settings writes it.
+    pub hotkey: Option<String>,
+    /// How the row is marked: the current view's, the view the keys act on in
+    /// another pane, or neither.
+    pub state: TabState,
+}
+
+/// The menu of the views under the navigation's one view button, hung from the
+/// button's left edge: a pick sends its row's message and closes the menu. It
+/// is as wide as its widest row. With no rows the trigger is a plain label.
+pub(crate) fn view_menu<'a, Message: Clone + 'a>(
+    trigger: Element<'a, Message>,
+    rows: Vec<ViewRow<Message>>,
+    on_open_change: impl Fn(Option<Rectangle>) -> Message + 'a,
+    open_at: Option<Rectangle>,
+) -> CheckboxDropdown<'a, usize, Message> {
+    // Measured only for a menu that is drawn.
+    let menu_width = if open_at.is_some() {
+        rows.iter()
+            .map(|row| view_row_width(row.label, row.hotkey.as_deref()))
+            .fold(MENU_MIN_WIDTH, f32::max)
+    } else {
+        MENU_MIN_WIDTH
+    };
+    let (messages, items): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .enumerate()
+        .map(|(key, row)| {
+            (
+                row.message,
+                DropdownItemData::View {
+                    key,
+                    icon: row.icon,
+                    label: row.label,
+                    hotkey: row.hotkey,
+                    state: row.state,
+                },
+            )
+        })
+        .unzip();
+    CheckboxDropdown {
+        trigger,
+        edge: MenuEdge::Left,
+        items,
+        on_item_toggle: Box::new(move |row: usize| messages[row].clone()),
+        on_open_change: Box::new(on_open_change),
+        is_open: open_at.is_some(),
+        trigger_bounds: open_at,
+        header: None,
+        menu_width,
+        menu: None,
+        close_on_click: true,
+    }
+}
+
 /// Overlay-only constructor for the library-filter popover. Renders the
 /// two-column row variant with owned `String` name + dim right-aligned
 /// metadata label; the trigger lives outside this widget (the nav-bar
@@ -374,7 +569,7 @@ where
 /// only handles row clicks, click-outside-to-close, and Escape.
 ///
 /// Each item is `(id, name, right_label, checked)`:
-/// - `name` is the primary label (ellipsized at [`MAX_NAME_WIDTH`]).
+/// - `name` is the primary label (ellipsized where the metadata starts).
 /// - `right_label` is the dim right-aligned metadata (e.g. a song count).
 ///   Pass an empty string when no metadata is available.
 /// - `checked` drives the leading filled-or-outlined checkbox glyph.
@@ -490,6 +685,15 @@ fn dropdown_item<'a, Message: Clone + 'a>(
     checked: bool,
     on_press: Message,
 ) -> Element<'a, Message> {
+    dropdown_item_padded(label, checked, on_press, 16.0)
+}
+
+fn dropdown_item_padded<'a, Message: Clone + 'a>(
+    label: &str,
+    checked: bool,
+    on_press: Message,
+    pad_right: f32,
+) -> Element<'a, Message> {
     let check_element = super::checkbox_glyph::element::<Message>(checked);
 
     let row_content = row![
@@ -501,17 +705,25 @@ fn dropdown_item<'a, Message: Clone + 'a>(
     ]
     .spacing(8)
     .align_y(iced::Alignment::Center);
+    check_row(row_content, on_press, pad_right)
+}
 
+/// A checkbox row's chrome: its padding, the tint under the pointer, the press.
+fn check_row<'a, Message: Clone + 'a>(
+    content: impl iced::Widget<Message, Theme, iced::Renderer> + 'a,
+    on_press: Message,
+    pad_right: f32,
+) -> Element<'a, Message> {
     // `HoverOverlay(container)` so the hover tint resolves cleanly
     // across themes (see CLAUDE.md "`HoverOverlay`"). `ui_radius_xs()`
     // matches the panel's `ui_radius_md()` outline at concentric scale.
     mouse_area(
         super::hover_overlay::HoverOverlay::new(
-            container(row_content)
+            container(content)
                 .width(Length::Fill)
                 .padding(iced::Padding {
                     left: 8.0,
-                    right: 16.0,
+                    right: pad_right,
                     top: 4.0,
                     bottom: 4.0,
                 })
@@ -531,9 +743,152 @@ fn dropdown_item<'a, Message: Clone + 'a>(
     .boxed()
 }
 
+/// Padding on the right of a toggle that has another beside it.
+const PAIR_PAD_RIGHT: f32 = 10.0;
+
+/// Two toggles side by side, each half the menu wide.
+fn dropdown_check_pair<'a, Key: Copy, Message: Clone + 'a>(
+    pair: &[(Key, &'static str, bool)],
+    on_toggle: &dyn Fn(Key) -> Message,
+) -> Element<'a, Message> {
+    let half = |cell: Element<'a, Message>| container(cell).width(Length::FillPortion(1)).boxed();
+    let mut cells: Vec<_> = pair
+        .iter()
+        .map(|(key, label, checked)| {
+            let cell = dropdown_item_padded(label, *checked, on_toggle(*key), PAIR_PAD_RIGHT);
+            half(cell)
+        })
+        .collect();
+    if cells.len() == 1 {
+        cells.push(half(iced::widget::Space::new().boxed()));
+    }
+    iced::widget::Row::with_children(cells).boxed()
+}
+
+/// A toggle that does nothing for now: dim, the reason after its label.
+fn dropdown_item_idle<'a, Message: Clone + 'a>(
+    label: &'static str,
+    checked: bool,
+    reason: &'static str,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let dim = |label: &'static str, size: f32| {
+        text(label)
+            .size(size)
+            .font(theme::ui_font())
+            .color(theme::fg4())
+            .wrapping(iced::widget::text::Wrapping::None)
+    };
+    let line = row![
+        super::checkbox_glyph::faint::<Message>(checked),
+        dim(label, MENU_TEXT_SIZE),
+        dim(reason, GROUP_TITLE_SIZE),
+    ]
+    .spacing(8)
+    .align_y(iced::Alignment::Center);
+    check_row(line, on_press, PAIR_PAD_RIGHT)
+}
+
+/// Width of the menu that shows each of `choices` on one line, two of the
+/// `checks` side by side, and every title and reason whole; `MENU_MIN_WIDTH` at
+/// least.
+fn choices_menu_width<Message>(
+    choices: &[MenuChoice<Message>],
+    group: &str,
+    checks: &[MenuCheck<Message>],
+) -> f32 {
+    use crate::widgets::text_measure::{TextFace, text_width};
+    let title = TextFace::new(
+        GROUP_TITLE_SIZE,
+        theme::weighted_ui_font(iced::font::Weight::Medium),
+    );
+    let label = TextFace::new(MENU_TEXT_SIZE, theme::ui_font());
+    let reason = TextFace::new(GROUP_TITLE_SIZE, theme::ui_font());
+    let least = MENU_MIN_WIDTH - 2.0 * MENU_PADDING;
+    let titled = std::iter::once(group)
+        .chain(choices.iter().map(|choice| choice.title))
+        .map(|text| text_width(text, title).ceil() + 2.0 * GROUP_PAD);
+    let switches = choices.iter().map(|choice| {
+        let labels: Vec<&str> = choice.options.iter().map(|(_, label, _)| *label).collect();
+        pill_row_width(&labels, CHOICE_TEXT_SIZE) + 2.0 * GROUP_PAD
+    });
+    let ticks = checks.iter().map(|check| {
+        let cell = GROUP_PAD
+            + super::checkbox_glyph::GLYPH_SIZE
+            + 8.0
+            + text_width(check.label, label).ceil()
+            + PAIR_PAD_RIGHT;
+        match check.idle {
+            Some(why) => cell + 8.0 + text_width(why, reason).ceil(),
+            None => 2.0 * cell,
+        }
+    });
+    titled.chain(switches).chain(ticks).fold(least, f32::max) + 2.0 * MENU_PADDING
+}
+
+/// The small dim title over a choice or a group of rows.
+fn group_title<'a, Message: 'a>(title: &'static str) -> Element<'a, Message> {
+    container(
+        text(title)
+            .size(GROUP_TITLE_SIZE)
+            .font(theme::weighted_ui_font(iced::font::Weight::Medium))
+            .color(theme::fg3())
+            .wrapping(iced::widget::text::Wrapping::None),
+    )
+    .padding(iced::Padding {
+        left: GROUP_PAD,
+        right: GROUP_PAD,
+        top: 5.0,
+        bottom: 3.0,
+    })
+    .boxed()
+}
+
+/// Render a choice: its title over the app's pill switch, the picked chip
+/// filled.
+fn dropdown_choice<'a, Key: Copy, Message: Clone + 'a>(
+    title: &'static str,
+    options: &[(Key, &'static str, bool)],
+    on_pick: &dyn Fn(Key) -> Message,
+) -> Element<'a, Message> {
+    let chips: Vec<PillOption> = options
+        .iter()
+        .enumerate()
+        .map(|(index, (_, label, picked))| PillOption {
+            display: (*label).to_string(),
+            key: index.to_string(),
+            on: *picked,
+        })
+        .collect();
+    let switch = pill_segmented_button(
+        &chips,
+        PillVariant::Single,
+        PillRowParams {
+            font_size: CHOICE_TEXT_SIZE,
+            opacity: 1.0,
+        },
+        |index: String| {
+            let picked = index.parse().unwrap_or(0_usize);
+            on_pick(options[picked].0)
+        },
+    );
+    column![
+        group_title(title),
+        container(switch)
+            .padding(iced::Padding {
+                left: GROUP_PAD,
+                right: GROUP_PAD,
+                top: 1.0,
+                bottom: 6.0,
+            })
+            .boxed(),
+    ]
+    .boxed()
+}
+
 /// Render a two-column dropdown item: styled checkbox glyph + name
-/// (ellipsized at [`MAX_NAME_WIDTH`]) + flexible spacer + dim
-/// right-aligned metadata label.
+/// (ellipsized in what the label leaves it) + dim right-aligned metadata
+/// label.
 ///
 /// Used by the library selector. The checkbox glyph is a filled
 /// `accent_bright` rounded square with a centered `check.svg` (checked)
@@ -553,7 +908,7 @@ fn dropdown_item_two_column<'a, Message: Clone + 'a>(
         .size(crate::theme::fs(MENU_TEXT_SIZE))
         .font(theme::ui_font())
         .color(theme::fg0())
-        .width(Length::Fixed(MAX_NAME_WIDTH))
+        .width(Length::Fill)
         .wrapping(iced::widget::text::Wrapping::None)
         .ellipsis(iced::widget::text::Ellipsis::End);
 
@@ -562,14 +917,9 @@ fn dropdown_item_two_column<'a, Message: Clone + 'a>(
         .font(theme::ui_font())
         .color(theme::fg2());
 
-    let row_content = row![
-        check_element,
-        name_text,
-        iced::widget::Space::new().width(Length::Fill),
-        right_text,
-    ]
-    .spacing(10)
-    .align_y(iced::Alignment::Center);
+    let row_content = row![check_element, name_text, right_text]
+        .spacing(10)
+        .align_y(iced::Alignment::Center);
 
     // Same hover-overlay pattern as `dropdown_item` — see comment there.
     // Padding is roomier here (12 / 8 vs 8 / 4) because library names
@@ -691,6 +1041,79 @@ fn dropdown_item_action<'a, Message: Clone + 'a>(
     .boxed()
 }
 
+/// Width of the view menu that shows this row on one line.
+fn view_row_width(label: &str, hotkey: Option<&str>) -> f32 {
+    use crate::widgets::text_measure::{TextFace, text_width};
+    let label = text_width(
+        label,
+        TextFace::new(
+            MENU_TEXT_SIZE,
+            theme::weighted_ui_font(iced::font::Weight::Medium),
+        ),
+    );
+    let hotkey = hotkey.map_or(0.0, |key| {
+        VIEW_KEY_GAP + text_width(key, TextFace::new(ACTION_SUBTITLE_SIZE, theme::ui_font())).ceil()
+    });
+    label.ceil()
+        + hotkey
+        + 2.0 * MENU_PADDING
+        + ACTION_PAD_LEFT
+        + MENU_ICON_SIZE
+        + ACTION_ICON_GAP
+        + ACTION_PAD_RIGHT
+}
+
+/// Render a view row: icon, label, the view's key dim at the right, on the
+/// ground its `state` gives ([`super::nav_tab::menu_row_look`]).
+fn dropdown_item_view<'a, Message: Clone + 'a>(
+    icon: &'static str,
+    label: &'static str,
+    hotkey: Option<&str>,
+    state: TabState,
+    on_press: Message,
+) -> Element<'a, Message> {
+    use iced::widget::text::Wrapping;
+    let ink = super::nav_tab::menu_row_look(state).ink;
+    let row_content = row![
+        super::nav_bar::colored_icon(icon, MENU_ICON_SIZE, ink),
+        iced::widget::Space::new().width(Length::Fixed(ACTION_ICON_GAP)),
+        text(label)
+            .size(MENU_TEXT_SIZE)
+            .font(theme::weighted_ui_font(iced::font::Weight::Medium))
+            .color(ink)
+            .wrapping(Wrapping::None),
+        iced::widget::Space::new().width(Length::Fill),
+    ]
+    .extend(hotkey.map(|key| {
+        text(key.to_string())
+            .size(ACTION_SUBTITLE_SIZE)
+            .font(theme::ui_font())
+            .color(theme::fg2())
+            .wrapping(Wrapping::None)
+            .boxed()
+    }))
+    .align_y(iced::Alignment::Center);
+    let cell = container(row_content)
+        .width(Length::Fill)
+        .padding(iced::Padding {
+            left: ACTION_PAD_LEFT,
+            right: ACTION_PAD_RIGHT,
+            top: 6.0,
+            bottom: 6.0,
+        });
+    mouse_area(
+        super::hover_overlay::HoverOverlay::new(super::nav_tab::menu_row_face(
+            cell,
+            state,
+            MENU_ICON_SIZE,
+        ))
+        .border_radius(theme::ui_radius_xs()),
+    )
+    .on_press(on_press)
+    .interaction(iced::mouse::Interaction::Pointer)
+    .boxed()
+}
+
 /// Build the menu element that floats below the trigger when open. Dispatches
 /// each item to the matching row renderer based on its variant. When `header`
 /// is set, prepends the header row + a 1 px separator above the items.
@@ -728,6 +1151,20 @@ where
                 label,
                 checked,
             } => dropdown_item(label, *checked, on_item_toggle(*key)),
+            DropdownItemData::CheckPair(pair) => dropdown_check_pair(pair, on_item_toggle),
+            DropdownItemData::IdleCheck {
+                key,
+                label,
+                checked,
+                reason,
+            } => dropdown_item_idle(label, *checked, reason, on_item_toggle(*key)),
+            DropdownItemData::Choice { title, options } => {
+                dropdown_choice(title, options, on_item_toggle)
+            }
+            DropdownItemData::Group(title) => {
+                rows.push(super::context_menu::menu_separator());
+                group_title(title)
+            }
             DropdownItemData::TwoColumn {
                 key,
                 name,
@@ -740,6 +1177,13 @@ where
                 label,
                 subtitle,
             } => dropdown_item_action(icon, label, subtitle, on_item_toggle(*key)),
+            DropdownItemData::View {
+                key,
+                icon,
+                label,
+                hotkey,
+                state,
+            } => dropdown_item_view(icon, label, hotkey.as_deref(), *state, on_item_toggle(*key)),
         };
         rows.push(row);
     }
@@ -843,6 +1287,15 @@ pub(crate) struct CheckboxDropdown<'a, Key, Message> {
     close_on_click: bool,
 }
 
+/// A left press or a finger's: what opens a menu and picks its rows.
+fn is_primary_press(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            | Event::Touch(iced::touch::Event::FingerPressed { .. })
+    )
+}
+
 /// Tree-state. We still keep `menu_tree` because the overlay's button widgets
 /// need their hover/press state to persist across frames; only `Status` is
 /// lifted out (now controlled by the parent via `is_open`).
@@ -926,8 +1379,11 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        // Intercept left-click on the trigger bounds to toggle open/closed.
-        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event
+        // Intercept a left press (or a finger's) on the trigger bounds to
+        // toggle open/closed. A menu with no rows never opens: its trigger is
+        // a plain label.
+        if !self.items.is_empty()
+            && is_primary_press(event)
             && cursor.position_over(layout.bounds()).is_some()
         {
             let intent = if self.is_open {
@@ -963,7 +1419,7 @@ where
         viewport: &Rectangle,
         renderer: &iced::Renderer,
     ) -> mouse::Interaction {
-        if cursor.position_over(layout.bounds()).is_some() {
+        if !self.items.is_empty() && cursor.position_over(layout.bounds()).is_some() {
             return mouse::Interaction::Pointer;
         }
         self.trigger
@@ -1168,14 +1624,13 @@ impl<Message> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOverlay<'
     ) {
         // Escape / outside-press dismissal — see `widgets::menu_dismiss` for
         // the capture semantics (outside presses deliberately stay
-        // uncaptured). Mouse presses only — historical; the trigger rect
-        // counts as inside because the trigger's own Widget::update toggles
-        // when clicked, so we leave that case alone.
+        // uncaptured). The trigger rect counts as inside because the trigger's
+        // own Widget::update toggles when pressed, so we leave that case alone.
         if menu_dismiss::handle_dismiss(
             event,
             shell,
             || {
-                matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_)))
+                menu_dismiss::press_began(event)
                     && cursor.position_over(self.layout.bounds()).is_none()
                     && cursor.position_over(self.trigger_bounds).is_none()
             },
@@ -1200,6 +1655,9 @@ impl<Message> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOverlay<'
             &menu_bounds,
         );
 
+        // A press inside stops here, between the rows (a title, a divider, the
+        // frame) too: what the menu covers must not take it.
+        //
         // Action dropdowns dismiss on selection: the child `mouse_area` above
         // already published the row's action into `shell` for this press (and
         // captured the event); publish the close in the same frame so the menu
@@ -1210,18 +1668,12 @@ impl<Message> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOverlay<'
         // another menu's trigger), and a press on the trigger never reaches this
         // overlay — the trigger's own `Widget::update` toggles it. Mirrors the
         // "publish action then SetOpenMenu(None)" contract of the context-menu /
-        // hamburger action menus. Left-mouse only, matching this dropdown
-        // family's mouse-only trigger-open (`Widget::update`) and outside-dismiss
-        // predicate — no touch backend is wired for any dropdown here, and
-        // Escape dismisses regardless.
-        if self.close_on_click
-            && matches!(
-                event,
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-            )
-            && cursor.position_over(menu_bounds).is_some()
-        {
-            shell.publish((self.on_open_change)(None));
+        // hamburger action menus. The left button and a finger, as the rows
+        // and the trigger take them.
+        if is_primary_press(event) && cursor.position_over(menu_bounds).is_some() {
+            if self.close_on_click {
+                shell.publish((self.on_open_change)(None));
+            }
             shell.capture_event();
         }
     }
@@ -1256,13 +1708,20 @@ impl<Message> overlay::Overlay<Message, Theme, iced::Renderer> for MenuOverlay<'
         renderer: &iced::Renderer,
     ) -> mouse::Interaction {
         let menu_layout = self.layout;
-        self.menu.mouse_interaction(
+        let over = self.menu.mouse_interaction(
             &self.state.menu_tree,
             menu_layout,
             cursor,
             &menu_layout.bounds(),
             renderer,
-        )
+        );
+        // Between the rows the pointer is still the menu's: `None` would hand
+        // it to what lies under, which lit up as if it were hovered.
+        if over == mouse::Interaction::None && cursor.is_over(menu_layout.bounds()) {
+            mouse::Interaction::Idle
+        } else {
+            over
+        }
     }
 }
 
@@ -1288,13 +1747,8 @@ mod tests {
     /// Placeholder message used by the smoke tests below. Mirrors the shape a
     /// real call site (e.g. the library-filter popover) would use: one Toggle
     /// arm for item presses and one OpenChange arm for trigger / outside-click
-    /// / Escape events. The inner payloads are never read — these tests only
-    /// exercise constructor / `Into<Element>` plumbing.
+    /// / Escape events.
     #[derive(Debug, Clone)]
-    #[expect(
-        dead_code,
-        reason = "the payloads are never read: these tests only construct messages"
-    )]
     enum TestMessage {
         Toggle(i32),
         OpenChange(Option<iced::Rectangle>),
@@ -1322,6 +1776,352 @@ mod tests {
     fn a_menu_hangs_from_the_edge_its_trigger_asks_for() {
         assert_eq!(origin(MenuEdge::Right, 400.0, 32.0, 24.0), (124.0, 60.0));
         assert_eq!(origin(MenuEdge::Left, 120.0, 32.0, 200.0), (120.0, 60.0));
+    }
+
+    /// A view menu is as wide as its rows need, from the menus' least width,
+    /// not an action menu's 300 px; a long key widens it.
+    #[test]
+    fn a_view_menu_is_as_wide_as_its_rows_need() {
+        let _font = crate::theme::THEME_MODE_LOCK.lock();
+        let width = |hotkey: Option<&str>| {
+            view_menu(
+                iced::widget::Space::new().boxed(),
+                vec![ViewRow {
+                    message: TestMessage::Toggle(0),
+                    icon: "assets/icons/disc-3.svg",
+                    label: "Albums",
+                    hotkey: hotkey.map(str::to_string),
+                    state: TabState::Current,
+                }],
+                TestMessage::OpenChange,
+                Some(Rectangle::default()),
+            )
+            .menu_width
+        };
+        assert_eq!(width(Some("2")), MENU_MIN_WIDTH);
+        let long = "Super + Ctrl + Shift + Alt + PageDown";
+        assert_eq!(width(Some(long)), view_row_width("Albums", Some(long)));
+        assert!(width(Some(long)) > MENU_MIN_WIDTH);
+    }
+
+    /// A press on a trigger with no rows opens nothing and passes on; with
+    /// rows a mouse press and a finger both open the menu at the trigger.
+    #[tokio::test]
+    async fn a_menu_with_no_rows_takes_no_press() {
+        let renderer = crate::test_helpers::software_renderer().await;
+        let menu = |rows: usize| {
+            view_menu(
+                iced::widget::Space::new()
+                    .width(Length::Fixed(80.0))
+                    .height(Length::Fixed(24.0))
+                    .boxed(),
+                vec![
+                    ViewRow {
+                        message: TestMessage::Toggle(0),
+                        icon: "assets/icons/disc-3.svg",
+                        label: "Albums",
+                        hotkey: None,
+                        state: TabState::Idle,
+                    };
+                    rows
+                ],
+                TestMessage::OpenChange,
+                None,
+            )
+            .boxed()
+        };
+        let size = Size::new(80.0, 24.0);
+        let pressed = crate::test_helpers::press(&renderer, menu(0), size, (10.0, 10.0));
+        assert!(pressed.sent.is_empty() && !pressed.captured);
+        let pressed = crate::test_helpers::press(&renderer, menu(1), size, (10.0, 10.0));
+        assert!(pressed.captured);
+        assert!(matches!(
+            pressed.sent.as_slice(),
+            [TestMessage::OpenChange(Some(at))] if *at == Rectangle::with_size(size)
+        ));
+        // Nothing to press, no hand over it.
+        let hand = |rows| {
+            let mut shown = menu(rows);
+            let tree = crate::test_helpers::mount(&renderer, &mut shown, size);
+            let over = shown.mouse_interaction(
+                &tree,
+                Layout::new(tree.size),
+                mouse::Cursor::Available(Point::new(10.0, 10.0)),
+                &Rectangle::with_size(size),
+                &renderer,
+            );
+            over == mouse::Interaction::Pointer
+        };
+        assert_eq!([hand(0), hand(1)], [false, true]);
+        assert!(is_primary_press(&Event::Touch(
+            iced::touch::Event::FingerPressed {
+                id: iced::touch::Finger(0),
+                position: Point::ORIGIN,
+            }
+        )));
+        assert!(!is_primary_press(&Event::Mouse(
+            mouse::Event::ButtonPressed(mouse::Button::Right)
+        )));
+    }
+
+    /// A finger works a menu as the left button does: on the trigger it opens
+    /// and closes it, on a row it picks (a toggle's menu stays, a command's
+    /// goes), outside it closes the menu and passes on to what it landed on (a
+    /// list to scroll, another menu's trigger). Sliding and lifting do nothing.
+    #[tokio::test]
+    async fn a_finger_works_a_menu_as_the_mouse_does() {
+        use iced::touch::Event::{FingerLifted, FingerMoved, FingerPressed};
+
+        use crate::test_helpers::{finger, send, send_to_overlay};
+        let renderer = crate::test_helpers::software_renderer().await;
+        let _font = crate::theme::THEME_MODE_LOCK.lock();
+        let window = Size::new(600.0, 400.0);
+        let at = Rectangle::new(Point::ORIGIN, Size::new(80.0, 24.0));
+        let trigger = || {
+            iced::widget::Space::new()
+                .width(Length::Fixed(at.width))
+                .height(Length::Fixed(at.height))
+                .boxed()
+        };
+        let checks = |open: bool| {
+            let rows = vec![(1, "Stars", true), (2, "Plays", false)];
+            let open_at = open.then_some(at);
+            checkbox_dropdown(
+                trigger(),
+                rows,
+                TestMessage::Toggle,
+                TestMessage::OpenChange,
+                open,
+                open_at,
+            )
+            .boxed()
+        };
+        let actions = || {
+            action_menu(
+                trigger(),
+                MenuEdge::Left,
+                vec![(1, "assets/icons/disc-3.svg", "Push", "")],
+                TestMessage::Toggle,
+                TestMessage::OpenChange,
+                true,
+                Some(at),
+            )
+            .boxed()
+        };
+        let pressed = |at| finger(|id, position| FingerPressed { id, position }, at);
+        let others = |at| {
+            [
+                finger(|id, position| FingerMoved { id, position }, at),
+                finger(|id, position| FingerLifted { id, position }, at),
+            ]
+        };
+        let (on_trigger, on_row, outside) = ((10.0, 10.0), (40.0, 42.0), (500.0, 300.0));
+
+        for open in [false, true] {
+            let event = pressed(on_trigger);
+            let took = send(&renderer, checks(open), window, &event, on_trigger);
+            assert!(took.captured);
+            assert!(matches!(
+                took.sent.as_slice(),
+                [TestMessage::OpenChange(bounds)] if bounds.is_none() == open
+            ));
+            for event in others(on_trigger) {
+                let took = send(&renderer, checks(open), window, &event, on_trigger);
+                assert!(took.sent.is_empty() && !took.captured, "{event:?}");
+            }
+        }
+
+        let menu =
+            |element, event: &Event, at| send_to_overlay(&renderer, element, window, event, at);
+        let took = menu(checks(true), &pressed(on_row), on_row);
+        assert!(took.captured);
+        assert!(matches!(took.sent.as_slice(), [TestMessage::Toggle(1)]));
+        let took = menu(actions(), &pressed(on_row), on_row);
+        assert!(took.captured);
+        assert!(matches!(
+            took.sent.as_slice(),
+            [TestMessage::Toggle(1), TestMessage::OpenChange(None)]
+        ));
+
+        for element in [checks(true), actions()] {
+            let took = menu(element, &pressed(outside), outside);
+            assert!(!took.captured, "the press goes on to what is under it");
+            assert!(matches!(
+                took.sent.as_slice(),
+                [TestMessage::OpenChange(None)]
+            ));
+        }
+        // The trigger's own press closes it, once.
+        assert!(
+            menu(actions(), &pressed(on_trigger), on_trigger)
+                .sent
+                .is_empty()
+        );
+        for at in [on_row, outside] {
+            for event in others(at) {
+                let took = menu(actions(), &event, at);
+                assert!(took.sent.is_empty(), "{event:?} at {at:?}");
+            }
+        }
+    }
+
+    /// The columns menu of a list: a chip picks and leaves the menu open, as a
+    /// tick does, each of the two on a line and the dim one too. A title, the
+    /// divider, the frame and the place beside a last lone tick pick nothing,
+    /// and the press stops there: the row under the menu must not take it, nor
+    /// light up under the pointer.
+    #[tokio::test]
+    async fn a_choice_over_checks_stays_open_and_takes_every_press_on_it() {
+        use crate::test_helpers::{mount, send_to_overlay};
+        let renderer = crate::test_helpers::software_renderer().await;
+        let _font = crate::theme::THEME_MODE_LOCK.lock();
+        let window = Size::new(600.0, 400.0);
+        let at = Rectangle::new(Point::new(300.0, 0.0), Size::new(80.0, 24.0));
+        let menu = || {
+            HeaderMenu::view_columns(
+                crate::View::Queue,
+                Vec::new(),
+                |column: i32| format!("tick {column}"),
+                |menu| format!("{:?}", menu.is_some()),
+                Some(at),
+            )
+            .with_rows(list_rows())
+        };
+        let width = menu().unbuttoned().menu_width;
+        assert!(width >= MENU_MIN_WIDTH);
+
+        // Press and let go down the whole menu, over the first chip's middle.
+        let mut element = menu().unbuttoned().boxed();
+        let mut tree = mount(&renderer, &mut element, window);
+        let laid = Layout::new(tree.size);
+        let mut overlays = element.overlay(
+            &mut tree,
+            laid,
+            &renderer,
+            &Rectangle::with_size(window),
+            Vector::ZERO,
+            window,
+        );
+        let overlay = overlays.last_mut().expect("the menu").as_overlay_mut();
+        let left = at.x + at.width - width + MENU_PADDING + GROUP_PAD + 20.0;
+        let right = at.x + at.width - width / 2.0 + GROUP_PAD + 20.0;
+        let mut picked = Vec::new();
+        let mut inside = 0;
+        for (x, y) in (0..800).map(|at| (if at < 400 { left } else { right }, at % 400)) {
+            let position = Point::new(x, y as f32 + 0.5);
+            let cursor = mouse::Cursor::Available(position);
+            if overlay.mouse_interaction(cursor, &renderer) == mouse::Interaction::None {
+                continue;
+            }
+            inside += 1;
+            for event in [
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ] {
+                let press = matches!(event, mouse::Event::ButtonPressed(_));
+                let took = crate::test_helpers::answer(|shell| {
+                    overlay.update(&Event::Mouse(event), cursor, &renderer, shell);
+                });
+                assert!(took.captured || !press, "a press at {y} went through");
+                picked.extend(took.sent);
+            }
+        }
+        assert!(inside > 200, "{inside} px of menu");
+        picked.dedup();
+        let chips = |name: &String| !name.starts_with("tick");
+        let (chips, ticks): (Vec<_>, Vec<_>) = picked.into_iter().partition(chips);
+        assert_eq!(chips[..2], ["one", "tight"], "down the left side");
+        assert_eq!(
+            ticks,
+            ["tick 1", "tick 3", "tick 4", "tick 2", "tick 4"],
+            "the lone third tick has nothing beside it, the dim one a whole line"
+        );
+
+        // Outside it the menu closes, as ever.
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let out = send_to_overlay(
+            &renderer,
+            menu().unbuttoned().boxed(),
+            window,
+            &press,
+            (20.0, 380.0),
+        );
+        assert_eq!(out.sent, ["false"]);
+        assert!(!out.captured);
+    }
+
+    /// The rows of a list's menu: two choices, three ticks and a dim one.
+    fn list_rows() -> MenuRows<String> {
+        let choice = |title, options: &[(&str, &'static str)]| MenuChoice {
+            title,
+            options: (options.iter().enumerate())
+                .map(|(at, (key, label))| ((*key).to_string(), *label, at == 0))
+                .collect(),
+        };
+        let checks = [
+            (1, "Song Count", None),
+            (2, "Plays", None),
+            (3, "Love", None),
+            (4, "Album Headers", Some("(sort by Album or Artist)")),
+        ];
+        MenuRows::ChoicesAndChecks {
+            choices: vec![
+                choice(
+                    "Row Height in Every List",
+                    &[("one", "One Line"), ("two", "Two Lines")],
+                ),
+                choice(
+                    "Spacing in Every List",
+                    &[("tight", "Tight"), ("medium", "Medium"), ("roomy", "Roomy")],
+                ),
+            ],
+            group: "Columns in Songs",
+            checks: (checks.into_iter())
+                .map(|(column, label, idle)| MenuCheck {
+                    message: format!("tick {column}"),
+                    label,
+                    checked: true,
+                    idle,
+                })
+                .collect(),
+        }
+    }
+
+    /// The menu is wide enough for its chips and its ticks on one line and its
+    /// titles whole, in either corner style.
+    #[tokio::test]
+    async fn a_choice_menu_holds_its_chips_on_one_line() {
+        let renderer = crate::test_helpers::software_renderer().await;
+        let _font = crate::theme::THEME_MODE_LOCK.lock();
+        let rounded = crate::theme::rounded_mode();
+        for mode in [
+            nokkvi_data::types::player_settings::RoundedMode::Off,
+            nokkvi_data::types::player_settings::RoundedMode::On,
+        ] {
+            crate::theme::set_rounded_mode(mode);
+            let MenuRows::ChoicesAndChecks {
+                choices,
+                group,
+                checks,
+            } = list_rows()
+            else {
+                unreachable!("a list's rows")
+            };
+            let inner = choices_menu_width(&choices, group, &checks) - 2.0 * MENU_PADDING;
+            let tall = |row, width: f32| {
+                crate::test_helpers::laid_out(&renderer, row, Size::new(width, 200.0)).height
+            };
+            for choice in choices {
+                let options: Vec<_> = (choice.options.into_iter())
+                    .map(|(_, label, picked)| (1, label, picked))
+                    .collect();
+                let row = || dropdown_choice(choice.title, &options, &TestMessage::Toggle);
+                assert_eq!(tall(row(), inner), tall(row(), 1000.0), "{mode:?}");
+            }
+            let pair = || dropdown_check_pair(&[(1, "Song Count", true)], &TestMessage::Toggle);
+            assert_eq!(tall(pair(), inner), tall(pair(), 1000.0), "{mode:?}");
+        }
+        crate::theme::set_rounded_mode(rounded);
     }
 
     #[test]
@@ -1430,6 +2230,50 @@ mod tests {
         )
         .button(IconCell::full())
         .boxed();
+    }
+
+    /// The song counts end at the header's edge however long they are: the name
+    /// gives way. A name of a fixed width left them 38 px, and "17,652" ran 9 px
+    /// past "684" and the header's "2 / 2".
+    #[tokio::test]
+    async fn the_libraries_counts_end_at_one_edge() {
+        use crate::{
+            test_helpers::{mount, software_renderer},
+            widgets::text_measure::{TextFace, text_width},
+        };
+        /// The last text of a row: where it ends and how wide it is.
+        fn last_text(tree: &iced::advanced::widget::Tree, at: f32) -> (f32, f32) {
+            let at = at + tree.translation.x;
+            tree.children
+                .last()
+                .map_or((at + tree.size.width, tree.size.width), |last| {
+                    last_text(last, at)
+                })
+        }
+        let renderer = software_renderer().await;
+        let _guard = theme::THEME_MODE_LOCK.lock();
+        theme::set_font_size_px(14);
+        let max = Size::new(LIBRARY_SELECTOR_WIDTH - 2.0 * MENU_PADDING, 40.0);
+        let mut rows = vec![("2 / 2", dropdown_header_row("Active Libraries", "2 / 2"))];
+        for count in ["684", "17,652", "1,234,567"] {
+            for name in [
+                "Lossless",
+                "A library with a name longer than the menu has room for",
+            ] {
+                let row = dropdown_item_two_column(name, count, true, TestMessage::Toggle(1));
+                rows.push((count, row));
+            }
+        }
+        let face = TextFace::new(MENU_TEXT_SIZE, theme::ui_font());
+        for (count, mut row) in rows {
+            let (end, width) = last_text(&mount(&renderer, &mut row, max), 0.0);
+            assert!(
+                (end - (max.width - 16.0)).abs() < 1.01,
+                "{count} ends at {end}"
+            );
+            let needs = text_width(count, face);
+            assert!(width + 1.01 > needs, "{count} has {width} of {needs}");
+        }
     }
 
     #[test]

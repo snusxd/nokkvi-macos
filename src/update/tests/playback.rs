@@ -274,7 +274,7 @@ fn blank_artwork_handle() -> iced::widget::image::Handle {
 fn now_playing_warm_needed_when_album_cold_in_both_lrus() {
     // The gray-box repro: playing track's album is in NEITHER LRU.
     let mut app = test_app();
-    app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Alb")];
+    app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Alb")].into();
     app.scrobble.tracked_song_id = Some("s1".to_string());
 
     assert_eq!(
@@ -287,7 +287,7 @@ fn now_playing_warm_needed_when_album_cold_in_both_lrus() {
 #[test]
 fn now_playing_warm_skipped_when_large_artwork_cached() {
     let mut app = test_app();
-    app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Alb")];
+    app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Alb")].into();
     app.scrobble.tracked_song_id = Some("s1".to_string());
     app.artwork
         .large_artwork
@@ -305,7 +305,7 @@ fn now_playing_warm_skipped_when_only_mini_cached() {
     // fallback, so an album with only the mini cached is NOT a gray box. A
     // naive large-only gate would wrongly re-fetch here.
     let mut app = test_app();
-    app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Alb")];
+    app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Alb")].into();
     app.scrobble.tracked_song_id = Some("s1".to_string());
     app.artwork
         .album_art
@@ -322,7 +322,7 @@ fn now_playing_warm_none_for_radio_playback() {
     use crate::state::{ActivePlayback, RadioPlaybackState};
 
     let mut app = test_app();
-    app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Alb")];
+    app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Alb")].into();
     app.scrobble.tracked_song_id = Some("s1".to_string());
     app.active_playback = ActivePlayback::Radio(RadioPlaybackState {
         station: nokkvi_data::types::radio_station::RadioStation {
@@ -358,7 +358,7 @@ fn now_playing_warm_none_when_song_absent_from_queue() {
     // Guards against warming (or panicking) when tracked_song_id is not yet
     // projected into queue_songs.
     let mut app = test_app();
-    app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Alb")];
+    app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Alb")].into();
     app.scrobble.tracked_song_id = Some("missing".to_string());
 
     assert!(app.now_playing_artwork_to_warm().is_none());
@@ -374,7 +374,7 @@ fn song_change_resolves_new_cold_album_for_warm() {
     // app_service, absent in test_app(), so the LRU stays cold; the per-predicate
     // resolution rules are pinned by the now_playing_warm_* unit tests above.)
     let mut app = test_app();
-    app.library.queue_songs = vec![make_queue_song("song_1", "T", "A", "Alb")];
+    app.library.queue_songs = vec![make_queue_song("song_1", "T", "A", "Alb")].into();
     app.scrobble.tracked_song_id = Some("old_song".to_string());
 
     let _ = app.handle_playback_state_updated(make_playback_update()); // song_id = "song_1"
@@ -498,6 +498,34 @@ fn sfx_volume_changed_sets_state_and_pushes_toast() {
         .expect("an sfx volume toast should have been pushed");
     assert_eq!(last.message, "SFX Volume: 70%");
     assert!(last.right_aligned, "sfx volume toast is right-aligned");
+}
+
+/// The toast says the volume the slider and the Settings row show: 0.53 is a
+/// hair under 53 percent in an f32, and cut off it read "52%".
+#[test]
+fn a_volume_toast_rounds_to_the_nearest_percent() {
+    let mut app = test_app();
+    for hundredths in 0..=100_u8 {
+        let volume = f32::from(hundredths) / 100.0;
+        let _ = app.handle_sfx_volume_changed(volume);
+        let said = app.toast.toasts.back().map(|toast| toast.message.clone());
+        assert_eq!(said, Some(format!("SFX Volume: {hundredths}%")));
+        let _ = app.handle_volume_committed(volume);
+        let said = app.toast.toasts.back().map(|toast| toast.message.clone());
+        assert_eq!(said, Some(format!("Volume: {hundredths}%")));
+    }
+}
+
+/// UI Sounds Volume is a Settings row, and the player bar's slider or the wheel
+/// over the Now Playing card's key can move it while Settings is open.
+#[test]
+fn sfx_volume_changed_refreshes_its_settings_row() {
+    let mut app = test_app();
+    app.settings_page.config_dirty = false;
+
+    let _ = app.handle_sfx_volume_changed(0.7);
+
+    assert!(app.settings_page.config_dirty);
 }
 
 #[test]
@@ -1699,7 +1727,7 @@ fn toggle_play_does_not_show_playing_when_cold_start_cannot_start() {
     // Cold start: nothing loaded, but a queue exists so we pass the empty guard.
     app.playback.playing = false;
     app.playback.paused = false;
-    app.library.queue_songs = vec![make_queue_song("q1", "T", "A", "Al")];
+    app.library.queue_songs = vec![make_queue_song("q1", "T", "A", "Al")].into();
 
     let _ = app.handle_toggle_play();
 
@@ -1825,6 +1853,7 @@ fn seek_applied_publishes_the_landed_position() {
     let mut app = test_app();
     app.playback.position = 10;
     app.scrobble.last_position = 10.0;
+    let _ = app.seek.request(crate::state::SeekRequest::Relative(32.5));
     let epoch = app.seek.epoch.current();
 
     let _ = app.handle_seek_applied(app.seek.epoch.current(), Some(42.5));
@@ -2061,6 +2090,7 @@ fn a_landed_seek_stores_the_whole_second_floor_for_the_tick_heuristic() {
     let mut app = test_app();
     app.playback.playing = true;
     app.last_mpris_position_us = 0;
+    let _ = app.seek.request(crate::state::SeekRequest::Relative(5.0));
 
     let _ = app.handle_seek_applied(app.seek.epoch.current(), Some(42.5));
 
@@ -2818,6 +2848,7 @@ fn a_next_that_failed_to_load_says_why_not_no_next_track() {
     let toast = pushed_toast(crate::update::playback::next_track_result_message(
         Err(busy),
         false,
+        false,
     ))
     .expect("a toast");
 
@@ -2836,17 +2867,29 @@ fn the_end_of_the_queue_still_says_no_next_track() {
     let toast = pushed_toast(crate::update::playback::next_track_result_message(
         Ok(false),
         false,
+        false,
     ))
     .expect("a toast");
     assert_eq!(toast.level, ToastLevel::Info);
     assert_eq!(toast.message, "No next track");
 
+    // Consume took the last song: the rows load again, and it still says so.
+    let message = crate::update::playback::next_track_result_message(Ok(false), true, false);
     assert!(matches!(
-        crate::update::playback::next_track_result_message(Ok(true), true),
+        message,
+        crate::app_message::Message::Playback(crate::app_message::PlaybackMessage::QueueRanOut)
+    ));
+    let mut app = test_app();
+    let _ = app.update(message);
+    let said = app.toast.toasts.back().map(|toast| toast.message.as_str());
+    assert_eq!(said, Some("No next track"));
+
+    assert!(matches!(
+        crate::update::playback::next_track_result_message(Ok(true), true, true),
         crate::app_message::Message::LoadQueue
     ));
     assert!(matches!(
-        crate::update::playback::next_track_result_message(Ok(true), false),
+        crate::update::playback::next_track_result_message(Ok(true), false, false),
         crate::app_message::Message::Playback(crate::app_message::PlaybackMessage::Tick)
     ));
 }
@@ -2956,4 +2999,91 @@ fn a_refused_seek_on_a_smaller_copy_says_this_server_cant() {
         refusal_toast(true).message,
         "Can't seek in a smaller copy on this server"
     );
+}
+
+// ============================================================================
+// The bar while a station and a song change places
+// ============================================================================
+
+/// The queue rests on "Resting" (240 s) while station `r1` plays.
+fn station_over_a_resting_song() -> crate::Nokkvi {
+    let mut app = test_app();
+    let mut row = crate::test_helpers::make_queue_song("s1", "Resting", "Band", "Record");
+    row.duration_seconds = 240;
+    app.queue_current.entry_id = Some(row.entry_id);
+    app.library.queue_songs = vec![row].into();
+    app.scrobble.tracked_song_id = Some("s1".into());
+    app.active_playback = radio_playing("r1");
+    let _ = app.handle_playback_state_updated(station_tick(true));
+    app
+}
+
+/// A tick of station `r1`; `engine_on_item` false while it still connects.
+fn station_tick(engine_on_item: bool) -> PlaybackStateUpdate {
+    PlaybackStateUpdate {
+        position: 33,
+        duration: 0,
+        title: "r1".into(),
+        artist: String::new(),
+        album: String::new(),
+        format_suffix: "mp3".into(),
+        song_id: Some("r1".into()),
+        station_id: Some("r1".into()),
+        engine_on_item,
+        ..make_playback_update()
+    }
+}
+
+fn assert_the_bar_shows_the_resting_song(app: &crate::Nokkvi) {
+    assert_eq!(app.playback.title, "Resting");
+    assert_eq!(app.playback.artist, "Band");
+    assert_eq!(app.playback.album, "Record");
+    assert_eq!((app.playback.position, app.playback.duration), (0, 240));
+    assert_eq!(app.playback.format_suffix, "");
+}
+
+#[test]
+fn leaving_a_station_names_the_song_whose_cover_and_stars_the_bar_shows() {
+    let mut app = station_over_a_resting_song();
+
+    app.guard_play_action();
+    assert_the_bar_shows_the_resting_song(&app);
+
+    // The station sounds on until the play reaches the engine.
+    let _ = app.handle_playback_state_updated(station_tick(true));
+    assert_the_bar_shows_the_resting_song(&app);
+}
+
+#[test]
+fn leaving_a_station_for_an_empty_queue_drops_the_stations_name() {
+    let mut app = station_over_a_resting_song();
+    app.library.queue_songs = Vec::new().into();
+    app.scrobble.tracked_song_id = None;
+
+    app.guard_play_action();
+
+    assert_eq!(app.playback.title, "Not Playing");
+    assert_eq!((app.playback.position, app.playback.duration), (0, 0));
+}
+
+#[test]
+fn a_station_that_still_connects_shows_no_time_of_the_song_before() {
+    let mut app = test_app();
+    let _ = app.handle_playback_state_updated(make_playback_update());
+    assert_eq!((app.playback.position, app.playback.duration), (42, 200));
+
+    let station = radio_playing("r1").radio_station().unwrap().clone();
+    let _ = app.start_station(station, "play the station");
+    assert_eq!((app.playback.position, app.playback.duration), (0, 0));
+
+    // A tick of the old song, then one read before the engine moved over.
+    for tick in [make_playback_update(), station_tick(false)] {
+        let _ = app.handle_playback_state_updated(tick);
+        assert_eq!((app.playback.position, app.playback.duration), (0, 0));
+        assert_eq!(app.playback.format_suffix, "");
+    }
+
+    let _ = app.handle_playback_state_updated(station_tick(true));
+    assert_eq!(app.playback.position, 33);
+    assert_eq!(app.playback.format_suffix, "mp3");
 }

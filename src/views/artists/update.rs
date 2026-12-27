@@ -322,6 +322,9 @@ impl ArtistsPage {
                         }
                     }
                 }
+                ArtistsMessage::ContextMenuAction(row, LibraryContextEntry::Unfold { .. }) => {
+                    self.update(ArtistsMessage::FocusAndExpand(row), total_items, artists)
+                }
                 ArtistsMessage::ContextMenuAction(clicked_idx, entry) => (
                     Task::none(),
                     self.context_menu_action(clicked_idx, entry, artists),
@@ -332,6 +335,7 @@ impl ArtistsPage {
                 }
                 // Routed up to root in `handle_artists` before this match runs.
                 ArtistsMessage::SetOpenMenu(_)
+ | ArtistsMessage::List(_)
                 | ArtistsMessage::Roulette
                 | ArtistsMessage::OpenExternalUrl(_)
                 | ArtistsMessage::ArtworkColumnDrag(_)
@@ -365,10 +369,10 @@ mod tests {
             0,
             &artists,
         );
-        assert!(!page.column_visibility.plays);
+        assert!(page.column_visibility.plays);
         assert!(matches!(
             action,
-            ArtistsAction::ColumnVisibilityChanged(ArtistsColumn::Plays, false)
+            ArtistsAction::ColumnVisibilityChanged(ArtistsColumn::Plays, true)
         ));
     }
 }

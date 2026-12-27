@@ -45,7 +45,7 @@ fn every_albums_row_menu_entry_has_an_action() {
         for entry in clickable(offered) {
             let mut page = AlbumsPage::new();
             page.expansion.expanded_id = Some("a1".into());
-            page.expansion.children = vec![make_song("s1", "Track", "Band")];
+            page.expansion.children = vec![make_song("s1", "Track", "Band")].into();
 
             let (_, action) = page.update(
                 AlbumsMessage::ContextMenuAction(row, entry),
@@ -111,7 +111,7 @@ fn every_genres_row_menu_entry_has_an_action() {
         for entry in clickable(offered) {
             let mut page = GenresPage::new();
             page.expansion.expanded_id = Some("g1".into());
-            page.expansion.children = vec![make_album("a1", "Record", "Band")];
+            page.expansion.children = vec![make_album("a1", "Record", "Band")].into();
 
             let (_, action) = page.update(
                 GenresMessage::ContextMenuAction(row, entry),
@@ -132,7 +132,7 @@ fn every_playlists_row_menu_entry_has_an_action() {
     let fresh_page = || {
         let mut page = PlaylistsPage::new();
         page.expansion.expanded_id = Some("p1".into());
-        page.expansion.children = vec![make_song("s1", "Track", "Band")];
+        page.expansion.children = vec![make_song("s1", "Track", "Band")].into();
         page
     };
 
@@ -142,6 +142,7 @@ fn every_playlists_row_menu_entry_has_an_action() {
             has_custom_art: bits & 1 != 0,
             is_smart: bits & 2 != 0,
             is_owned: bits & 4 != 0,
+            ..Default::default()
         };
         for entry in playlist_context_entries(flags) {
             if matches!(entry, PlaylistContextEntry::Separator) {
@@ -230,7 +231,8 @@ fn albums_click(ticked: &[usize], row: usize, entry: LibraryContextEntry) -> Cli
     page.expansion.children = vec![
         make_song("s1", "One", "Band"),
         make_song("s2", "Two", "Band"),
-    ];
+    ]
+    .into();
     tick(&mut page.common, ticked, 3);
     let (_, action) = page.update(AlbumsMessage::ContextMenuAction(row, entry), 1, &albums);
     Click {
@@ -251,7 +253,8 @@ fn artists_click(ticked: &[usize], row: usize, entry: LibraryContextEntry) -> Cl
     page.expansion.children = vec![
         DiscographyRow::Album(make_album("a1", "One", "Band")),
         DiscographyRow::Album(make_album("a2", "Two", "Band")),
-    ];
+    ]
+    .into();
     tick(&mut page.common, ticked, 3);
     let (_, action) = page.update(ArtistsMessage::ContextMenuAction(row, entry), 1, &artists);
     Click {
@@ -271,7 +274,8 @@ fn genres_click(ticked: &[usize], row: usize, entry: LibraryContextEntry) -> Cli
     page.expansion.children = vec![
         make_album("a1", "One", "Band"),
         make_album("a2", "Two", "Band"),
-    ];
+    ]
+    .into();
     tick(&mut page.common, ticked, 3);
     let (_, action) = page.update(GenresMessage::ContextMenuAction(row, entry), 1, &genres);
     Click {
@@ -291,7 +295,8 @@ fn playlists_click(ticked: &[usize], row: usize, entry: LibraryContextEntry) -> 
     page.expansion.children = vec![
         make_song("s1", "One", "Band"),
         make_song("s2", "Two", "Band"),
-    ];
+    ]
+    .into();
     tick(&mut page.common, ticked, 3);
     // A playlist row's menu carries the shared entries as `Library(..)`.
     let message = if row == PARENT_ROW {
@@ -376,6 +381,7 @@ fn playlist_row_entries() -> Vec<LibraryContextEntry> {
         has_custom_art: false,
         is_smart: false,
         is_owned: true,
+        ..Default::default()
     };
     playlist_context_entries(flags)
         .into_iter()
@@ -643,4 +649,73 @@ fn a_similar_result_shows_its_folder_by_song_id() {
         "{}",
         click.action
     );
+}
+
+/// In a list, a row that opens says so in its menu, first of the entries that
+/// open something.
+#[test]
+fn a_list_s_menu_offers_what_a_row_holds() {
+    use crate::widgets::context_menu::{RowHolds, with_unfold};
+
+    fn place(entries: &[LibraryContextEntry]) -> (usize, usize) {
+        let groups: Vec<_> = entries
+            .split(|entry| matches!(entry, LibraryContextEntry::Separator))
+            .collect();
+        let found = groups.iter().enumerate().find_map(|(group, entries)| {
+            let at = entries
+                .iter()
+                .position(|entry| matches!(entry, LibraryContextEntry::Unfold { .. }))?;
+            Some((group, at))
+        });
+        assert!(groups.iter().all(|group| !group.is_empty()));
+        found.expect("the entry")
+    }
+    for menu in [AlbumsPage::parent_menu(), ArtistsPage::parent_menu()] {
+        let with = with_unfold(&menu, RowHolds::Songs, false);
+        assert_eq!(place(&with), (2, 0));
+        assert_eq!(with.len(), menu.len() + 1);
+    }
+    // A genre's has nothing that opens a panel: a group of its own, the last.
+    let genre = with_unfold(&GenresPage::parent_menu(), RowHolds::Albums, true);
+    assert_eq!(place(&genre), (2, 0));
+}
+
+/// The pick does what Shift+Enter does.
+#[test]
+fn a_list_s_menu_shows_and_hides_what_a_row_holds() {
+    use crate::widgets::context_menu::RowHolds;
+
+    let albums = vec![
+        make_album("a1", "Record", "Band"),
+        make_album("a2", "Next", "Band"),
+    ];
+    let mut page = AlbumsPage::new();
+    let pick = |page: &mut AlbumsPage, row: usize, open: bool| {
+        let entry = LibraryContextEntry::Unfold {
+            holds: RowHolds::Songs,
+            open,
+        };
+        let message = AlbumsMessage::ContextMenuAction(row, entry);
+        page.update(message, albums.len(), &albums).1
+    };
+    let action = pick(&mut page, 1, false);
+    assert!(matches!(action, AlbumsAction::ExpandAlbum(id) if id == "a2"));
+    let songs = vec![make_song("s1", "Track", "Band")];
+    let _ = page.update(
+        AlbumsMessage::TracksLoaded("a2".into(), songs),
+        albums.len(),
+        &albums,
+    );
+    assert!(page.expansion.is_expanded_parent("a2"));
+    let _ = pick(&mut page, 1, true);
+    assert!(!page.expansion.is_expanded());
+
+    let artists = vec![make_artist("ar1", "Band")];
+    let entry = LibraryContextEntry::Unfold {
+        holds: RowHolds::Albums,
+        open: false,
+    };
+    let message = ArtistsMessage::ContextMenuAction(0, entry);
+    let (_, action) = ArtistsPage::new().update(message, artists.len(), &artists);
+    assert!(matches!(action, ArtistsAction::ExpandArtist(id) if id == "ar1"));
 }

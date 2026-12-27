@@ -19,9 +19,15 @@
 /// in a `dispatch_<view>` method would just indirect through this macro
 /// one extra layer with no co-location win — strictly more files for
 /// strictly less leverage.
+///
+/// A view that can be a list names its `ListTarget` too: the list's own scroll
+/// ends in `scroll_list` and never reaches the handler.
 macro_rules! dispatch_view_with_seek {
-    ($self:ident, $msg:ident, $handler:ident, $seek_pat:pat, $view:expr) => {{
-        let is_seek = matches!($msg, $seek_pat);
+    ($self:ident, $msg:ident, $handler:ident, $slot_list:path, $view:expr) => {{
+        let is_seek = matches!(
+            $msg,
+            $slot_list(crate::widgets::SlotListPageMessage::ScrollSeek(_))
+        );
         let task = $self.$handler($msg);
         if is_seek {
             let view = $view;
@@ -32,6 +38,17 @@ macro_rules! dispatch_view_with_seek {
             ])
         } else {
             task
+        }
+    }};
+    ($self:ident, $msg:ident, $handler:ident, $slot_list:path, $view:expr, $list:ty) => {{
+        let scrolled = if let $slot_list(message) = &$msg {
+            $self.scroll_list::<$list>(message)
+        } else {
+            None
+        };
+        match scrolled {
+            Some(task) => task,
+            None => dispatch_view_with_seek!($self, $msg, $handler, $slot_list, $view),
         }
     }};
 }
@@ -68,8 +85,11 @@ pub(crate) mod instant_mix;
 mod ipc;
 pub(crate) mod layout;
 mod library_filter;
+pub(crate) mod library_lists;
 mod library_refresh;
-mod loader_target;
+pub(crate) mod list_loading;
+mod list_target;
+pub(crate) mod loader_target;
 mod lyrics;
 mod menus;
 pub(crate) mod milkdrop;
@@ -147,7 +167,13 @@ impl Nokkvi {
         // theater, so no mouse or async route changes the view invisibly.
         let theater_route = self.theater.active.then(|| self.theater_route_snapshot());
         let centred_asks = self.centred_asks_wanted();
+        let adds_dropped = message.adds_dropped_rows();
         let mut task = self.dispatch_message(message);
+        if adds_dropped {
+            // An add that found no row has not used its place: the next add,
+            // whatever it is, would go there.
+            self.cross_pane_drag.pending_queue_insert_position = None;
+        }
         if self.theater.active
             && theater_route.is_some_and(|before| before != self.theater_route_snapshot())
         {
@@ -170,6 +196,11 @@ impl Nokkvi {
         // covers every writer. It reads no rows, so the pointer-motion
         // messages stay O(1) in the queue length.
         self.settle_open_menu();
+        // Ahead of the counts: a number saved here can be the Interface Scale.
+        if let Some(number) = self.settle_number_box() {
+            task = Task::batch([task, number]);
+        }
+        self.settle_held_slider();
         self.resync_slot_counts();
         // The pane layout's own invariants, for the same reason: what is on
         // screen changes by routes all over the app.
@@ -178,12 +209,20 @@ impl Nokkvi {
             self.settle_open_menu();
             self.resync_slot_counts();
         }
+        let mut shown = self.lists_show_more();
+        shown.extend(self.lists_load());
+        if !shown.is_empty() {
+            task = Task::batch(std::iter::once(task).chain(shown));
+        }
         self.sync_harbour_feed();
         task
     }
 
     /// Route a message to the handler for its domain.
     fn dispatch_message(&mut self, message: Message) -> Task<Message> {
+        if let Some(task) = self.await_missing_row(&message) {
+            return task;
+        }
         match message {
             // -----------------------------------------------------------------
             // Navigation
@@ -453,7 +492,7 @@ impl Nokkvi {
                     }
                     _ => Task::none(),
                 };
-                Task::batch([editor_reload, self.handle_load_playlists()])
+                Task::batch([editor_reload, self.reload_playlists_after_edit()])
             }
             Message::PlaylistAppendFinished {
                 playlist_id,
@@ -585,6 +624,7 @@ impl Nokkvi {
                 self.theater.bar_hovered = false;
                 self.theater.bottom_zone_hovered = false;
                 self.theater.corner_hovered = false;
+                self.theater.pointer_aims = false;
                 self.theater.last_activity = None;
                 self.close_theater_bar_menus();
                 // The lifted bar hides too, and a menu from it closes.
@@ -605,6 +645,7 @@ impl Nokkvi {
                 self.settle_search_focus(focused.as_ref());
                 Task::none()
             }
+            Message::NumberBoxLeft(focused) => self.leave_number_box_for(focused),
             Message::CursorMovedCaptured(position) => {
                 self.lifted_bar_pointer_captured(position);
                 Task::none()
@@ -653,12 +694,9 @@ impl Nokkvi {
                     self,
                     msg,
                     handle_albums,
-                    crate::views::AlbumsMessage::SlotList(
-                        crate::widgets::SlotListPageMessage::ScrollSeek(_)
-                            | crate::widgets::SlotListPageMessage::ScrollUp
-                            | crate::widgets::SlotListPageMessage::ScrollDown,
-                    ),
-                    View::Albums
+                    crate::views::AlbumsMessage::SlotList,
+                    View::Albums,
+                    AlbumsTarget
                 )
             }
             Message::Queue(msg) => self.handle_queue(msg),
@@ -667,12 +705,9 @@ impl Nokkvi {
                     self,
                     msg,
                     handle_artists,
-                    crate::views::ArtistsMessage::SlotList(
-                        crate::widgets::SlotListPageMessage::ScrollSeek(_)
-                            | crate::widgets::SlotListPageMessage::ScrollUp
-                            | crate::widgets::SlotListPageMessage::ScrollDown
-                    ),
-                    View::Artists
+                    crate::views::ArtistsMessage::SlotList,
+                    View::Artists,
+                    ArtistsTarget
                 )
             }
             Message::Songs(msg) => {
@@ -680,12 +715,9 @@ impl Nokkvi {
                     self,
                     msg,
                     handle_songs,
-                    crate::views::SongsMessage::SlotList(
-                        crate::widgets::SlotListPageMessage::ScrollSeek(_)
-                            | crate::widgets::SlotListPageMessage::ScrollUp
-                            | crate::widgets::SlotListPageMessage::ScrollDown
-                    ),
-                    View::Songs
+                    crate::views::SongsMessage::SlotList,
+                    View::Songs,
+                    SongsTarget
                 )
             }
             Message::Genres(msg) => {
@@ -693,12 +725,9 @@ impl Nokkvi {
                     self,
                     msg,
                     handle_genres,
-                    crate::views::GenresMessage::SlotList(
-                        crate::widgets::SlotListPageMessage::ScrollSeek(_)
-                            | crate::widgets::SlotListPageMessage::ScrollUp
-                            | crate::widgets::SlotListPageMessage::ScrollDown
-                    ),
-                    View::Genres
+                    crate::views::GenresMessage::SlotList,
+                    View::Genres,
+                    GenresTarget
                 )
             }
             Message::Playlists(msg) => {
@@ -706,12 +735,9 @@ impl Nokkvi {
                     self,
                     msg,
                     handle_playlists,
-                    crate::views::PlaylistsMessage::SlotList(
-                        crate::widgets::SlotListPageMessage::ScrollSeek(_)
-                            | crate::widgets::SlotListPageMessage::ScrollUp
-                            | crate::widgets::SlotListPageMessage::ScrollDown
-                    ),
-                    View::Playlists
+                    crate::views::PlaylistsMessage::SlotList,
+                    View::Playlists,
+                    PlaylistsTarget
                 )
             }
             Message::Radios(msg) => {
@@ -719,12 +745,9 @@ impl Nokkvi {
                     self,
                     msg,
                     handle_radios,
-                    crate::views::RadiosMessage::SlotList(
-                        crate::widgets::SlotListPageMessage::ScrollSeek(_)
-                            | crate::widgets::SlotListPageMessage::ScrollUp
-                            | crate::widgets::SlotListPageMessage::ScrollDown
-                    ),
-                    View::Radios
+                    crate::views::RadiosMessage::SlotList,
+                    View::Radios,
+                    radios::RadiosTarget
                 )
             }
             Message::Settings(msg) => self.handle_settings(msg),
@@ -733,11 +756,7 @@ impl Nokkvi {
                     self,
                     msg,
                     handle_harbour,
-                    crate::views::HarbourMessage::SlotList(
-                        crate::widgets::SlotListPageMessage::ScrollSeek(_)
-                            | crate::widgets::SlotListPageMessage::ScrollUp
-                            | crate::widgets::SlotListPageMessage::ScrollDown
-                    ),
+                    crate::views::HarbourMessage::SlotList,
                     View::Harbour
                 )
             }
@@ -775,9 +794,14 @@ impl Nokkvi {
             // -----------------------------------------------------------------
             // Raw Keyboard Events → HotkeyConfig dispatch (see hotkeys/mod.rs)
             // -----------------------------------------------------------------
-            Message::RawKeyEvent(key, unnamed, modifiers, status, repeat) => {
+            Message::RawKeyEvent(key, unnamed, modifiers, status, repeat, typed) => {
                 if self.take_tab_drag_escape(&key) {
                     return Task::none();
+                }
+                // An open number box in Settings types its keys, as a text
+                // field would.
+                if let Some(task) = self.number_box_key(&key, typed, modifiers, status, repeat) {
+                    return task;
                 }
                 // A remote's press that releases late (a slow frame on a TV box)
                 // reaches the repeat delay, and a repeat would act on what the

@@ -2,7 +2,9 @@
 
 use iced::Task;
 use nokkvi_data::{
-    audio::StreamFacts, services::playback::StreamSession, types::queue::RepeatMode,
+    audio::StreamFacts,
+    services::playback::StreamSession,
+    types::{library_lists::LibraryList, queue::RepeatMode},
     utils::noun::Noun,
 };
 use tracing::{debug, trace, warn};
@@ -361,16 +363,24 @@ pub(crate) fn play_failed_message(error: &anyhow::Error) -> Message {
 }
 
 /// What a Next answered becomes on the UI: a moved queue refreshes
-/// (reloaded under consume, which removed a row), the end of the queue says
-/// so (button and MPRIS alike), and a song that failed to load says why
+/// (reloaded under consume, which removed a row, the last one too), the end of
+/// the queue says so (button and MPRIS alike), and a song that failed to load says why
 /// (the server's transcode limit, live): the queue moved onto it, so a Play
 /// tries it again.
-pub(crate) fn next_track_result_message(result: anyhow::Result<bool>, consume: bool) -> Message {
+/// `refills`: Consume let the Next empty the queue and Autoplay is about to
+/// play on, so the queue reloads and nothing says there is no next track.
+pub(crate) fn next_track_result_message(
+    result: anyhow::Result<bool>,
+    consume: bool,
+    refills: bool,
+) -> Message {
     match result {
         Err(e) => {
             warn!(" Next failed to play its song: {e:#}");
             play_failed_message(&e)
         }
+        Ok(false) if refills => Message::LoadQueue,
+        Ok(false) if consume => Message::Playback(PlaybackMessage::QueueRanOut),
         Ok(false) => Message::Toast(ToastMessage::Push(nokkvi_data::types::toast::Toast::new(
             "No next track",
             nokkvi_data::types::toast::ToastLevel::Info,
@@ -421,6 +431,27 @@ pub(crate) fn seek_failure_text(failure: nokkvi_data::audio::engine::SeekFailure
     }
 }
 
+/// [`Nokkvi::tick_within_list_autoscroll`]'s step where the view is a list
+/// (false where it is slots): the list scrolls and its cursor stays.
+fn scroll_dragged_list(
+    slot_list: &mut crate::widgets::SlotListView,
+    edge: crate::widgets::drag_column::EdgeZone,
+) -> bool {
+    use crate::widgets::drag_column::EdgeZone;
+
+    let Some(list) = slot_list.list() else {
+        return false;
+    };
+    let step = AUTOSCROLL_ROWS_PER_TICK as f32 * list.viewport().layout().metrics().grouped_song;
+    let pixels = match edge {
+        EdgeZone::Top => -step,
+        EdgeZone::Bottom => step,
+        EdgeZone::None => return true,
+    };
+    slot_list.scroll_list_by(pixels);
+    true
+}
+
 impl Nokkvi {
     /// One edge-hold auto-scroll step for an in-progress within-list reorder
     /// drag: nudge the active surface's viewport toward the edge the cursor sits
@@ -433,7 +464,8 @@ impl Nokkvi {
     /// Drag motion returns before any prefetch (it fires per `CursorMoved`),
     /// so on both surfaces this tick is the only source of thumbnails for
     /// auto-scrolled rows. A tick that leaves the viewport in place returns
-    /// `Task::none()`.
+    /// `Task::none()`, and so does one that scrolls a list: the end of the
+    /// update fetches for the rows it shows (`list_shows_more`).
     pub(crate) fn tick_within_list_autoscroll(&mut self) -> Task<Message> {
         use crate::widgets::drag_column::EdgeZone;
 
@@ -446,7 +478,10 @@ impl Nokkvi {
         // can't be active. Gate on an accepted pick + no active search.
         if let Some(editor) = self.playlist_editor.as_mut() {
             let mut moved = false;
-            if editor.drag_source.is_some() && editor.common.search_query.is_empty() {
+            if editor.drag_source.is_some()
+                && editor.common.search_query.is_empty()
+                && !scroll_dragged_list(&mut editor.common.slot_list, editor.drag_edge)
+            {
                 let total = editor.songs.len();
                 let before = editor.common.slot_list.viewport_offset;
                 match editor.drag_edge {
@@ -471,7 +506,11 @@ impl Nokkvi {
             };
         }
 
-        if self.queue_page.drag_source.is_some() && self.queue_page.common.search_query.is_empty() {
+        let queue = &mut self.queue_page;
+        if queue.drag_source.is_some()
+            && queue.common.search_query.is_empty()
+            && !scroll_dragged_list(&mut queue.common.slot_list, queue.drag_edge)
+        {
             let total = self.library.queue_songs.len();
             let before = self.queue_page.common.slot_list.viewport_offset;
             match self.queue_page.drag_edge {
@@ -822,28 +861,52 @@ impl Nokkvi {
             self.toast_warn("The server stopped sending this song.");
         }
 
+        let is_stopped = !playing && !paused;
+        let song_changed = self.scrobble.tracked_song_id != song_id;
+
+        // Whether the clock still rests at the target of a seek (see
+        // `SeekState::target`). It was aimed at the song and the row the UI
+        // showed, so it is over once either has moved on; a stop leaves
+        // nothing to land on, though the answer can take seconds yet. The
+        // part of a second a landing left goes too: the clock can read the
+        // same second there.
+        let row_changed =
+            queue_tick && (song_changed || self.queue_current.entry_id != current_entry_id);
+        if row_changed || is_stopped {
+            self.playback.sought = None;
+        }
+        let hold_ended = if is_stopped {
+            self.seek.stopped()
+        } else {
+            row_changed && self.seek.song_changed()
+        };
+        let seek_out = self.seek.target().is_some();
+
         // Whether this update's POSITION is still current. A different seek
         // epoch means a seek was requested or landed between the tick's engine
-        // read and now, so `pos` names a place the playhead has already left.
+        // read and now, so `pos` names a place the playhead has already left;
+        // under a seek still out, one the user has asked to leave (the epoch
+        // can't tell: a tick dispatched after the seek carries it, and reads
+        // the engine before it lands). The tick that ends the hold is newer
+        // than a clock left at the old song's target, whatever its epoch.
         //
-        // Only the three position-derived effects are gated on it — the clock
-        // write, the listening-time delta and the MPRIS position push. The
-        // rest of the update MUST still apply: a held seek key bumps the epoch
-        // ~25 times a second while ticks arrive 10 times a second, so a gate
-        // on the whole update would starve it completely. Every effect here is
-        // level-triggered, but "the next tick repeats it" is only true if some
-        // tick gets through, and under a sustained hold none would: the title,
-        // duration, artwork, queue highlight, lyrics and MPRIS metadata would
-        // freeze on the old track while the audio ran on, and — worse — the
-        // 80% gapless-prep trigger and the `gapless_preparing` latch reset
-        // would never fire, turning every boundary crossed during the hold
-        // into a hard cut.
-        let position_is_current = self.seek.epoch.accepts(seek_epoch);
+        // Only the four position-derived effects are gated on it — the clock
+        // write, the listening-time delta, the MPRIS position push and
+        // Discord's timestamps. The rest of the update MUST still apply: a
+        // held seek key bumps the epoch ~25 times a second while ticks arrive
+        // 10 times a second, so a gate on the whole update would starve it
+        // completely. Every effect here is level-triggered, but "the next
+        // tick repeats it" is only true if some tick gets through, and under
+        // a sustained hold none would: the title, duration, artwork, queue
+        // highlight, lyrics and MPRIS metadata would freeze on the old track
+        // while the audio ran on, and — worse — the 80% gapless-prep trigger
+        // and the `gapless_preparing` latch reset would never fire, turning
+        // every boundary crossed during the hold into a hard cut.
+        let position_is_current = hold_ended || (self.seek.epoch.accepts(seek_epoch) && !seek_out);
 
         // Detect transition from playing to stopped (not paused)
         // This happens when the last track in the queue finishes naturally
         let was_playing = self.playback.playing && !self.playback.paused;
-        let is_stopped = !playing && !paused;
         let playback_stopped = was_playing && is_stopped;
 
         // Process radio metadata updates. Holds the now-playing (ICY) art
@@ -905,17 +968,25 @@ impl Nokkvi {
         // Whether the transport was live (playing or paused) before this
         // tick: only then was the lyrics layer drawn for the song before.
         let transport_was_live = prev_playing || self.playback.paused;
-        if position_is_current {
-            self.playback.position = pos;
-        }
-        self.playback.duration = dur;
         self.playback.playing = playing;
         self.playback.paused = paused;
-        self.playback.title = title;
-        self.playback.artist = artist;
-        self.playback.album = album.clone();
-        self.playback.format_suffix = format_suffix;
-        self.playback.sample_rate = sample_rate;
+        // While a station and a song change places, a tick can still carry
+        // the one before (its name, its time, its format). The bar has moved
+        // on to the other's cover and stars, so it keeps that one's text.
+        if tick_current && (station_id.is_none() || engine_on_item) {
+            if position_is_current {
+                self.playback.tick_to(pos);
+            }
+            self.playback.duration = dur;
+            self.playback.title = title;
+            self.playback.artist = artist;
+            self.playback.album = album.clone();
+            self.playback.format_suffix = format_suffix;
+            self.playback.sample_rate = sample_rate;
+            self.playback.bitrate = bitrate;
+        } else {
+            self.show_item_before_its_tick();
+        }
         self.playback.seekable = seekable;
         self.playback.live_transcode = live_transcode;
         // A `Pending` tick (the engine does not describe the song yet) keeps
@@ -1054,7 +1125,6 @@ impl Nokkvi {
             self.playback.bit_perfect_probe_ticks =
                 self.playback.bit_perfect_probe_ticks.saturating_sub(1);
         }
-        self.playback.bitrate = bitrate;
         self.playback.bpm = bpm;
         // Reconcile mode flags from the backend snapshot — but ONLY when no
         // toggle commit is outstanding. A tick can carry a snapshot taken
@@ -1078,9 +1148,6 @@ impl Nokkvi {
         }
 
         let mut tasks: Vec<Task<Message>> = Vec::new();
-
-        // Scrobble: song change detection + previous-song submission
-        let song_changed = self.scrobble.tracked_song_id != song_id;
 
         // PipeWire stream description update
         let pw_title = if is_stopped || self.playback.title.is_empty() {
@@ -1138,7 +1205,7 @@ impl Nokkvi {
             // and a mirror gated on the index left `entry_id` stale, failing
             // the entry-id half of the queue view's `is_current` test (the
             // playing row's glow and sheen never armed).
-            let prev_index = self.queue_current.index;
+            let prev = self.queue_current;
             self.queue_current.index = current_index;
             self.queue_current.entry_id = current_entry_id;
 
@@ -1322,7 +1389,7 @@ impl Nokkvi {
             }
 
             // Queue focus tracking + gapless preparation
-            self.handle_queue_focus_change(prev_index, current_index, current_entry_id, &mut tasks);
+            self.handle_queue_focus_change(prev, &mut tasks);
             // The engine threw its prepared next track away since the last
             // tick (a queue edit, a mode toggle, a transition-shaping
             // setting, a skip plan): reopen the latch so the 80% trigger
@@ -1427,6 +1494,12 @@ impl Nokkvi {
             repeat_queue,
             random,
         });
+        // A seek the server takes seconds over: MPRIS hears of it now, not
+        // at the landing, so a desktop's own seek slider stays where it was
+        // let go too.
+        if seek_out {
+            self.announce_playhead();
+        }
 
         if let Some(task) = self.sync_discord_presence(
             song_id.as_deref(),
@@ -1561,11 +1634,12 @@ impl Nokkvi {
         // defensive backstop rather than the primary anti-seek-fraud guard.
         // A RELATIVE seek cannot write the target ahead of time, so the
         // in-flight gate below covers it.
-        // A seek is outstanding: this tick read the engine before it landed
-        // (or between the engine finishing it and `SeekApplied` arriving), so
-        // its delta is measured against a base the playhead has left. Resync
-        // the base, credit nothing. `SeekApplied` writes the real landing
-        // point when it comes back.
+        // A step is outstanding (no tick gets here while the clock is held at
+        // a place): this tick read the engine before it landed (or between the
+        // engine finishing it and `SeekApplied` arriving), so its delta is
+        // measured against a base the playhead has left. Resync the base,
+        // credit nothing. `SeekApplied` writes the real landing point when it
+        // comes back.
         if !self.seek.in_flight() && delta > 0.0 && delta < 10.0 {
             self.scrobble.listening_time += delta;
         }
@@ -1593,9 +1667,11 @@ impl Nokkvi {
         }
     }
 
-    /// Handle queue focus changes when the current track index changes
-    /// (`prev_index`, the index before this tick; the tick has already put
-    /// its row in `queue_current`).
+    /// Handle queue focus changes when the current queue row changes (`prev`,
+    /// the row before this tick; the tick has already put its own in
+    /// `queue_current`). The row is its index and its entry: Consume takes the
+    /// played song out, so the next one can land on the index the last had,
+    /// and a tick that missed the moment between saw no change by index alone.
     ///
     /// Resets the gapless preparation flag and focuses the queue view on
     /// the currently playing song (by queue index for correct duplicate handling).
@@ -1605,26 +1681,23 @@ impl Nokkvi {
     /// index adjustment can cause the index to round-trip and appear unchanged.
     fn handle_queue_focus_change(
         &mut self,
-        prev_index: Option<usize>,
-        current_index: Option<usize>,
-        current_entry_id: Option<u64>,
+        prev: crate::state::QueueCurrent,
         tasks: &mut Vec<Task<Message>>,
     ) {
-        if prev_index == current_index {
+        let current = self.queue_current;
+        if prev == current {
             return;
         }
 
-        trace!(
-            "🎯 [FOCUS] Index changed: {:?} -> {:?}",
-            prev_index, current_index
-        );
+        trace!("🎯 [FOCUS] Row changed: {:?} -> {:?}", prev, current);
 
         // Reset gapless preparation flag for the new track
         self.engine.gapless_preparing = false;
+        self.queue_page.hold_follow_on(current.entry_id);
 
         // Focus by per-row entry_id (drift-immune across the
         // optimistic-mutation window — see QueueAction::FocusOnSong).
-        if let Some(entry_id) = current_entry_id
+        if let Some(entry_id) = current.entry_id
             && self.view_on_screen(View::Queue)
             && self.settings.auto_follow_playing
         {
@@ -1635,10 +1708,13 @@ impl Nokkvi {
             tasks.push(Task::done(Message::LoadQueue));
             // Suppress auto-scroll if this track change was triggered by a click-play
             // (the flag was set by the click handler). Otherwise, auto-follow the track.
-            if self.suppress_next_auto_center {
+            // Enter plays the cursor's row, which a list can have scrolled out
+            // of sight: that one is followed like any other.
+            let clicked = std::mem::take(&mut self.suppress_next_auto_center);
+            if clicked && !self.queue_list_hides(entry_id) {
                 debug!("🎯 [FOCUS] Suppressing auto-center (click-initiated play)");
-                self.suppress_next_auto_center = false;
-            } else {
+                self.queue_page.followed_entry = Some(entry_id);
+            } else if self.queue_page.follow_due(entry_id) {
                 tasks.push(Task::done(Message::Queue(
                     views::QueueMessage::FocusCurrentPlaying(entry_id, true),
                 )));
@@ -1886,6 +1962,43 @@ impl Nokkvi {
         }
     }
 
+    /// The bar's text for an item no tick describes yet: a station that still
+    /// connects, or the queue's song after a play left a station. A slow
+    /// server leaves seconds between the switch and that tick, and the bar
+    /// draws the new item's cover and stars at once, so the name, the time and
+    /// the format of the item before must not stay beside them.
+    pub(crate) fn show_item_before_its_tick(&mut self) {
+        if self.active_playback.is_queue() {
+            let (title, artist, album, duration) = self
+                .queue_song()
+                .and_then(|song| self.queue_row(song))
+                .map_or_else(
+                    || ("Not Playing".to_owned(), String::new(), String::new(), 0),
+                    |row| {
+                        (
+                            row.title.clone(),
+                            row.artist.clone(),
+                            row.album.clone(),
+                            row.duration_seconds,
+                        )
+                    },
+                );
+            self.playback.title = title;
+            self.playback.artist = artist;
+            self.playback.album = album;
+            self.playback.duration = duration;
+        } else {
+            // A station's name comes from `active_playback`, not from here.
+            self.playback.duration = 0;
+        }
+        // A seek still out was aimed at the item before.
+        self.seek.song_changed();
+        self.playback.reset_clock();
+        self.playback.format_suffix.clear();
+        self.playback.sample_rate = 0;
+        self.playback.bitrate = 0;
+    }
+
     /// Start `station` from the top: radio mode on with no stream track yet,
     /// its logo warmed for the mini player (a logo-less station takes its art
     /// from the stream instead), and the engine on its stream after a
@@ -1898,6 +2011,7 @@ impl Nokkvi {
         station: nokkvi_data::types::radio_station::RadioStation,
         label: &'static str,
     ) -> Task<Message> {
+        self.forget_waiting_plays();
         let stream_url = station.stream_url.clone();
         self.active_playback =
             crate::state::ActivePlayback::Radio(crate::state::RadioPlaybackState {
@@ -1906,6 +2020,7 @@ impl Nokkvi {
                 icy_title: None,
                 icy_url: None,
             });
+        self.show_item_before_its_tick();
         let logo_task = self.ensure_playing_radio_logo_task();
         Task::batch([
             logo_task,
@@ -1943,6 +2058,10 @@ impl Nokkvi {
         // Optimistic UI update: show "stopped" immediately
         self.playback.playing = false;
         self.playback.paused = false;
+        // Now, not at the stopped tick: a seek still reading from a slow
+        // server holds the engine, and a Play pressed before it lets go would
+        // get the place waiting behind it.
+        self.seek.stopped();
         // Reset visualizer to clear bars (stop should clear, not freeze like pause)
         if let Some(ref viz) = self.visualizer {
             viz.reset();
@@ -1971,9 +2090,10 @@ impl Nokkvi {
         // causes a 2-4 second delay while it recalibrates to the new track's volume.
         // Only reset visualizer on stop/queue clear, not on track changes.
         let is_consume = self.modes.consume;
+        let refills = is_consume && self.settings.autoplay_enabled;
         self.shell_task(
-            move |shell| async move { (shell.next().await, is_consume) },
-            |(result, consume)| next_track_result_message(result, consume),
+            move |shell| async move { shell.next().await },
+            move |result| next_track_result_message(result, is_consume, refills),
         )
     }
 
@@ -2350,6 +2470,7 @@ impl Nokkvi {
             AutoplayFill::Outcome(AutoplayOutcome::Added {
                 count,
                 first_entry_id,
+                ran_out,
             }) => {
                 debug!(
                     "Autoplay: added {count} songs (after_run_out={after_run_out}, first entry {first_entry_id})"
@@ -2362,7 +2483,7 @@ impl Nokkvi {
                     return self.autoplay_went_off(false);
                 }
                 let mut tasks = vec![Task::done(Message::LoadQueue)];
-                if std::mem::take(&mut self.autoplay.resume_pending) {
+                if self.autoplay.takes_resume(ran_out) {
                     if self.active_playback.is_queue() {
                         tasks.push(self.autoplay_resume_task(first_entry_id));
                     } else {
@@ -2479,7 +2600,10 @@ impl Nokkvi {
         self.shell_spawn("persist_sfx_volume", move |shell| async move {
             shell.settings().set_sfx_volume(vol).await
         });
-
+        // The Playback tab's UI Sounds Volume row shows it, and Settings can
+        // be open beside the bar or the card that changed it.
+        self.settings_page.config_dirty = true;
+        self.refresh_settings_entries_if_dirty();
         Task::none()
     }
 
@@ -2751,6 +2875,14 @@ impl Nokkvi {
             self.theater.seek_anim_until =
                 Some(std::time::Instant::now() + std::time::Duration::from_millis(650));
         }
+        //
+        // A place past the end is the end (the `seek` verb takes any number):
+        // sent as it is, the engine would take it for a place in another
+        // song and drop it.
+        let val = match self.playback.duration {
+            0 => val,
+            secs => val.min(secs as f32),
+        };
         self.scrobble.last_position = val;
         self.dispatch_seek(crate::state::SeekRequest::Absolute(val))
     }
@@ -2784,7 +2916,13 @@ impl Nokkvi {
         if self.app_service.is_none() {
             return Task::none();
         }
-        let Some(req) = self.seek.request(req) else {
+        let send = self.seek.request(req);
+        // Now, whether the seek goes out or waits: the engine's answer is 30
+        // to 150 ms away (seconds when it has to read the music there from a
+        // slow server first), and a seek bar just let go would jump back to
+        // the old time until then.
+        self.rest_clock_at_target();
+        let Some(req) = send else {
             return Task::none();
         };
         self.seek.epoch.bump();
@@ -2819,6 +2957,18 @@ impl Nokkvi {
 
     /// A seek landed. Publish the landed position to every surface that reads
     /// a clock, then dispatch whatever merged behind it.
+    ///
+    /// `landed` is the engine's position after the seek, so one it refused or
+    /// dropped (a stopped engine, a server that didn't answer) hands the
+    /// clock its real place back here.
+    ///
+    /// It can also be a place in a song that is gone. A seek within the file
+    /// reads it under the engine lock, and may then open the next track (it
+    /// cancelled a crossfade) before the answer gets here; a station can be
+    /// started meanwhile. The clock no longer waits for such a landing
+    /// ([`SeekState::awaited`]), and the tick at the end shows what plays.
+    ///
+    /// [`SeekState::awaited`]: crate::state::SeekState::awaited
     pub(crate) fn handle_seek_applied(&mut self, epoch: u64, landed: Option<f32>) -> Task<Message> {
         // A result from a seek the app has moved on from — the only producer
         // is a logout / session expiry clearing the cluster mid-flight. It
@@ -2830,44 +2980,36 @@ impl Nokkvi {
             return Task::none();
         }
 
+        let waited_for = self.seek.awaited().is_some();
         let next = self.seek.applied();
         // Bump before the writes below so a tick still in flight — one that
         // read the engine mid-seek — cannot overwrite them, and so the queued
         // request `send_seek` dispatches carries the new stamp.
         self.seek.epoch.bump();
 
-        if let Some(landed) = landed {
+        if self.rest_clock_at_target() {
+            // The user has asked for another place since (the styles without
+            // a handle seek on the press and again on the release), so this
+            // landing is news to nobody.
+        } else if !waited_for {
+            tracing::debug!("A seek landed after its song was gone ({landed:?})");
+        } else if let Some(landed) = landed {
             let landed = landed.max(0.0);
             // The anti-seek-fraud base: the next tick's delta is measured from
             // where the seek actually put us.
             self.scrobble.last_position = landed;
             // Jump the bar at once rather than waiting up to 100 ms for a
             // tick; its interpolation restarts from this value.
-            self.playback.position = landed as u32;
+            self.playback.seek_to(landed);
             #[cfg(debug_assertions)]
             if let Some(ref viz) = self.visualizer {
                 viz.beat_debug().record_seek(f64::from(landed));
             }
-            // MPRIS infers `Seeked` from whole-second tick jumps over 2 s, so
-            // a 1 s or 5 s step would emit nothing. Emit it here with the
-            // exact microseconds instead — but only when the second hand
-            // actually moved. A seek that landed where MPRIS already thinks we
-            // are is every repeat of a rewind held at 0:00, and every repeat
-            // after the last queue track has stopped; announcing those would
-            // put ~25 `Seeked` signals a second on the bus.
-            let floor_us = i64::from(self.playback.position) * 1_000_000;
-            if floor_us != self.last_mpris_position_us {
-                let exact_us = (f64::from(landed) * 1_000_000.0) as i64;
-                if let Some(ref conn) = self.mpris_connection
-                    && (self.playback.playing || self.playback.paused)
-                {
-                    conn.set_position(exact_us);
-                    conn.seeked(exact_us);
-                }
-                // Store the whole-second floor the tick heuristic compares
-                // against, so the next tick sees no jump and stays quiet.
-                self.last_mpris_position_us = floor_us;
-            }
+            self.announce_playhead();
+        } else {
+            // The seek errored, and the engine's place is not known until the
+            // tick below: its second must not keep the target's part of one.
+            self.playback.sought = None;
         }
 
         match next {
@@ -2875,6 +3017,59 @@ impl Nokkvi {
             // Nothing merged behind it: resync the clock from the engine.
             None => Task::done(Message::Playback(PlaybackMessage::Tick)),
         }
+    }
+
+    /// Put the clock at the target of the seek that is out or waiting, within
+    /// the song as the engine will clamp it. Returns whether there is one.
+    fn rest_clock_at_target(&mut self) -> bool {
+        let Some(target) = self.seek.target() else {
+            return false;
+        };
+        let target = match self.playback.duration {
+            0 => target,
+            length => target.min(length as f32),
+        };
+        self.playback.seek_to(target.max(0.0));
+        // A desktop that asks for `Position` gets the same place, though no
+        // tick may come until the seek lands. The signal waits for the
+        // landing, or for a tick that comes first (`announce_playhead`).
+        if let Some(ref conn) = self.mpris_connection
+            && (self.playback.playing || self.playback.paused)
+        {
+            conn.set_position(self.playhead_us());
+        }
+        true
+    }
+
+    /// The clock as MPRIS counts it, in microseconds.
+    fn playhead_us(&self) -> i64 {
+        (f64::from(self.playback.playhead_secs()) * 1_000_000.0) as i64
+    }
+
+    /// Tell MPRIS where a seek put the clock.
+    ///
+    /// MPRIS infers `Seeked` from whole-second tick jumps over 2 s, so a 1 s
+    /// or 5 s step would emit nothing. Emit it here with the exact
+    /// microseconds instead — but only when the second hand actually moved. A
+    /// seek that landed where MPRIS already thinks we are is every repeat of
+    /// a rewind held at 0:00, every repeat after the last queue track has
+    /// stopped, and the landing of a seek announced while it was out;
+    /// announcing those would put ~25 `Seeked` signals a second on the bus.
+    fn announce_playhead(&mut self) {
+        let floor_us = i64::from(self.playback.position) * 1_000_000;
+        if floor_us == self.last_mpris_position_us {
+            return;
+        }
+        let exact_us = self.playhead_us();
+        if let Some(ref conn) = self.mpris_connection
+            && (self.playback.playing || self.playback.paused)
+        {
+            conn.set_position(exact_us);
+            conn.seeked(exact_us);
+        }
+        // Store the whole-second floor the tick heuristic compares against,
+        // so the next tick sees no jump and stays quiet.
+        self.last_mpris_position_us = floor_us;
     }
 
     /// Sync the immediate-feedback surfaces for a volume change (UI state,
@@ -3081,6 +3276,37 @@ impl Nokkvi {
         }
     }
 
+    /// Put the columns `settings` names on every view. Each `restore_from` is
+    /// generated by `define_view_columns!` in lockstep with the WRITE path
+    /// (`ColumnPersist::apply_to_settings`), so the read and write directions
+    /// can never drift: adding a column emits both.
+    pub(crate) fn restore_columns(&mut self, settings: &crate::app_message::LivePlayerSettings) {
+        self.queue_page.column_visibility =
+            views::queue::QueueColumnVisibility::restore_from(settings);
+        self.queue_page.list_columns = settings.queue_list_columns.clone();
+        self.artists_page.column_visibility =
+            views::artists::ArtistsColumnVisibility::restore_from(settings);
+        self.artists_page.list_columns = settings.artists_list_columns.clone();
+        self.genres_page.column_visibility =
+            views::genres::GenresColumnVisibility::restore_from(settings);
+        self.genres_page.list_columns = settings.genres_list_columns.clone();
+        self.playlists_page.column_visibility =
+            views::playlists::PlaylistsColumnVisibility::restore_from(settings);
+        self.playlists_page.list_columns = settings.playlists_list_columns.clone();
+        self.albums_page.column_visibility =
+            views::albums::AlbumsColumnVisibility::restore_from(settings);
+        self.albums_page.list_columns = settings.albums_list_columns.clone();
+        self.songs_page.column_visibility =
+            views::songs::SongsColumnVisibility::restore_from(settings);
+        self.songs_page.list_columns = settings.songs_list_columns.clone();
+        self.similar_page.column_visibility =
+            views::similar::SimilarColumnVisibility::restore_from(settings);
+        self.similar_page.list_columns = settings.similar_list_columns.clone();
+        // The rules preview has no persistent page; its column state lives here.
+        self.rules_editor.preview_column_visibility =
+            crate::state::PreviewColumnVisibility::restore_from(settings);
+    }
+
     pub(crate) fn handle_player_settings_loaded(
         &mut self,
         mut settings: crate::app_message::LivePlayerSettings,
@@ -3173,6 +3399,8 @@ impl Nokkvi {
         let previous_track_artwork = self.settings.track_artwork;
         let previous_rec_sources = self.rec_sources();
         let previous_ui_scale = self.ui_scale();
+        let genres_were_a_list = self.settings.library_lists.has(LibraryList::Genres);
+        let previous_lines = std::mem::take(&mut self.settings.saved_layouts);
         self.settings = settings.clone();
         // A hand edit of `nav_hidden_items` can hide an item mid-use.
         self.settle_hidden_nav_items();
@@ -3191,6 +3419,12 @@ impl Nokkvi {
             Task::none()
         } else {
             self.track_artwork_changed()
+        };
+        // A hand edit can put Genres back in slots, as its layout button does.
+        let slot_covers_task = if genres_were_a_list {
+            self.covers_for_slots(LibraryList::Genres)
+        } else {
+            Task::none()
         };
         // Lyrics switched from the Settings row or config.toml take the
         // player-bar toggle's edges (clear on off, resolve on on). The first
@@ -3211,27 +3445,7 @@ impl Nokkvi {
         // for the legacy standalone VisualizerConfigChanged reload.
         self.push_visualizer_to_shared(&settings.visualizer);
 
-        // Restore every view's column visibility from persisted settings.
-        // Each `restore_from` is generated by `define_view_columns!` in lockstep
-        // with the WRITE path (`ColumnPersist::apply_to_settings`), so the read
-        // and write directions can never drift — adding a column emits both.
-        self.queue_page.column_visibility =
-            views::queue::QueueColumnVisibility::restore_from(&settings);
-        self.artists_page.column_visibility =
-            views::artists::ArtistsColumnVisibility::restore_from(&settings);
-        self.genres_page.column_visibility =
-            views::genres::GenresColumnVisibility::restore_from(&settings);
-        self.playlists_page.column_visibility =
-            views::playlists::PlaylistsColumnVisibility::restore_from(&settings);
-        self.albums_page.column_visibility =
-            views::albums::AlbumsColumnVisibility::restore_from(&settings);
-        self.songs_page.column_visibility =
-            views::songs::SongsColumnVisibility::restore_from(&settings);
-        self.similar_page.column_visibility =
-            views::similar::SimilarColumnVisibility::restore_from(&settings);
-        // The rules preview has no persistent page; its column state lives here.
-        self.rules_editor.preview_column_visibility =
-            crate::state::PreviewColumnVisibility::restore_from(&settings);
+        self.restore_columns(&settings);
 
         // Restore active playlist context from persisted settings. The full
         // metadata (count/duration/public/updated) is persisted, so the
@@ -3319,7 +3533,9 @@ impl Nokkvi {
         // loads) another. And after the look: the nav layout, the strip and
         // rounded corners size the panes it measures. Whatever the load put
         // on screen loads in the settle after it. Also runs on a config hot
-        // reload.
+        // reload. The saved layouts first: the panes on screen can be one, and
+        // are saved into its line.
+        let saved_layouts_task = Self::saved_layouts_loaded(previous_lines);
         let pane_layout_task =
             self.pane_layout_setting_loaded(&settings.pane_layout, session_start);
         self.sync_main_view();
@@ -3349,12 +3565,14 @@ impl Nokkvi {
 
         Task::batch([
             start_view_task,
+            saved_layouts_task,
             pane_layout_task,
             crossfade_task,
             active_playlist_cover_task,
             lyrics_task,
             shelf_task,
             track_artwork_task,
+            slot_covers_task,
             rec_sources_task,
             zoom_task,
         ])
@@ -3446,7 +3664,7 @@ impl Nokkvi {
     /// Single source of truth for volume-change feedback across slider drag,
     /// scroll-wheel, and MPRIS — replaces the old hover-tooltip percentage.
     fn push_volume_toast(toast: &mut crate::state::ToastState, label: &str, vol: f32) {
-        let pct = (vol.clamp(0.0, 1.0) * 100.0) as u32;
+        let pct = (vol.clamp(0.0, 1.0) * 100.0).round() as u32;
         toast.push(
             nokkvi_data::types::toast::Toast::info_short(format!("{label}: {pct}%"))
                 .right_aligned(),
@@ -3519,6 +3737,7 @@ impl Nokkvi {
                     );
                 }
                 if !stale_views.is_empty() {
+                    self.list_rows_timed_out(stale_timeout);
                     // Clear all stale buffers
                     self.library.albums.set_loading(false);
                     self.library.artists.set_loading(false);
@@ -3550,8 +3769,9 @@ impl Nokkvi {
                 // ── Waveform seek bar: envelope for the playing song ────
                 let waveform = self.waveform_tick();
 
-                // ── The Now Playing card's ground: the playing cover's colour
-                // (a station's logo too, so not in the queue tick) ────────
+                // ── The Now Playing card: the playing cover's colour, and the
+                // cover small and frosted (a station's logo too, so not in
+                // the queue tick) ─────────────────────────────────────────
                 let card = self.cover_card_tint_task().unwrap_or_else(Task::none);
 
                 Task::batch([
@@ -3571,6 +3791,10 @@ impl Nokkvi {
             PlaybackMessage::Pause => self.handle_pause(),
             PlaybackMessage::Stop => self.handle_stop(),
             PlaybackMessage::NextTrack => self.handle_next_track(),
+            PlaybackMessage::QueueRanOut => {
+                self.toast_info("No next track");
+                Task::done(Message::LoadQueue)
+            }
             PlaybackMessage::PrevTrack => self.handle_prev_track(),
             PlaybackMessage::ToggleRandom => self.handle_toggle_random(),
             PlaybackMessage::RandomToggled(random) => self.handle_random_toggled(random),
@@ -3605,7 +3829,6 @@ impl Nokkvi {
                 device_rate,
                 holder,
             ),
-            PlaybackMessage::Seek(val) => self.handle_seek(val),
             PlaybackMessage::SeekRelative(delta) => self.handle_seek_relative(delta),
             PlaybackMessage::SeekApplied { epoch, landed } => {
                 self.handle_seek_applied(epoch, landed)

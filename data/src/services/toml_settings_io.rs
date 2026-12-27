@@ -1,5 +1,5 @@
-//! TOML settings I/O — read/write [settings], [hotkeys], [views] and
-//! [visualizer]
+//! TOML settings I/O — read/write `[settings]`, `[hotkeys]`, `[views]` and
+//! `[visualizer]`
 //!
 //! All functions operate on the shared `config.toml` file. A write patches a
 //! section key by key with `toml_edit` (`SectionWrite`): the keys memory
@@ -14,7 +14,11 @@ use tracing::debug;
 
 use crate::{
     types::{
-        hotkey_config::HotkeyConfig, toml_settings::TomlSettings, toml_views::TomlViewPreferences,
+        hotkey_config::HotkeyConfig,
+        library_lists::LibraryList,
+        name_set::{NameSet, Named},
+        toml_settings::TomlSettings,
+        toml_views::TomlViewPreferences,
         visualizer_config::VisualizerConfig,
     },
     utils::paths::get_config_path,
@@ -39,11 +43,19 @@ fn parse_config(content: &str) -> Result<toml::Value> {
 /// Returns `Ok(None)` when the file or the section doesn't exist.
 fn read_section<T: serde::de::DeserializeOwned>(section: &str) -> Result<Option<T>> {
     let config_path = get_config_path().context("Failed to get config path")?;
+    read_section_at(&config_path, section)
+}
+
+/// [`read_section`] from the file at `config_path`.
+fn read_section_at<T: serde::de::DeserializeOwned>(
+    config_path: &std::path::Path,
+    section: &str,
+) -> Result<Option<T>> {
     if !config_path.exists() {
         return Ok(None);
     }
 
-    let content = std::fs::read_to_string(&config_path).context("Failed to read config.toml")?;
+    let content = std::fs::read_to_string(config_path).context("Failed to read config.toml")?;
     let doc = parse_config(&content)?;
 
     doc.get(section)
@@ -60,25 +72,42 @@ fn read_section<T: serde::de::DeserializeOwned>(section: &str) -> Result<Option<
 /// read is its default ([`section_leniently`]): one typo must not turn light
 /// mode off with it.
 pub fn read_toml_settings() -> Result<Option<TomlSettings>> {
-    let Some(value) = read_section::<toml::Value>("settings")? else {
+    let config_path = get_config_path().context("Failed to get config path")?;
+    let read = read_toml_settings_over(&config_path, &TomlSettings::default())?;
+    Ok(read.map(|(settings, _)| settings))
+}
+
+/// [`read_toml_settings`] from the file at `config_path`, a value that can't
+/// be read taken from `current`. Also returns the keys of those.
+pub fn read_toml_settings_over(
+    config_path: &std::path::Path,
+    current: &TomlSettings,
+) -> Result<Option<(TomlSettings, Vec<String>)>> {
+    let Some(value) = read_section_at::<toml::Value>(config_path, "settings")? else {
         return Ok(None);
     };
-    let (settings, _) = section_leniently(TomlSection::Settings, &value, &TomlSettings::default())
-        .context("Failed to deserialize [settings] section")?;
-    Ok(Some(settings))
+    section_leniently(TomlSection::Settings, &value, current)
+        .map(Some)
+        .context("Failed to deserialize [settings] section")
 }
 
 /// Read the `[visualizer]` section from config.toml, validated (range-clamped
 /// via `VisualizerConfig::validate`). Returns `None` if the file or section
-/// doesn't exist. The unmodeled color sub-tables are ignored by serde and stay
-/// on disk (a write patches `[visualizer]` key by key).
+/// doesn't exist. A value that can't be read is its default
+/// ([`section_leniently`]). The unmodeled color sub-tables are ignored by
+/// serde and stay on disk (a write patches `[visualizer]` key by key).
 pub fn read_toml_visualizer() -> Result<Option<VisualizerConfig>> {
-    Ok(
-        read_section::<VisualizerConfig>("visualizer")?.map(|mut v| {
-            v.validate();
-            v
-        }),
+    let Some(value) = read_section::<toml::Value>("visualizer")? else {
+        return Ok(None);
+    };
+    let (mut visualizer, _) = section_leniently(
+        TomlSection::Visualizer,
+        &value,
+        &VisualizerConfig::default(),
     )
+    .context("Failed to deserialize [visualizer] section")?;
+    visualizer.validate();
+    Ok(Some(visualizer))
 }
 
 /// All four config.toml sections, from ONE file read + ONE parse.
@@ -145,6 +174,19 @@ impl TomlSections {
             .chain(self.rejected.iter().cloned())
             .collect()
     }
+
+    /// The sentence for the first login of a launch, while anything couldn't
+    /// be loaded: what is saved next replaces it in the file, so it is the
+    /// user's last chance to see what they had written there.
+    pub fn load_notice(&self) -> Option<String> {
+        let problems = self.problems();
+        (!problems.is_empty()).then(|| {
+            format!(
+                "Couldn't load {} from config.toml. Changing a setting writes over it.",
+                problems.join(", ")
+            )
+        })
+    }
 }
 
 /// The values in effect, which a value that can't be read falls back to.
@@ -153,6 +195,7 @@ pub struct CurrentSections {
     pub settings: TomlSettings,
     pub hotkeys: std::collections::BTreeMap<String, String>,
     pub views: TomlViewPreferences,
+    pub visualizer: VisualizerConfig,
 }
 
 /// Deserialize a section, value by value when it fails as a whole: one wrongly
@@ -176,40 +219,87 @@ where
         return Err(whole);
     };
     let current = toml::Value::try_from(current).ok();
-    let mut usable = toml::Table::new();
     let mut rejected = Vec::new();
-    for (key, value) in table {
-        let alone = toml::Table::from_iter([(key.clone(), value.clone())]);
-        match toml::Value::Table(alone).try_into::<T>() {
-            Ok(_) => {
-                usable.insert(key.clone(), value.clone());
-            }
-            Err(e) => {
-                tracing::warn!("Ignoring {section} {key} in config.toml: {e}");
-                rejected.push(format!("{section} {key}"));
-                if let Some(value) = current.as_ref().and_then(|c| c.get(key)) {
-                    usable.insert(key.clone(), value.clone());
-                }
-            }
-        }
-    }
+    let usable = usable_part(
+        table,
+        current.as_ref(),
+        "",
+        &|table| toml::Value::Table(table).try_into::<T>().map(|_| ()),
+        &mut rejected,
+    );
     if rejected.is_empty() {
         return Err(whole);
     }
-    Ok((toml::Value::Table(usable).try_into::<T>()?, rejected))
+    for (key, e) in &rejected {
+        tracing::warn!("Ignoring {section} {key} in config.toml: {e}");
+    }
+    let read = toml::Value::Table(usable).try_into::<T>()?;
+    let keys = rejected.into_iter().map(|(key, _)| key);
+    Ok((read, keys.map(|key| format!("{section} {key}")).collect()))
+}
+
+/// `table` with each entry that doesn't `read` replaced by its `current`
+/// value, or left out where that has none. A table that doesn't read as a
+/// whole (`[visualizer.bars]`) is taken entry by entry in turn, so one bad
+/// value costs neither its neighbours nor its table. Each value replaced is
+/// added to `rejected` by its dotted path under `path`.
+fn usable_part(
+    table: &toml::Table,
+    current: Option<&toml::Value>,
+    path: &str,
+    reads: &dyn Fn(toml::Table) -> std::result::Result<(), toml::de::Error>,
+    rejected: &mut Vec<(String, toml::de::Error)>,
+) -> toml::Table {
+    let mut usable = toml::Table::new();
+    for (key, value) in table {
+        let alone = |value: toml::Value| reads(toml::Table::from_iter([(key.clone(), value)]));
+        let Err(e) = alone(value.clone()) else {
+            usable.insert(key.clone(), value.clone());
+            continue;
+        };
+        let path = if path.is_empty() {
+            key.clone()
+        } else {
+            format!("{path}.{key}")
+        };
+        let current = current.and_then(|c| c.get(key));
+        if let Some(inner) = value.as_table() {
+            let before = rejected.len();
+            let part = usable_part(
+                inner,
+                current,
+                &path,
+                &|table| alone(toml::Value::Table(table)),
+                rejected,
+            );
+            let part = toml::Value::Table(part);
+            if rejected.len() > before && alone(part.clone()).is_ok() {
+                usable.insert(key.clone(), part);
+                continue;
+            }
+            rejected.truncate(before);
+        }
+        rejected.push((path, e));
+        if let Some(value) = current {
+            usable.insert(key.clone(), value.clone());
+        }
+    }
+    usable
 }
 
 /// Read config.toml once and extract all four sections. Returns all-`None`
 /// sections when the file doesn't exist; errors only on a read failure or a
 /// file-level parse failure (which would have failed every per-section
 /// reader identically).
-pub fn read_all_toml_sections(current: &CurrentSections) -> Result<TomlSections> {
-    let config_path = get_config_path().context("Failed to get config path")?;
+pub fn read_all_toml_sections(
+    config_path: &std::path::Path,
+    current: &CurrentSections,
+) -> Result<TomlSections> {
     if !config_path.exists() {
-        crate::utils::paths::record_loaded(&config_path, "");
+        crate::utils::paths::record_loaded(config_path, "");
         return Ok(TomlSections::default());
     }
-    let content = std::fs::read_to_string(&config_path).context("Failed to read config.toml")?;
+    let content = std::fs::read_to_string(config_path).context("Failed to read config.toml")?;
     let doc = parse_config(&content)?;
     let format = crate::services::config_format::format_of(&doc);
     if format > crate::services::config_format::CONFIG_FORMAT {
@@ -220,15 +310,35 @@ pub fn read_all_toml_sections(current: &CurrentSections) -> Result<TomlSections>
     }
     // The caller puts these sections in memory: from here a file that reads
     // differently holds an edit memory has not taken in (`SectionWrite`).
-    crate::utils::paths::record_loaded(&config_path, &content);
+    crate::utils::paths::record_loaded(config_path, &content);
     Ok(sections_from_value(&doc, current))
+}
+
+/// What the log says about the names in `library_lists` that are no view's.
+/// They do nothing and stay in the file, where a newer build may have put
+/// them, so nobody would find a misspelt one.
+fn unknown_lists(doc: &toml::Value) -> Option<String> {
+    let section = TomlSection::Settings;
+    // The file's own list. One that can't be read is told as such.
+    let lists = doc.get(section.table_name())?.get("library_lists")?;
+    let lists = lists.clone().try_into::<NameSet>().ok()?;
+    let unknown: Vec<_> = (lists.unknown::<LibraryList>())
+        .map(|name| format!("{name:?}"))
+        .collect();
+    let names: Vec<_> = LibraryList::ALL.iter().map(|list| list.key()).collect();
+    (!unknown.is_empty()).then(|| {
+        format!(
+            "Ignoring {} in {section} library_lists in config.toml: not the name of a view. \
+             The names are {}",
+            unknown.join(", "),
+            names.join(", ")
+        )
+    })
 }
 
 /// Pure section extraction from an already-parsed document. A value that can't
 /// be read keeps its `current` one ([`section_leniently`]); a SECTION that can't
 /// degrades to `None`. Both warn, and neither poisons anything else.
-/// `[visualizer]` is read whole: a value it can't read fails the section,
-/// which then keeps the visualizer memory holds.
 fn sections_from_value(doc: &toml::Value, current: &CurrentSections) -> TomlSections {
     fn extract<T: serde::de::DeserializeOwned + serde::Serialize>(
         doc: &toml::Value,
@@ -249,6 +359,9 @@ fn sections_from_value(doc: &toml::Value, current: &CurrentSections) -> TomlSect
         }
     }
 
+    if let Some(line) = unknown_lists(doc) {
+        tracing::warn!("{line}");
+    }
     let mut sections = TomlSections::default();
     sections.settings = extract(doc, TomlSection::Settings, &current.settings, &mut sections);
     if let Some(map) = extract(doc, TomlSection::Hotkeys, &current.hotkeys, &mut sections) {
@@ -257,19 +370,16 @@ fn sections_from_value(doc: &toml::Value, current: &CurrentSections) -> TomlSect
         sections.hotkeys_normalized = normalized;
     }
     sections.views = extract(doc, TomlSection::Views, &current.views, &mut sections);
-    if let Some(value) = doc.get(TomlSection::Visualizer.table_name()) {
-        match value.clone().try_into::<VisualizerConfig>() {
-            Ok(mut visualizer) => {
-                visualizer.validate();
-                sections.visualizer = Some(visualizer);
-            }
-            Err(e) => {
-                let section = TomlSection::Visualizer;
-                tracing::warn!("Error deserializing {section} from config.toml: {e}");
-                sections.malformed.push(section);
-            }
-        }
-    }
+    sections.visualizer = extract(
+        doc,
+        TomlSection::Visualizer,
+        &current.visualizer,
+        &mut sections,
+    )
+    .map(|mut visualizer| {
+        visualizer.validate();
+        visualizer
+    });
     sections
 }
 
@@ -566,7 +676,7 @@ impl Patch {
 /// `f32` prints (`0.6`, not `0.6000000238418579`). A float that doesn't
 /// survive the trip through `f32` exactly is an `f64` and stays as it is. A
 /// file's `0.6` then compares equal to memory's and is left as written.
-fn tidy_floats(value: toml::Value) -> toml::Value {
+pub(crate) fn tidy_floats(value: toml::Value) -> toml::Value {
     match value {
         toml::Value::Float(x) => {
             let narrow = x as f32;
@@ -759,6 +869,38 @@ fn write_sections(config_path: &std::path::Path, sections: &[SectionWrite<'_>]) 
     })
 }
 
+/// Give a config.toml without `[settings]` the section as `live` has it, for a
+/// writer of one key: a section holding that key alone would say that every
+/// other one is as it was before new installs got their own look. The same goes
+/// for `[visualizer]`, which would stay out for good once `[settings]` is
+/// there. A file that has `[settings]` is left alone.
+pub fn ensure_settings_section(
+    config_path: &std::path::Path,
+    live: &crate::types::player_settings::LivePlayerSettings,
+) -> Result<()> {
+    let content = match std::fs::read_to_string(config_path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).context("Failed to read config.toml"),
+    };
+    let on_file = parse_config(&content)?;
+    if on_file.get("settings").is_some() {
+        return Ok(());
+    }
+    let settings = TomlSettings::from_player_settings_with_existing(live, None);
+    let verbose = live.verbose_config == crate::types::player_settings::VerboseConfig::On;
+    let mut sections = vec![SectionWrite::settings(&settings, verbose, None)?];
+    if on_file.get("visualizer").is_none() {
+        // The file has no `[visualizer]` — write the section whole even
+        // when every value is at its default, so a fresh install's file
+        // carries the section.
+        let mut visual = SectionWrite::visualizer(&live.visualizer, verbose, None)?;
+        visual.drop_empty = false;
+        sections.push(visual);
+    }
+    write_sections(config_path, &sections)
+}
+
 /// Write the `[settings]` section to config.toml, preserving all other content.
 ///
 /// When `verbose` is false, only non-default keys are written (plus the
@@ -932,7 +1074,7 @@ pub struct AllSections<'a> {
     pub hotkeys: &'a HotkeyConfig,
     pub views: &'a TomlViewPreferences,
     /// `None` leaves `[visualizer]` as the file has it (the startup
-    /// migration, which only exports what redb holds).
+    /// migration of someone's settings, which only exports what redb holds).
     pub visualizer: Option<&'a VisualizerConfig>,
     pub verbose: bool,
     /// The `Clean` mode: the comments inside `[visualizer]` go too (the
@@ -1130,14 +1272,62 @@ mod tests {
                 .is_empty()
         );
 
-        let broken: toml::Value =
-            toml::from_str("views = 5\n\n[visualizer]\nopacity = \"loud\"\n").unwrap();
+        let broken: toml::Value = toml::from_str("views = 5\nvisualizer = \"loud\"\n").unwrap();
         let sections = super::sections_from_value(&broken, &Default::default());
         assert!(sections.visualizer.is_none());
         assert_eq!(
             sections.malformed,
             vec![super::TomlSection::Views, super::TomlSection::Visualizer]
         );
+    }
+
+    /// A name in `library_lists` that is no view's is told once for the whole
+    /// list, with the names there are. A list with none says nothing.
+    #[test]
+    fn a_misspelt_view_in_library_lists_is_told() {
+        use crate::types::{library_lists::LibraryList, name_set::Named};
+        let told = |lists: &str| {
+            let text = format!("[settings]\nlibrary_lists = {lists}\n");
+            super::unknown_lists(&toml::from_str(&text).unwrap())
+        };
+        assert_eq!(told(r#"["albums", "playlist_editor"]"#), None);
+        assert_eq!(told("[]"), None);
+        assert_eq!(
+            told(r#""albums""#),
+            None,
+            "told as a value that can't be read"
+        );
+        assert_eq!(super::unknown_lists(&toml::from_str("").unwrap()), None);
+
+        let line = told(r#"["Albums", "songs", "podcasts"]"#).expect("a line");
+        assert!(line.contains(r#""Albums", "podcasts""#), "{line}");
+        assert!(!line.contains(r#""songs""#), "{line}");
+        for list in LibraryList::ALL {
+            assert!(line.contains(list.key()), "{line}");
+        }
+    }
+
+    /// A launch names every value it left out, in all four sections: the next
+    /// save writes over them.
+    #[test]
+    fn a_launch_names_the_values_it_left_out() {
+        let notice = |text: &str| {
+            let doc: toml::Value = toml::from_str(text).unwrap();
+            super::sections_from_value(&doc, &Default::default()).load_notice()
+        };
+        assert_eq!(notice("[settings]\nstart_view = \"Queue\"\n"), None);
+        let named = notice(
+            "views = 5\n[settings]\nseek_step_secs = \"ten\"\n\
+             [visualizer.bars]\nled_bars = \"many\"\n",
+        )
+        .expect("three to name");
+        for what in [
+            "[views]",
+            "[settings] seek_step_secs",
+            "[visualizer] bars.led_bars",
+        ] {
+            assert!(named.contains(what), "{what}: {named}");
+        }
     }
 
     /// The reproduced bug: one wrongly typed value failed all of `[settings]`,
@@ -1180,6 +1370,35 @@ mod tests {
                 "[hotkeys] switch_to_queue",
                 "[views] albums_ascending"
             ]
+        );
+    }
+
+    /// The same for `[visualizer]`, one table deeper too: read whole, one bad
+    /// value left the defaults in memory at startup, and the next write put
+    /// those over everything else the section held.
+    #[test]
+    fn a_bad_visualizer_value_costs_that_value_only() {
+        let doc: toml::Value = toml::from_str(
+            "[visualizer]\nopacity = 0.5\n\n\
+             [visualizer.bars]\nmax_bars = 24\ntrails = \"long\"\n\n\
+             [visualizer.lines]\nhorizon = true\n\n\
+             [visualizer.scope]\nradius = []\n",
+        )
+        .unwrap();
+        let mut current = super::CurrentSections::default();
+        current.visualizer.bars.trails = 0.3;
+        let sections = super::sections_from_value(&doc, &current);
+
+        let read = sections.visualizer.as_ref().expect("[visualizer]");
+        assert_eq!(read.opacity, 0.5);
+        assert_eq!(read.bars.max_bars, 24);
+        assert!(read.lines.horizon);
+        assert_eq!(read.bars.trails, 0.3, "keeps the current value");
+        assert_eq!(read.scope, current.visualizer.scope);
+        assert!(sections.malformed.is_empty());
+        assert_eq!(
+            sections.problems(),
+            vec!["[visualizer] bars.trails", "[visualizer] scope.radius",]
         );
     }
 
@@ -1971,6 +2190,42 @@ volume_normalization = true
             assert!(!text.contains("nav_harbour_at_start"), "{text}");
         }
 
+        /// A one-key write into a file without `[settings]` starts from what is
+        /// on screen, so the next launch looks the same; a section that is
+        /// there stays as written.
+        #[test]
+        fn a_section_made_for_one_key_holds_the_look_on_screen() {
+            let _guard = crate::utils::paths::INTERNAL_WRITE_TEST_LOCK.lock();
+            let dir = tempfile::TempDir::new().expect("tempdir");
+            let path = dir.path().join("config.toml");
+            let live = crate::services::settings_tables::shipped_live_settings();
+
+            std::fs::write(&path, "theme = \"svalbard\"\n").expect("seed");
+            super::super::ensure_settings_section(&path, &live).expect("write");
+            let text = std::fs::read_to_string(&path).expect("read");
+            assert!(text.starts_with("theme = \"svalbard\"\n"), "{text}");
+            let doc: toml::Table = toml::from_str(&text).expect("parse");
+            let read: TomlSettings = doc["settings"].clone().try_into().expect("settings");
+            assert_eq!(read.pane_layout, live.pane_layout);
+            assert_eq!(read.rounded_mode, live.rounded_mode);
+            let bars: crate::types::visualizer_config::VisualizerConfig =
+                doc["visualizer"].clone().try_into().expect("bars");
+            assert_eq!(bars, live.visualizer);
+
+            // A `[visualizer]` of theirs is not written over.
+            let theirs = "[visualizer]\nopacity = 0.4\n";
+            std::fs::write(&path, theirs).expect("seed");
+            super::super::ensure_settings_section(&path, &live).expect("write");
+            let text = std::fs::read_to_string(&path).expect("read");
+            let doc: toml::Table = toml::from_str(&text).expect("parse");
+            assert_eq!(doc["visualizer"].as_table().map(toml::Table::len), Some(1));
+
+            let theirs = "[settings]\nseek_step_secs = 12\n";
+            std::fs::write(&path, theirs).expect("seed");
+            super::super::ensure_settings_section(&path, &live).expect("write");
+            assert_eq!(std::fs::read_to_string(&path).expect("read"), theirs);
+        }
+
         /// Every save stamps the file with the format it follows, and never
         /// lowers a newer file's stamp.
         #[test]
@@ -1982,8 +2237,9 @@ volume_normalization = true
             let write = SectionWrite::settings(&moved_layout(), false, None).expect("section");
             write_sections(&path, std::slice::from_ref(&write)).expect("write");
             let text = std::fs::read_to_string(&path).expect("read");
+            let format = crate::services::config_format::CONFIG_FORMAT;
             assert!(
-                text.starts_with("theme = \"svalbard\"\nconfig_format = 1\n"),
+                text.starts_with(&format!("theme = \"svalbard\"\nconfig_format = {format}\n")),
                 "{text}"
             );
 

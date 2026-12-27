@@ -18,6 +18,12 @@ use crate::{
 };
 
 impl Nokkvi {
+    /// Whether the user is in the middle of a playlist edit or of dragging
+    /// rows to another pane, which a reload would pull the rows from under.
+    pub(super) fn is_mid_gesture(&self) -> bool {
+        self.playlist_editor.is_some() || self.cross_pane_drag.active.is_some()
+    }
+
     pub(crate) fn handle_library_changed(&mut self, change: LibraryChange) -> Task<Message> {
         // No session, nothing to refresh or announce. The SSE stream is torn
         // down at logout, but a star, rating or scrobble confirmed after it
@@ -35,7 +41,7 @@ impl Nokkvi {
         // that survive, so the next post-gesture SSE event (or the manual
         // Refresh button) reconciles the library. Placed before the toast
         // below so no misleading "Library refreshed" message fires either.
-        if self.playlist_editor.is_some() || self.cross_pane_drag.active.is_some() {
+        if self.is_mid_gesture() {
             tracing::debug!(
                 " [SSE] LibraryChanged received during active edit/drag; skipping reload"
             );
@@ -119,9 +125,10 @@ impl Nokkvi {
             tasks.push(self.reload_playlists_in_background());
         }
 
-        // 5. Genres: single-shot reload, same shape as playlists.
+        // 5. Genres: single-shot reload, same shape as playlists. The slots
+        //    go back to the top; a list stays on its rows.
         if affects_genres && !self.library.genres.is_empty() {
-            tasks.push(self.handle_load_genres());
+            tasks.push(self.reload_genres_in_background());
         }
 
         // 6. Library list refresh on a full scan and on Navidrome's `library`

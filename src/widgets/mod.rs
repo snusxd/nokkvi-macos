@@ -16,6 +16,7 @@ pub(crate) mod cover_card;
 pub(crate) mod cover_edge_fill;
 pub(crate) mod drag_column;
 pub(crate) mod drag_strip;
+pub(crate) mod dropdown;
 pub(crate) mod eq_autoeq;
 pub(crate) mod eq_curve;
 pub(crate) mod eq_parametric;
@@ -51,6 +52,7 @@ pub(crate) mod player_bar;
 pub(crate) mod player_modes_menu;
 pub(crate) mod pointer_gate;
 pub(crate) mod press_first;
+pub(crate) mod press_shield;
 pub(crate) mod scaled;
 pub(crate) mod scroll_indicator;
 pub(crate) mod scroll_into_view;
@@ -84,6 +86,7 @@ pub(crate) mod visualizer;
 // UI widgets (from old ui/)
 pub(crate) mod about_modal;
 pub(crate) mod account_picker;
+pub(crate) mod app_logo;
 pub(crate) mod checkbox_dropdown;
 pub(crate) mod checkbox_glyph;
 pub(crate) mod context_menu;
@@ -91,6 +94,8 @@ pub(crate) mod default_playlist_picker;
 pub(crate) mod eq_modal;
 pub(crate) mod hamburger_menu;
 pub(crate) mod info_modal;
+pub(crate) mod list_layout;
+pub(crate) mod list_view;
 pub(crate) mod progress_bar;
 pub(crate) mod slot_list_view;
 pub(crate) mod text_input_dialog;
@@ -243,7 +248,9 @@ pub(crate) fn format_count_with_commas(n: u32) -> String {
 
 /// Build the centered empty-state message element that occupies the slot-list
 /// slot area. Shared by the plain and hover-capable empty-state helpers.
-fn base_slot_list_empty_content<'a, M: 'a>(message: &'a str) -> iced::Element<'a, M> {
+fn base_slot_list_empty_content<'a, M: 'a>(
+    message: impl iced::widget::text::IntoFragment<'a>,
+) -> iced::Element<'a, M> {
     use iced::{
         Alignment, Length,
         widget::{container, text},
@@ -270,7 +277,7 @@ fn base_slot_list_empty_content<'a, M: 'a>(message: &'a str) -> iced::Element<'a
 /// Use this instead of empty_state_message for views that use base_slot_list_layout.
 pub(crate) fn base_slot_list_empty_state<'a, M: 'a>(
     header: iced::Element<'a, M>,
-    message: &'a str,
+    message: impl iced::widget::text::IntoFragment<'a>,
     layout_config: &crate::widgets::base_slot_list_layout::BaseSlotListLayoutConfig,
 ) -> iced::Element<'a, M> {
     use crate::widgets::base_slot_list_layout::{

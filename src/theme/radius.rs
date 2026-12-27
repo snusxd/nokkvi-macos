@@ -70,6 +70,28 @@ pub(crate) fn set_rounded_mode(mode: RoundedMode) {
     debug!(" Rounded mode changed: rounded_mode={}", mode);
 }
 
+/// Sets the rounded mode for one test and puts the old one back on drop, so
+/// a failing assert leaves it as it was. Hold `THEME_MODE_LOCK` for as long
+/// as this lives.
+#[cfg(test)]
+pub(crate) struct RoundedModeGuard(RoundedMode);
+
+#[cfg(test)]
+impl RoundedModeGuard {
+    pub(crate) fn set(mode: RoundedMode) -> Self {
+        let saved = rounded_mode();
+        set_rounded_mode(mode);
+        Self(saved)
+    }
+}
+
+#[cfg(test)]
+impl Drop for RoundedModeGuard {
+    fn drop(&mut self) {
+        set_rounded_mode(self.0);
+    }
+}
+
 /// Gate a radius value: return `value` when `gate` is set, `0.0` (square) when
 /// not. The single shared body behind every `ui_radius_*` / `ui_border_radius*`
 /// helper — each public helper supplies only its gate predicate
@@ -126,6 +148,12 @@ pub(crate) fn ui_radius_lg() -> iced::border::Radius {
     gated_radius(is_rounded_mode(), R_LG)
 }
 
+/// Player-chrome `lg` radius (round in `On` and `PlayerOnly`).
+#[inline]
+pub(crate) fn ui_radius_lg_player() -> iced::border::Radius {
+    gated_radius(is_rounded_for_player(), R_LG)
+}
+
 /// Scale step `pill` — 999 px in rounded mode, 0 in flat. Use for tabs,
 /// transport buttons, search field, slider handles.
 #[inline]
@@ -144,18 +172,14 @@ pub(crate) fn ui_radius_pill() -> iced::border::Radius {
 // Add the corresponding `_player` variant when a player widget needs the
 // `xs`, `md`, or `lg` step; the goal is for every radius decision inside the
 // bottom playback chrome to route through a `_player` helper, never the
-// global `is_rounded_mode()`-gated set.
+// global `is_rounded_mode()`-gated set. The Now Playing card is the one split:
+// its controls take these, the card and its small cover its own Card Corners
+// setting (the global set by default).
 
 /// Player-chrome variant of [`ui_radius_sm`].
 #[inline]
 pub(crate) fn ui_radius_sm_player() -> iced::border::Radius {
     gated_radius(is_rounded_for_player(), R_SM)
-}
-
-/// Player-chrome variant of [`ui_radius_lg`] (the Now Playing card).
-#[inline]
-pub(crate) fn ui_radius_lg_player() -> iced::border::Radius {
-    gated_radius(is_rounded_for_player(), R_LG)
 }
 
 /// Player-chrome variant of [`ui_radius_pill`].
@@ -179,11 +203,19 @@ pub(crate) fn nav_bar_height() -> f32 {
     }
 }
 
+/// Height of the top bar in rounded mode, the tallest it has: the pills with
+/// 6 px of padding above and below them.
+pub(crate) const TALLEST_NAV_BAR: f32 = 44.0;
+
 /// Height of the top bar on a strip of its own: 32 px in flat mode, 44 px in
-/// rounded mode (rounded mode adds 6 px padding above and below the pills).
+/// rounded mode.
 #[inline]
 pub(crate) fn nav_strip_height() -> f32 {
-    if is_rounded_mode() { 44.0 } else { 32.0 }
+    if is_rounded_mode() {
+        TALLEST_NAV_BAR
+    } else {
+        32.0
+    }
 }
 
 /// Height of the line the top bar shares with a list's toolbar, its hairline
@@ -191,7 +223,11 @@ pub(crate) fn nav_strip_height() -> f32 {
 /// need in rounded mode.
 #[inline]
 pub(crate) fn nav_line_height() -> f32 {
-    if is_rounded_mode() { 44.0 } else { 38.0 }
+    if is_rounded_mode() {
+        TALLEST_NAV_BAR
+    } else {
+        38.0
+    }
 }
 
 /// Fixed height of the 24 px status strip rendered below the player bar.

@@ -159,7 +159,7 @@ fn sidebar_motion_preserves_search_query() {
 }
 
 #[test]
-fn search_only_shows_entries_from_active_category() {
+fn search_shows_entries_from_all_categories() {
     let mut page = crate::views::SettingsPage::new();
     let data = make_settings_view_data();
 
@@ -168,14 +168,14 @@ fn search_only_shows_entries_from_active_category() {
     let headers = header_labels(&page.cached_entries);
     let keys = extract_keys(&page.cached_entries);
     assert!(
-        !headers.contains(&"Theater"),
-        "General search must not surface Interface's Theater header, got headers: {headers:?}",
+        headers.contains(&"Theater"),
+        "Cross-tab search must surface Interface's Theater header, got headers: {headers:?}",
     );
     assert!(
-        keys.iter().all(|key| !key.contains("theater")
-            && !key.starts_with("interface.")
-            && !key.starts_with("theater.")),
-        "General search must not surface Interface's Theater rows, got keys: {keys:?}",
+        keys.iter().any(|key| key.contains("theater")
+            || key.starts_with("interface.")
+            || key.starts_with("theater.")),
+        "Cross-tab search must surface Interface's Theater rows, got keys: {keys:?}",
     );
 
     let _ = page.update(
@@ -185,13 +185,13 @@ fn search_only_shows_entries_from_active_category() {
 
     let keys = extract_keys(&page.cached_entries);
     assert!(
-        keys.iter().all(|key| !key.contains("crossfade")),
-        "General search must not surface Playback's crossfade rows, got keys: {keys:?}",
+        keys.iter().any(|key| key.contains("crossfade")),
+        "Cross-tab search must surface Playback's crossfade rows, got keys: {keys:?}",
     );
 }
 
 #[test]
-fn switching_category_during_search_refilters_for_new_category() {
+fn switching_category_during_search_keeps_cross_tab_results() {
     let mut page = crate::views::SettingsPage::new();
     let data = make_settings_view_data();
     let _ = page.update(SettingsMessage::SearchChanged("theater".to_string()), &data);
@@ -203,15 +203,15 @@ fn switching_category_during_search_refilters_for_new_category() {
     let keys = extract_keys(&page.cached_entries);
     assert!(
         headers.contains(&"Theater"),
-        "Interface search must keep its Theater section, got headers: {headers:?}",
+        "Cross-tab search must keep Interface's Theater section, got headers: {headers:?}",
     );
     assert!(
         keys.contains(&"general.theater_cover_fit"),
-        "Interface search must include its Theater rows, got keys: {keys:?}",
+        "Cross-tab search must include Interface's Theater rows, got keys: {keys:?}",
     );
     assert!(
-        keys.iter().all(|key| !key.starts_with("hotkey.")),
-        "Interface search must not include Hotkeys rows, got keys: {keys:?}",
+        keys.iter().any(|key| key.starts_with("hotkey.")),
+        "Cross-tab search may include Hotkeys rows, got keys: {keys:?}",
     );
 
     let _ = page.update(SettingsMessage::SidebarClickItem(3), &data);
@@ -221,28 +221,20 @@ fn switching_category_during_search_refilters_for_new_category() {
     let keys = extract_keys(&page.cached_entries);
     assert!(
         keys.contains(&"hotkey.toggle_theater"),
-        "Hotkeys search must include the Theater Mode binding, got keys: {keys:?}",
+        "Cross-tab search must include the Theater Mode binding, got keys: {keys:?}",
     );
     assert!(
-        !headers.contains(&"Theater"),
-        "Hotkeys search must not include Interface's Theater header, got headers: {headers:?}",
+        headers.contains(&"Theater"),
+        "Cross-tab search may include Interface's Theater header, got headers: {headers:?}",
     );
 
     let _ = page.update(SettingsMessage::SidebarClickItem(2), &data);
     assert_eq!(page.active_category, SettingsTab::Playback);
     assert_eq!(page.search_query, "theater");
     let headers = header_labels(&page.cached_entries);
-    let keys = extract_keys(&page.cached_entries);
     assert!(
-        !headers.contains(&"Theater") && headers.iter().all(|header| *header != "Views"),
-        "Playback search must not include Interface or Hotkeys sections, got headers: {headers:?}",
-    );
-    assert!(
-        keys.iter().all(|key| !key.starts_with("hotkey.")
-            && !key.starts_with("general.theater")
-            && *key != "general.artwork_cover"
-            && *key != "general.cover_extend_edges"),
-        "Playback search must not include Interface or Hotkeys rows, got keys: {keys:?}",
+        headers.contains(&"Theater"),
+        "Cross-tab search must keep Theater across category switches, got headers: {headers:?}",
     );
 }
 
@@ -257,19 +249,15 @@ fn clearing_search_restores_active_category_entries() {
     let full_keys = extract_keys(&full_interface);
 
     let _ = page.update(SettingsMessage::SearchChanged("theater".to_string()), &data);
-    let filtered_headers = header_labels(&page.cached_entries);
     let filtered_keys = extract_keys(&page.cached_entries);
     assert!(
-        filtered_headers.len() < full_headers.len() && filtered_keys.len() < full_keys.len(),
-        "search must narrow Interface before clearing: filtered {} sections / {} items vs full {} / {}",
-        filtered_headers.len(),
-        filtered_keys.len(),
-        full_headers.len(),
-        full_keys.len(),
+        filtered_keys.iter().any(|key| key.contains("theater")),
+        "cross-tab search must surface theater rows, got keys: {filtered_keys:?}",
     );
     assert!(
-        filtered_keys.iter().all(|key| !key.starts_with("hotkey.")),
-        "Interface search must not include Hotkeys rows, got keys: {filtered_keys:?}",
+        !filtered_keys.is_empty(),
+        "search must return some results, got {} items",
+        filtered_keys.len(),
     );
 
     let _ = page.update(SettingsMessage::SearchChanged(String::new()), &data);

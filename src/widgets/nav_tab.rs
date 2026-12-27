@@ -16,7 +16,7 @@ use iced::{
         widget::{Operation, Tree},
     },
     border::Radius,
-    widget::{Container, container},
+    widget::{Container, container, tooltip},
 };
 
 use crate::theme;
@@ -146,6 +146,24 @@ impl TabPlace {
         }
     }
 
+    /// The side of a cell its tooltip hangs on: over the content, clear of the
+    /// cells beside it.
+    pub(crate) const fn tip(self) -> tooltip::Position {
+        match self {
+            Self::TopBar { at_bottom: true } => tooltip::Position::Top,
+            Self::TopBar { at_bottom: false } | Self::PaneRow | Self::PaneTabs => {
+                tooltip::Position::Bottom
+            }
+            Self::Sidebar {
+                content_on_left: true,
+            } => tooltip::Position::Left,
+            Self::Sidebar {
+                content_on_left: false,
+            }
+            | Self::PaneList => tooltip::Position::Right,
+        }
+    }
+
     /// The edge the line is on: the one facing the content. A list has its
     /// content on no side in particular, and reads from its left edge.
     pub(crate) const fn edge(self) -> TabEdge {
@@ -178,8 +196,16 @@ pub(crate) fn tab_face<'a, W>(
     place: TabPlace,
     mark: f32,
 ) -> TabFace<'a, W> {
-    let look = tab_look(state);
-    let radius = place.radius();
+    face(cell, tab_look(state), place.edge(), place.radius(), mark)
+}
+
+fn face<'a, W>(
+    cell: Container<'a, W>,
+    look: TabLook,
+    edge: TabEdge,
+    radius: Radius,
+    mark: f32,
+) -> TabFace<'a, W> {
     TabFace {
         cell: cell.style(move |_theme| container::Style {
             background: Some(look.fill.into()),
@@ -190,11 +216,53 @@ pub(crate) fn tab_face<'a, W>(
             },
             ..Default::default()
         }),
-        edge: place.edge(),
+        edge,
         radius: radius.top_left,
         mark,
         line: look.line,
     }
+}
+
+/// How a row of the view button's menu is drawn (One Strip's Single View
+/// Button): the current view's row is raised from the menu with the accent
+/// line, as the current item of a navigation drawn as a list is, and the view
+/// the keys act on in another pane has the quieter line alone. Every other row
+/// is a menu's plain row.
+pub(crate) fn menu_row_look(state: TabState) -> TabLook {
+    let quiet = theme::quiet_menu_row();
+    let plain = TabLook {
+        fill: Color::TRANSPARENT,
+        ink: theme::fg0(),
+        line: None,
+    };
+    match state {
+        TabState::Current | TabState::Highlighted { .. } => TabLook {
+            fill: quiet.fill,
+            ink: quiet.ink,
+            line: Some(quiet.line),
+        },
+        TabState::KeysElsewhere => TabLook {
+            line: Some(quiet.idle_ink),
+            ..plain
+        },
+        TabState::Idle | TabState::Open => plain,
+    }
+}
+
+/// A menu row's face, [`menu_row_look`]'s ground and line under `cell`: the
+/// line is on the row's left edge, `mark` long in a rounded row.
+pub(crate) fn menu_row_face<'a, W>(
+    cell: Container<'a, W>,
+    state: TabState,
+    mark: f32,
+) -> TabFace<'a, W> {
+    face(
+        cell,
+        menu_row_look(state),
+        TabPlace::PaneList.edge(),
+        theme::ui_radius_xs(),
+        mark,
+    )
 }
 
 /// See [`tab_face`].
@@ -505,5 +573,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The view the keys act on carries a line in the menu, the quiet tab's
+    /// other mark: its row is no plain one, and not the current one either.
+    #[test]
+    fn the_view_with_the_keys_is_marked_in_the_menu() {
+        let _guard = crate::theme::THEME_MODE_LOCK.lock();
+        let line = |state| menu_row_look(state).line;
+        assert_eq!(line(TabState::Idle), None);
+        assert!(line(TabState::KeysElsewhere).is_some());
+        assert_ne!(line(TabState::KeysElsewhere), line(TabState::Current));
     }
 }

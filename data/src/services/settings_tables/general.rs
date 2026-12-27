@@ -176,7 +176,7 @@ define_settings! {
                 label: "Library Page Size",
                 category: "Application",
                 subtitle: Some(
-                    "Items fetched per API request · larger = fewer loads, more memory",
+                    "Rows loaded at a time in Albums, Artists and Songs · larger = fewer loads, more memory",
                 ),
                 options: LibraryPageSize::LABELS,
                 read_field: |d| d.library_page_size.as_ref(),
@@ -427,13 +427,24 @@ define_settings! {
                 category: "Application",
                 subtitle: Some(
                     "How config.toml is written · On: every setting incl. defaults · \
-                     Off: only changed settings, with comments · \
-                     Clean: only changed settings, no comments",
+                     Off: your changes and the look a new install starts with, \
+                     with comments · Clean: the same, no comments",
                 ),
                 // A verbosity gradient, not default-first: see the enum.
                 options: VerboseConfig::LABELS,
                 read_field: |d| d.verbose_config.as_ref(),
             },
+        },
+    ],
+    copy_only_const: TAB_GENERAL_COPY_ONLY_KEYS,
+    copy_only: [
+        // `queue_layout` persists from the queue layout toggle (PlayerBar /
+        // queue toolbar) — no General-tab row.
+        QueueLayout {
+            key: "general.queue_layout",
+            toml_apply: |ts, p| p.queue_layout = ts.queue_layout,
+            read: |src, out| out.queue_layout = src.queue_layout,
+            write: |ps, ts| ts.queue_layout = ps.queue_layout,
         },
     ]
 }

@@ -397,7 +397,7 @@ define_hotkey_actions! {
 
         // --- Slot list navigation (category: "Navigation") ---
         SlotListUp {
-            display: "Slot List Up",
+            display: "List Up",
             description: "Navigate up in the slot list",
             category: "Navigation",
             toml_key: "slot_list_up",
@@ -405,7 +405,7 @@ define_hotkey_actions! {
             default: KeyCombo::key(KeyCode::Backspace),
         },
         SlotListDown {
-            display: "Slot List Down",
+            display: "List Down",
             description: "Navigate down in the slot list",
             category: "Navigation",
             toml_key: "slot_list_down",

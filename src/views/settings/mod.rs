@@ -18,9 +18,13 @@ use nokkvi_data::types::{
     theme_file::ThemeFile,
 };
 
-use crate::{visualizer_config::VisualizerConfig, widgets::SlotListView};
+use crate::{
+    visualizer_config::VisualizerConfig,
+    widgets::{SlotListView, settings_slider::SliderDrag},
+};
 
 mod entries;
+mod held_slider;
 pub(crate) mod items;
 mod items_general;
 mod items_hotkeys;
@@ -28,17 +32,21 @@ mod items_interface;
 mod items_playback;
 mod items_theme;
 mod items_visualizer;
+mod number_box;
 pub(crate) mod presets;
-mod rendering;
+pub(crate) mod rendering;
 #[cfg(test)]
-mod search_coverage_tests;
+pub(crate) mod search_coverage_tests;
 pub(crate) mod sentinel;
 mod sub_lists;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod view;
+mod words;
 
+pub(crate) use held_slider::HeldSlider;
 use items::{ActivateKind, SettingValue, SettingsEntry};
+pub(crate) use number_box::{NumberBox, NumberKey};
 // Only named by the theme-picker handler tests; the render path reads
 // `ThemeRow::preview` fields without naming the type.
 #[cfg(test)]
@@ -46,6 +54,8 @@ pub(crate) use sub_lists::ThemePreviewColors;
 pub(crate) use sub_lists::{
     FontRow, FontSubListState, SubListState, ThemePickerTarget, ThemeRow, ThemeSubListState,
 };
+#[cfg(test)]
+pub(crate) use view::chip_text_size;
 
 /// The Interface and Playback tabs' rows as the Settings view builds them,
 /// for a surface outside Settings that lists a setting under the row's own
@@ -111,7 +121,8 @@ pub(super) fn normalize_hex(hex: &str) -> Option<String> {
 /// row also happens to be tagged as a theme-file key (the tag is dead in
 /// that case; see `items_theme.rs`). Non-`general.` keys route to
 /// `WriteConfig` with a `ConfigKey::theme_scalar` when `is_theme` is set, and
-/// `ConfigKey::app_scalar` otherwise.
+/// `ConfigKey::app_scalar` otherwise, which only a visualizer row should
+/// reach: any other key is logged, since nothing reads it back.
 ///
 /// `description` is only carried on the `WriteConfig` variant — the
 /// `WriteGeneralSetting` arm does not surface a TOML comment because the
@@ -128,201 +139,16 @@ pub(crate) fn route_write(
     let config_key = if is_theme {
         crate::config_writer::ConfigKey::theme_scalar(key)
     } else {
+        // Of the rows, only the visualizer's live in config.toml by their key.
+        if !key.starts_with("visualizer.") {
+            tracing::warn!(" [SETTINGS] {key} is no known setting, nothing reads what it writes");
+        }
         crate::config_writer::ConfigKey::app_scalar(key)
     };
     SettingsAction::WriteConfig {
         key: config_key,
         value,
         description,
-    }
-}
-
-#[cfg(test)]
-mod route_write_tests {
-    use super::{SettingsAction, items::SettingValue, route_write};
-    use crate::config_writer::ConfigKey;
-
-    fn assert_write_general(action: &SettingsAction, expect_key: &str) {
-        match action {
-            SettingsAction::WriteGeneralSetting { key, .. } => {
-                assert_eq!(key, expect_key, "WriteGeneralSetting key mismatch");
-            }
-            other => panic!("expected WriteGeneralSetting, got {other:?}"),
-        }
-    }
-
-    fn assert_write_theme(action: &SettingsAction, expect_key: &str) {
-        match action {
-            SettingsAction::WriteConfig { key, .. } => {
-                assert!(
-                    matches!(key, ConfigKey::Theme(_)),
-                    "expected ConfigKey::Theme, got {key:?}"
-                );
-                assert!(key.is_theme(), "ConfigKey::is_theme() should be true");
-                assert_eq!(key.as_str(), expect_key, "theme key path mismatch");
-            }
-            other => panic!("expected WriteConfig, got {other:?}"),
-        }
-    }
-
-    fn assert_write_app(action: &SettingsAction, expect_key: &str) {
-        match action {
-            SettingsAction::WriteConfig { key, .. } => {
-                assert!(
-                    matches!(key, ConfigKey::AppScalar(_)),
-                    "expected ConfigKey::AppScalar, got {key:?}"
-                );
-                assert!(!key.is_theme(), "ConfigKey::is_theme() should be false");
-                assert_eq!(key.as_str(), expect_key, "app key path mismatch");
-            }
-            other => panic!("expected WriteConfig, got {other:?}"),
-        }
-    }
-
-    // ── general.* short-circuit ─────────────────────────────────────────
-
-    #[test]
-    fn general_prefix_with_theme_flag_routes_to_general() {
-        // Row tagged is_theme_key=true but keyed general.* (light_mode) — the
-        // `with_theme_key()` tag is dead because `general.` wins.
-        let action = route_write(
-            "general.light_mode".to_string(),
-            true,
-            SettingValue::Bool(true),
-            None,
-        );
-        assert_write_general(&action, "general.light_mode");
-    }
-
-    #[test]
-    fn general_prefix_no_theme_flag_routes_to_general() {
-        let action = route_write(
-            "general.rounded_mode".to_string(),
-            false,
-            SettingValue::Bool(true),
-            None,
-        );
-        assert_write_general(&action, "general.rounded_mode");
-    }
-
-    #[test]
-    fn general_prefix_opacity_gradient_routes_to_general() {
-        let action = route_write(
-            "general.opacity_gradient".to_string(),
-            false,
-            SettingValue::Bool(true),
-            None,
-        );
-        assert_write_general(&action, "general.opacity_gradient");
-    }
-
-    #[test]
-    fn general_prefix_toggleset_routes_to_general() {
-        let action = route_write(
-            "general.queue.show_album".to_string(),
-            false,
-            SettingValue::ToggleSet(vec![]),
-            None,
-        );
-        assert_write_general(&action, "general.queue.show_album");
-    }
-
-    // ── theme scalar (is_theme=true, non-general) ───────────────────────
-
-    #[test]
-    fn dark_theme_hexcolor_routes_to_theme_scalar() {
-        let action = route_write(
-            "dark.background.hard".to_string(),
-            true,
-            SettingValue::HexColor("#000000".to_string()),
-            None,
-        );
-        assert_write_theme(&action, "dark.background.hard");
-    }
-
-    #[test]
-    fn light_theme_hexcolor_routes_to_theme_scalar() {
-        let action = route_write(
-            "light.background.hard".to_string(),
-            true,
-            SettingValue::HexColor("#ffffff".to_string()),
-            None,
-        );
-        assert_write_theme(&action, "light.background.hard");
-    }
-
-    // ── app scalar (is_theme=false, non-general) ────────────────────────
-
-    #[test]
-    fn settings_visualizer_bool_routes_to_app_scalar() {
-        let action = route_write(
-            "settings.visualizer.bars".to_string(),
-            false,
-            SettingValue::Bool(true),
-            None,
-        );
-        assert_write_app(&action, "settings.visualizer.bars");
-    }
-
-    #[test]
-    fn settings_queue_enum_routes_to_app_scalar() {
-        let action = route_write(
-            "settings.queue.sort_mode".to_string(),
-            false,
-            SettingValue::Enum {
-                val: "Title".to_string(),
-                options: vec!["Title", "Artist"],
-            },
-            None,
-        );
-        assert_write_app(&action, "settings.queue.sort_mode");
-    }
-
-    // ── HexInputSubmit-style forward protection ─────────────────────────
-
-    #[test]
-    fn hex_input_submit_general_with_theme_flag_short_circuits() {
-        // Forward-protective assertion: today no `general.*` key has a
-        // HexColor row, but if one is ever added, HexInputSubmit must route
-        // through WriteGeneralSetting (not WriteConfig).
-        let action = route_write(
-            "general.foo".to_string(),
-            true,
-            SettingValue::HexColor("#abcdef".to_string()),
-            None,
-        );
-        assert_write_general(&action, "general.foo");
-    }
-
-    // ── description plumbing ────────────────────────────────────────────
-
-    #[test]
-    fn description_is_attached_to_write_config_only() {
-        let action = route_write(
-            "settings.visualizer.bars".to_string(),
-            false,
-            SettingValue::Bool(true),
-            Some("desc".to_string()),
-        );
-        match action {
-            SettingsAction::WriteConfig { description, .. } => {
-                assert_eq!(description.as_deref(), Some("desc"));
-            }
-            other => panic!("expected WriteConfig, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn description_is_ignored_for_general_writes() {
-        let action = route_write(
-            "general.light_mode".to_string(),
-            true,
-            SettingValue::Bool(true),
-            Some("desc".to_string()),
-        );
-        // WriteGeneralSetting carries no description field; confirm the
-        // variant choice ignores it without erroring.
-        assert_write_general(&action, "general.light_mode");
     }
 }
 
@@ -451,14 +277,23 @@ pub enum SettingsMessage {
     SearchChanged(String),
     /// Toggle search overlay on/off (triggered by `/` key)
     ToggleSearch,
-    /// Directly set a value by string (from clickable badges: bool On/Off, enum options)
-    EditSetValue(String),
-    /// Drag the centered Float/Int value to a fraction in `[0.0, 1.0]`.
-    /// Emitted by the draggable settings slider; the handler quantizes to
-    /// the item's `step` and clamps to `[min, max]`.
-    EditSetFraction(f32),
-    /// Toggle a single badge in a ToggleSet (key = the setting_key of the toggled badge)
-    ToggleSetToggle(String),
+    /// A chip clicked, On / Off or an enum's option, on the focused row or
+    /// another: focus the row and set its value to the chip's, in one click.
+    EditSetValue(usize, String),
+    /// What the pointer does on the focused number's slider
+    /// (`SettingsPage::drag_slider`).
+    SliderDrag(SliderDrag),
+    /// A number's box clicked, on the focused row or another: focus the row and
+    /// open its box, in one click.
+    NumberBoxClicked(usize),
+    /// A key typed into the open number box
+    NumberBoxKey(NumberKey),
+    /// Save the number typed so far (sent ahead of a message that leaves it,
+    /// `SettingsPage::saves_number_first`)
+    NumberBoxSave,
+    /// A badge of a ToggleSet clicked, on the focused row or another: focus the
+    /// row and flip the badge (named by its setting key), in one click.
+    ToggleSetToggle(usize, String),
     /// Move sidebar focus to the next category (Shift+Tab default)
     SidebarDown,
     /// Move sidebar focus to the previous category (Shift+Backspace default)
@@ -597,6 +432,10 @@ pub(crate) enum SettingsAction {
 /// at this level. `build_settings_view_data` constructs each sub-struct
 /// directly; `entries.rs::build_tab_entries` hands the matching sub-struct
 /// straight to `items::build_*_items`.
+///
+/// [`GeneralSettingsData`]: nokkvi_data::types::settings_data::GeneralSettingsData
+/// [`InterfaceSettingsData`]: nokkvi_data::types::settings_data::InterfaceSettingsData
+/// [`PlaybackSettingsData`]: nokkvi_data::types::settings_data::PlaybackSettingsData
 pub(crate) struct SettingsViewData {
     pub general: nokkvi_data::types::settings_data::GeneralSettingsData,
     pub interface: nokkvi_data::types::settings_data::InterfaceSettingsData,
@@ -620,11 +459,6 @@ pub(crate) struct SettingsViewData {
 // ============================================================================
 // Settings Page
 // ============================================================================
-
-/// Base chrome height for settings: nav_bar(30) + player_bar(56) + content_top_padding(10) = 96.
-/// Settings has no view header — the sidebar replaces it.
-/// Sub-lists add BREADCRUMB_HEIGHT and/or FONT_SEARCH_BAR_HEIGHT on top.
-pub(super) const SETTINGS_CHROME_HEIGHT: f32 = 96.0;
 
 /// Height of the breadcrumb bar (Fixed(28.0) in breadcrumb_header)
 pub(super) const BREADCRUMB_HEIGHT: f32 = 38.0;
@@ -680,6 +514,19 @@ pub struct SettingsPage {
     pub(crate) conflict_label: Option<(String, Instant)>,
     /// Hex input buffer for inline color editing in the main slot list
     pub(crate) hex_input: String,
+    /// The box a number is typed into; read it through `open_number_box`
+    pub(crate) number_box: Option<NumberBox>,
+    /// The press now on its way to the root was on a number's box or on the
+    /// slider beside it ([`Self::note_press`]).
+    number_box_pressed: bool,
+    /// The left button went down outside the open box, which closes when it
+    /// comes up, unless the click was a step of its own row's arrows.
+    pub(crate) number_box_leaving: bool,
+    /// The slider the pointer holds; read it through `held_slider`
+    held_slider: Option<HeldSlider>,
+    /// How long the window holds presses back since the slider applied a value
+    /// it had only shown: the second click of a double click
+    pub(crate) presses_held_until: Option<Instant>,
     /// Search/filter query for the main settings slot list
     pub(crate) search_query: String,
     /// Whether the search overlay is active (replaces breadcrumb with search input)
@@ -713,6 +560,11 @@ impl SettingsPage {
             capturing_hotkey: None,
             conflict_label: None,
             hex_input: String::new(),
+            number_box: None,
+            number_box_pressed: false,
+            number_box_leaving: false,
+            held_slider: None,
+            presses_held_until: None,
             search_query: String::new(),
             search_active: false,
             cached_system_fonts: None,
@@ -727,6 +579,11 @@ impl SettingsPage {
     /// sidebar, so the moving highlight shows which pane the arrows steer.
     pub(crate) fn focused_detail_row(&self) -> Option<usize> {
         (self.focus == SettingsFocus::Detail).then_some(self.slot_list.viewport_offset)
+    }
+
+    /// Whether a picker or the gradient editor is open in place of the rows.
+    fn sub_list_open(&self) -> bool {
+        self.sub_list.is_some() || self.font_sub_list.is_some() || self.theme_sub_list.is_some()
     }
 
     /// Restore parent slot list position after exiting a sub-list.
@@ -953,9 +810,12 @@ impl SettingsPage {
                 // keyboard to the rows, then goes on to them.
                 SettingsMessage::SlotListSetOffset(..)
                 | SettingsMessage::SlotListClickItem(_)
-                | SettingsMessage::EditSetValue(_)
-                | SettingsMessage::EditSetFraction(_)
-                | SettingsMessage::ToggleSetToggle(_)
+                | SettingsMessage::EditSetValue(..)
+                | SettingsMessage::SliderDrag(SliderDrag::Pressed(_))
+                | SettingsMessage::NumberBoxClicked(_)
+                | SettingsMessage::NumberBoxKey(_)
+                | SettingsMessage::NumberBoxSave
+                | SettingsMessage::ToggleSetToggle(..)
                 | SettingsMessage::HexInputChanged(_)
                 | SettingsMessage::HexInputSubmit
                 | SettingsMessage::SearchChanged(_)
@@ -966,8 +826,12 @@ impl SettingsPage {
                 // Escape leaves Settings from here (its chain below), Shift+Tab
                 // steps the sidebar from either pane, and `/` only focuses the
                 // search box. The capture key and the pill returned above, and
-                // the sub-list search runs only with a picker open.
-                SettingsMessage::Escape
+                // the sub-list search runs only with a picker open. The rest of
+                // a drag whose row the keyboard left is over.
+                SettingsMessage::SliderDrag(
+                    SliderDrag::Moved(_) | SliderDrag::Released | SliderDrag::Lost,
+                )
+                | SettingsMessage::Escape
                 | SettingsMessage::SidebarUp
                 | SettingsMessage::SidebarDown
                 | SettingsMessage::ToggleSearch
@@ -1030,13 +894,43 @@ impl SettingsPage {
                 self.toggle_cursor = None;
                 self.slot_list.set_offset(offset, total);
                 self.snap_to_non_header(true);
+                // A number's row only takes the focus: its box, its arrows and
+                // its slider have clicks of their own.
+                if let Some(index) = self.slot_list.get_effective_center_index(total)
+                    && let Some(SettingsEntry::Item(item)) = self.cached_entries.get(index)
+                    && item.value.is_incrementable()
+                {
+                    self.start_editing(index);
+                    return SettingsAction::None;
+                }
                 // Activate the newly focused item (click = focus + activate, like Enter)
                 self.update(SettingsMessage::EditActivate, data)
             }
+            SettingsMessage::NumberBoxClicked(offset) => {
+                self.number_box_pressed = true;
+                if self.editing_index != Some(offset) || self.open_number_box().is_none() {
+                    self.toggle_cursor = None;
+                    self.slot_list.set_offset(offset, total);
+                    self.enter_number_box();
+                }
+                SettingsAction::None
+            }
+            SettingsMessage::NumberBoxKey(key) => {
+                self.type_in_number_box(key);
+                SettingsAction::None
+            }
+            SettingsMessage::NumberBoxSave => self.save_number_box(),
             SettingsMessage::EditActivate => {
-                // Toggle edit mode off if already editing
+                // Toggle edit mode off if already editing. A number's row that
+                // the arrows or a click began to edit opens its box first, and
+                // the box stays open while Enter has something to save.
                 if self.editing_index.is_some() {
-                    self.editing_index = None;
+                    if self.number_box_unsaved() {
+                        return self.save_number_box();
+                    }
+                    if self.open_number_box().is_some() || !self.enter_number_box() {
+                        self.editing_index = None;
+                    }
                     return SettingsAction::None;
                 }
 
@@ -1118,8 +1012,8 @@ impl SettingsPage {
                                         }
                                         SettingValue::HexColor(hex) => {
                                             // Enter hex input mode for single color editing
-                                            self.editing_index = Some(center_idx);
                                             self.hex_input = hex.clone();
+                                            self.start_editing(center_idx);
                                             return SettingsAction::FocusHexInput;
                                         }
                                         SettingValue::Hotkey(_) => {
@@ -1131,9 +1025,10 @@ impl SettingsPage {
                                                 self.conflict_label = None;
                                             }
                                         }
-                                        v if v.is_editable() => {
-                                            self.editing_index = Some(center_idx);
+                                        v if v.is_incrementable() => {
+                                            self.enter_number_box();
                                         }
+                                        v if v.is_editable() => self.start_editing(center_idx),
                                         // Structural activation intent (font
                                         // picker / text dialog / playlist
                                         // picker). Set by the builder via
@@ -1187,6 +1082,7 @@ impl SettingsPage {
                 if self.center_item_is_toggle_set() {
                     return self.toggle_set_cursor_move(true);
                 }
+                self.number_box_leaving = false;
                 self.auto_enter_edit_if_needed();
                 self.apply_edit(|v| v.increment())
             }
@@ -1195,30 +1091,27 @@ impl SettingsPage {
                 if self.center_item_is_toggle_set() {
                     return self.toggle_set_cursor_move(false);
                 }
+                self.number_box_leaving = false;
                 self.auto_enter_edit_if_needed();
                 self.apply_edit(|v| v.decrement())
             }
-            SettingsMessage::EditSetValue(val_str) => {
+            SettingsMessage::EditSetValue(row, val_str) => {
+                self.focus_clicked_row(row);
                 self.auto_enter_edit_if_needed();
                 self.apply_edit(|v| v.parse_from_str(&val_str))
             }
-            SettingsMessage::EditSetFraction(fraction) => {
-                self.auto_enter_edit_if_needed();
-                self.apply_edit(|v| v.set_fraction(fraction))
-            }
-            SettingsMessage::ToggleSetToggle(toggle_key) => {
-                // Find the center item and flip the matching toggle badge
-                if let Some(center_idx) = self.slot_list.get_effective_center_index(total)
-                    && let Some(SettingsEntry::Item(item)) = self.cached_entries.get_mut(center_idx)
+            SettingsMessage::SliderDrag(drag) => self.drag_slider(drag),
+            SettingsMessage::ToggleSetToggle(row, toggle_key) => {
+                self.focus_clicked_row(row);
+                if let Some(SettingsEntry::Item(item)) = self.cached_entries.get_mut(row)
                     && let SettingValue::ToggleSet(ref mut items) = item.value
                     && let Some(entry) = items.iter_mut().find(|(_, k, _)| k == &toggle_key)
                 {
                     entry.2 = !entry.2;
                     let new_val = entry.2;
                     let is_theme = item.is_theme_key;
-                    // Route through `route_write` for forward protection: a
-                    // future non-`general.*` toggle badge would land in
-                    // config.toml instead of being silently written to redb.
+                    // Every badge's key is a `general.` one
+                    // (`every_badge_is_written_as_a_setting`).
                     return route_write(toggle_key, is_theme, SettingValue::Bool(new_val), None);
                 }
                 SettingsAction::None
@@ -1235,6 +1128,10 @@ impl SettingsPage {
                     self.conflict_label = None;
                     return SettingsAction::ResetHotkeyBinding(action);
                 }
+                self.drop_shown_value();
+                // An open number box stays open on the default, selected: the
+                // number typed next would run as hotkeys.
+                let keeps_editing = self.reselect_number_box();
                 // Regular items: reset currently editing value to its default
                 if let Some(edit_idx) = self.editing_index {
                     if let Some(SettingsEntry::Item(item)) = self.cached_entries.get(edit_idx) {
@@ -1249,12 +1146,16 @@ impl SettingsPage {
                             {
                                 item_mut.value = default_value.clone();
                             }
-                            self.editing_index = None;
+                            if !keeps_editing {
+                                self.editing_index = None;
+                            }
                             return route_write(key, is_theme, default_value, None);
                         }
                     }
                     // Exit edit mode even if no reset happened
-                    self.editing_index = None;
+                    if !keeps_editing {
+                        self.editing_index = None;
+                    }
                 }
                 SettingsAction::None
             }
@@ -1444,11 +1345,51 @@ impl SettingsPage {
             return;
         }
         self.active_category = new_tab;
+        self.drop_hotkey_capture();
         self.slot_list = SlotListView::new();
         self.editing_index = None;
         self.toggle_cursor = None;
         self.hex_input.clear();
         self.refresh_entries(data);
+    }
+
+    /// Stop waiting for a hotkey's new key: its row is out of sight, and the
+    /// next key pressed would be bound to it.
+    fn drop_hotkey_capture(&mut self) {
+        self.capturing_hotkey = None;
+        self.conflict_label = None;
+    }
+
+    /// Open the page on the row `key` of `tab`, as a pick of the tab and a
+    /// walk to the row would leave it. `false` with no such row.
+    #[cfg(test)]
+    pub(crate) fn show_row(
+        &mut self,
+        tab: SettingsTab,
+        key: &str,
+        data: &SettingsViewData,
+    ) -> bool {
+        self.sub_list = None;
+        self.font_sub_list = None;
+        self.theme_sub_list = None;
+        self.search_query.clear();
+        self.search_active = false;
+        self.editing_index = None;
+        self.toggle_cursor = None;
+        self.hex_input.clear();
+        self.drop_hotkey_capture();
+        let index = SettingsTab::ALL.iter().position(|one| *one == tab);
+        self.sidebar_set_index(index.unwrap_or_default(), data);
+        self.refresh_entries(data);
+        self.config_dirty = false;
+        let row = self
+            .cached_entries
+            .iter()
+            .position(|entry| matches!(entry, SettingsEntry::Item(item) if item.key == key));
+        self.slot_list
+            .set_offset(row.unwrap_or_default(), self.cached_entries.len().max(1));
+        self.focus = SettingsFocus::Detail;
+        row.is_some()
     }
 
     /// Route the two surviving reset sentinels to their confirmation dialogs.
@@ -1470,6 +1411,20 @@ impl SettingsPage {
 
     /// Auto-enter edit mode on the center item if not already editing.
     /// Called by EditLeft/EditRight so the user doesn't need to press Enter first.
+    /// Bring the focus to the row whose chip was clicked. An edit or a badge
+    /// cursor still open in another row ends there, or the click would land in
+    /// it.
+    fn focus_clicked_row(&mut self, row: usize) {
+        let total = self.cached_entries.len();
+        if self.editing_index != Some(row) {
+            self.editing_index = None;
+        }
+        if self.slot_list.get_effective_center_index(total) != Some(row) {
+            self.toggle_cursor = None;
+            self.slot_list.set_offset(row, total);
+        }
+    }
+
     fn auto_enter_edit_if_needed(&mut self) {
         if self.editing_index.is_some() {
             return; // Already editing
@@ -1479,7 +1434,7 @@ impl SettingsPage {
             && let Some(SettingsEntry::Item(item)) = self.cached_entries.get(center_idx)
             && item.value.is_editable()
         {
-            self.editing_index = Some(center_idx);
+            self.start_editing(center_idx);
         }
     }
 
@@ -1620,9 +1575,40 @@ impl SettingsPage {
     /// sidebar drives `active_category`; the detail pane renders what this
     /// populates. Search is scoped to the active category only.
     pub(crate) fn refresh_entries(&mut self, data: &SettingsViewData) {
+        let row = self.slot_list.viewport_offset;
+        let focused = match self.cached_entries.get(row) {
+            Some(SettingsEntry::Item(item)) => Some(item.key.clone()),
+            Some(SettingsEntry::Header { .. }) | None => None,
+        };
+        self.rebuild_entries(data);
+        if let Some(key) = focused {
+            self.keep_the_cursor_on(&key, row);
+        }
+    }
+
+    /// Put the cursor back on the row `key`, which was at `row`: a rebuild can
+    /// have a row fewer above it (a control of the Mini Player taken away takes
+    /// its own rows with it). With that row gone nothing is being edited, and
+    /// the cursor is on the row that took its place.
+    fn keep_the_cursor_on(&mut self, key: &str, row: usize) {
+        let at = self
+            .cached_entries
+            .iter()
+            .position(|entry| matches!(entry, SettingsEntry::Item(item) if item.key == key));
+        if let Some(at) = at {
+            self.slot_list.viewport_offset = at;
+            self.editing_index = self.editing_index.map(|_| at);
+            return;
+        }
+        self.toggle_cursor = None;
+        self.editing_index = None;
+        self.slot_list.viewport_offset = row.min(self.cached_entries.len().saturating_sub(1));
+        self.snap_to_non_header(true);
+    }
+
+    fn rebuild_entries(&mut self, data: &SettingsViewData) {
         if !self.search_query.is_empty() {
-            self.cached_entries =
-                Self::search_category_entries(self.active_category, data, &self.search_query);
+            self.cached_entries = Self::search_all_entries(data, &self.search_query);
         } else {
             self.cached_entries = Self::build_category_sections(self.active_category, data);
         }
@@ -1653,5 +1639,215 @@ impl SettingsPage {
             .rposition(|e| !e.is_header());
         self.slot_list.viewport_offset =
             if forward { fwd.or(bwd) } else { bwd.or(fwd) }.unwrap_or(offset);
+    }
+}
+
+#[cfg(test)]
+mod route_write_tests {
+    use super::{SettingsAction, items::SettingValue, route_write};
+    use crate::config_writer::ConfigKey;
+
+    fn assert_write_general(action: &SettingsAction, expect_key: &str) {
+        match action {
+            SettingsAction::WriteGeneralSetting { key, .. } => {
+                assert_eq!(key, expect_key, "WriteGeneralSetting key mismatch");
+            }
+            other => panic!("expected WriteGeneralSetting, got {other:?}"),
+        }
+    }
+
+    fn assert_write_theme(action: &SettingsAction, expect_key: &str) {
+        match action {
+            SettingsAction::WriteConfig { key, .. } => {
+                assert!(
+                    matches!(key, ConfigKey::Theme(_)),
+                    "expected ConfigKey::Theme, got {key:?}"
+                );
+                assert!(key.is_theme(), "ConfigKey::is_theme() should be true");
+                assert_eq!(key.as_str(), expect_key, "theme key path mismatch");
+            }
+            other => panic!("expected WriteConfig, got {other:?}"),
+        }
+    }
+
+    fn assert_write_app(action: &SettingsAction, expect_key: &str) {
+        match action {
+            SettingsAction::WriteConfig { key, .. } => {
+                assert!(
+                    matches!(key, ConfigKey::AppScalar(_)),
+                    "expected ConfigKey::AppScalar, got {key:?}"
+                );
+                assert!(!key.is_theme(), "ConfigKey::is_theme() should be false");
+                assert_eq!(key.as_str(), expect_key, "app key path mismatch");
+            }
+            other => panic!("expected WriteConfig, got {other:?}"),
+        }
+    }
+
+    // ── general.* short-circuit ─────────────────────────────────────────
+
+    #[test]
+    fn general_prefix_with_theme_flag_routes_to_general() {
+        // Row tagged is_theme_key=true but keyed general.* (light_mode) — the
+        // `with_theme_key()` tag is dead because `general.` wins.
+        let action = route_write(
+            "general.light_mode".to_string(),
+            true,
+            SettingValue::Bool(true),
+            None,
+        );
+        assert_write_general(&action, "general.light_mode");
+    }
+
+    #[test]
+    fn general_prefix_no_theme_flag_routes_to_general() {
+        let action = route_write(
+            "general.rounded_mode".to_string(),
+            false,
+            SettingValue::Bool(true),
+            None,
+        );
+        assert_write_general(&action, "general.rounded_mode");
+    }
+
+    #[test]
+    fn general_prefix_opacity_gradient_routes_to_general() {
+        let action = route_write(
+            "general.opacity_gradient".to_string(),
+            false,
+            SettingValue::Bool(true),
+            None,
+        );
+        assert_write_general(&action, "general.opacity_gradient");
+    }
+
+    #[test]
+    fn general_prefix_toggleset_routes_to_general() {
+        let action = route_write(
+            "general.queue.show_album".to_string(),
+            false,
+            SettingValue::ToggleSet(vec![]),
+            None,
+        );
+        assert_write_general(&action, "general.queue.show_album");
+    }
+
+    // ── theme scalar (is_theme=true, non-general) ───────────────────────
+
+    #[test]
+    fn dark_theme_hexcolor_routes_to_theme_scalar() {
+        let action = route_write(
+            "dark.background.hard".to_string(),
+            true,
+            SettingValue::HexColor("#000000".to_string()),
+            None,
+        );
+        assert_write_theme(&action, "dark.background.hard");
+    }
+
+    #[test]
+    fn light_theme_hexcolor_routes_to_theme_scalar() {
+        let action = route_write(
+            "light.background.hard".to_string(),
+            true,
+            SettingValue::HexColor("#ffffff".to_string()),
+            None,
+        );
+        assert_write_theme(&action, "light.background.hard");
+    }
+
+    // ── app scalar (is_theme=false, non-general) ────────────────────────
+
+    #[test]
+    fn settings_visualizer_bool_routes_to_app_scalar() {
+        let action = route_write(
+            "settings.visualizer.bars".to_string(),
+            false,
+            SettingValue::Bool(true),
+            None,
+        );
+        assert_write_app(&action, "settings.visualizer.bars");
+    }
+
+    #[test]
+    fn settings_queue_enum_routes_to_app_scalar() {
+        let action = route_write(
+            "settings.queue.sort_mode".to_string(),
+            false,
+            SettingValue::Enum {
+                val: "Title".to_string(),
+                options: vec!["Title", "Artist"],
+            },
+            None,
+        );
+        assert_write_app(&action, "settings.queue.sort_mode");
+    }
+
+    // ── every row there is ──────────────────────────────────────────────
+
+    /// A badge is a setting whichever row it is on: under any other key a
+    /// click would only leave a line in config.toml that nothing reads.
+    #[test]
+    fn every_badge_is_written_as_a_setting() {
+        let mut badges = 0;
+        for row in super::search_coverage_tests::all_rows() {
+            let SettingValue::ToggleSet(set) = &row.value else {
+                continue;
+            };
+            for (_, key, on) in set {
+                let click = SettingValue::Bool(!on);
+                let action = route_write(key.clone(), row.is_theme_key, click, None);
+                assert_write_general(&action, key);
+                badges += 1;
+            }
+        }
+        assert!(badges > 0);
+    }
+
+    // ── HexInputSubmit-style forward protection ─────────────────────────
+
+    #[test]
+    fn hex_input_submit_general_with_theme_flag_short_circuits() {
+        // Forward-protective assertion: today no `general.*` key has a
+        // HexColor row, but if one is ever added, HexInputSubmit must route
+        // through WriteGeneralSetting (not WriteConfig).
+        let action = route_write(
+            "general.foo".to_string(),
+            true,
+            SettingValue::HexColor("#abcdef".to_string()),
+            None,
+        );
+        assert_write_general(&action, "general.foo");
+    }
+
+    // ── description plumbing ────────────────────────────────────────────
+
+    #[test]
+    fn description_is_attached_to_write_config_only() {
+        let action = route_write(
+            "settings.visualizer.bars".to_string(),
+            false,
+            SettingValue::Bool(true),
+            Some("desc".to_string()),
+        );
+        match action {
+            SettingsAction::WriteConfig { description, .. } => {
+                assert_eq!(description.as_deref(), Some("desc"));
+            }
+            other => panic!("expected WriteConfig, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn description_is_ignored_for_general_writes() {
+        let action = route_write(
+            "general.light_mode".to_string(),
+            true,
+            SettingValue::Bool(true),
+            Some("desc".to_string()),
+        );
+        // WriteGeneralSetting carries no description field; confirm the
+        // variant choice ignores it without erroring.
+        assert_write_general(&action, "general.light_mode");
     }
 }

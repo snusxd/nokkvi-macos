@@ -3,11 +3,19 @@
 use iced::Task;
 use tracing::{debug, info};
 
-use crate::{Nokkvi, View, app_message::Message};
+use crate::{
+    Nokkvi, View,
+    app_message::Message,
+    update::{list_target::ListTarget, queue::QueueTarget},
+};
 
 /// The name the IPC `add-to-queue` reply gives a Trawl mix added from the
 /// modal: a mix has no title of its own.
 pub(crate) const TRAWL_MIX_NAME: &str = "Trawl mix";
+
+/// Ctrl+D where the keyboard is on neither list it removes from.
+const REMOVE_KEY_ELSEWHERE: &str =
+    "Go to the queue or the playlist you are editing to remove songs";
 
 impl Nokkvi {
     /// Shift+P — Trawl-only: save the mix as an ordinary playlist. The
@@ -77,12 +85,56 @@ impl Nokkvi {
             .map(|song| song.title.clone())
     }
 
+    /// Ctrl+D. The wheel leaves a list's cursor behind, so the row it would
+    /// take can be out of sight: that press shows the row, and the next one
+    /// removes it. A ticked set and the CLI verb, which name their rows, act
+    /// at once. While the playlist editor has the keyboard the key takes its
+    /// songs instead; the verb stays the queue's.
+    pub(crate) fn handle_remove_from_queue_key(&mut self) -> Task<Message> {
+        if self.current_view == View::PlaylistEditor && self.focused_browsing_tab().is_none() {
+            return self.handle_editor_remove_focused();
+        }
+        // The library half of the split view has the keyboard: the key is
+        // about a row there, never about the queue's.
+        if self.focused_browsing_tab().is_some() {
+            self.toast_warn(REMOVE_KEY_ELSEWHERE);
+            return Task::none();
+        }
+        if self.current_view == View::Queue
+            && let Some(row) = self.queue_removal_row()
+            && self.shows_before_removing::<QueueTarget>(row, self.filter_queue_songs().len())
+        {
+            return Task::none();
+        }
+        self.handle_remove_from_queue()
+    }
+
+    /// Whether `row`, of the `total` shown, was out of sight in `T`'s list,
+    /// where Ctrl+D would remove it unseen: then it is shown instead, for the
+    /// next press. Several ticked rows name themselves, and go at once.
+    pub(crate) fn shows_before_removing<T: ListTarget>(
+        &mut self,
+        row: usize,
+        total: usize,
+    ) -> bool {
+        let Some(common) = T::common_mut(self) else {
+            return false;
+        };
+        let list = &mut common.slot_list;
+        if list.list().is_none() || list.selected_indices.len() > 1 || list.shows_item(row, total) {
+            return false;
+        }
+        list.show_item(row);
+        self.toast_info("The selected song was out of sight. Press again to remove it.");
+        true
+    }
+
     pub(crate) fn handle_remove_from_queue(&mut self) -> Task<Message> {
         debug!("  RemoveFromQueue (Ctrl+D) hotkey pressed");
 
-        // Only works in Queue view
+        // Only the queue's rows from here on.
         if self.current_view != View::Queue {
-            self.toast_warn("Not in queue view");
+            self.toast_warn(REMOVE_KEY_ELSEWHERE);
             return Task::none();
         }
 
@@ -259,6 +311,12 @@ impl Nokkvi {
         let direction = if up { "up" } else { "down" };
         debug!("📦 MoveTrack {} hotkey pressed", direction);
 
+        // The library half of the split view has the keyboard: the list beside
+        // it stays as it is, as for Ctrl+D.
+        if self.focused_browsing_tab().is_some() {
+            return Task::none();
+        }
+
         // Editor lane: reorder the STAGED buffer (persistence stays the
         // audited Save flow) — same gesture family, different store.
         if self.current_view == View::PlaylistEditor {
@@ -274,6 +332,12 @@ impl Nokkvi {
         if !self.queue_page.common.search_query.is_empty() {
             self.toast_info("Clear search to reorder queue");
             return Task::none();
+        }
+
+        // Ticked rows (an album selected by its header) move together, as
+        // Ctrl+D and a drag take them.
+        if let Some(rows) = self.queue_page.common.activation_batch() {
+            return self.move_ticked_queue_rows(&rows, up);
         }
 
         let queue_len = self.library.queue_songs.len();
@@ -304,6 +368,13 @@ impl Nokkvi {
             direction, from, to, queue_len
         );
 
+        // The backend is told which song and above which one: its rows can be
+        // ahead of the ones shown (a page of a large play, a consumed song).
+        let entry = |row: usize| self.library.queue_songs.get(row).map(|song| song.entry_id);
+        let (Some(moved), Some(target)) = (entry(from), self.queue_move_target(to)) else {
+            return Task::none();
+        };
+
         // Optimistic local reorder (same logic as QueueAction::MoveItem in update/queue.rs)
         let item = self.library.queue_songs.remove(from);
         let insert_at = if from < to { to - 1 } else { to };
@@ -314,15 +385,15 @@ impl Nokkvi {
         // reorder, so it goes, as on the queue's other reorders.
         let list = &mut self.queue_page.common.slot_list;
         list.clear_multi_selection();
-        list.set_offset(insert_at, queue_len);
+        list.step_offset(insert_at, queue_len);
 
         // Play tab SFX for feedback
         self.sfx_engine.play(nokkvi_data::audio::SfxType::Tab);
 
-        // Persist to backend. `AppService::move_queue_item` bundles the
-        // mutation + reactive refresh + engine gapless-prep reset.
         self.shell_spawn("queue_move_item", move |shell| async move {
-            shell.move_queue_item(from, to).await;
+            shell
+                .move_queue_batch_by_entry_ids(vec![moved], target)
+                .await;
             Ok(())
         });
 
@@ -330,6 +401,65 @@ impl Nokkvi {
         // re-check whether it still matches the applied sort.
         self.revalidate_queue_sorted();
 
+        Task::none()
+    }
+
+    /// Shift+Up/Down on ticked rows: the block moves one row, or past the whole
+    /// next album when it is made of whole albums itself, which would
+    /// otherwise split that one in two. The ticks go along.
+    fn move_ticked_queue_rows(&mut self, rows: &[usize], up: bool) -> Task<Message> {
+        use nokkvi_data::utils::reorder::{block_start, move_block_before, step_block_target};
+
+        let len = self.library.queue_songs.len();
+        let layout = self
+            .queue_page
+            .common
+            .slot_list
+            .list()
+            .map(|list| list.viewport().layout().clone());
+        let album = |row: usize| {
+            let layout = layout.as_ref()?;
+            Some(layout.groups()[layout.group_of(row)?].items.clone())
+        };
+        // Whole when every album that has a ticked row has as many ticked rows
+        // as songs.
+        let mut in_albums = 0;
+        let mut album_songs = 0;
+        let mut last_album = None;
+        for songs in rows.iter().filter_map(|&row| album(row)) {
+            in_albums += 1;
+            if last_album != Some(songs.start) {
+                last_album = Some(songs.start);
+                album_songs += songs.len();
+            }
+        }
+        let whole_albums = in_albums > 0 && in_albums == album_songs;
+        let target = step_block_target(len, rows, up, |row| {
+            album(row).filter(|_| whole_albums).unwrap_or(row..row + 1)
+        });
+        let Some(target) = target else {
+            return Task::none();
+        };
+
+        let entry = |row: usize| self.library.queue_songs.get(row).map(|song| song.entry_id);
+        let entry_ids: Vec<u64> = rows.iter().filter_map(|&row| entry(row)).collect();
+        let Some(backend_target) = self.queue_move_target(target) else {
+            return Task::none();
+        };
+        move_block_before(&mut self.library.queue_songs, rows, target);
+
+        let start = block_start(rows, target);
+        self.queue_page
+            .common
+            .select_moved_block(rows, start, up, len);
+        self.sfx_engine.play(nokkvi_data::audio::SfxType::Tab);
+        self.shell_spawn("queue_move_batch", move |shell| async move {
+            shell
+                .move_queue_batch_by_entry_ids(entry_ids, backend_target)
+                .await;
+            Ok(())
+        });
+        self.revalidate_queue_sorted();
         Task::none()
     }
 }

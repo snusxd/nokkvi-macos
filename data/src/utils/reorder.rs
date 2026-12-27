@@ -43,6 +43,70 @@ pub fn move_block_before<T>(rows: &mut Vec<T>, selected: &[usize], target: usize
     *rows = above;
 }
 
+/// The target (for [`move_block_before`]) that moves `selected` (ascending
+/// positions into `len` rows) one step up or down, or `None` at the end of the
+/// rows. `stop(i)` is the stretch one step passes when it meets row `i`: that
+/// row alone, or the album it belongs to. Scattered rows gather into a block
+/// at the leading one's side.
+pub fn step_block_target(
+    len: usize,
+    selected: &[usize],
+    up: bool,
+    stop: impl Fn(usize) -> std::ops::Range<usize>,
+) -> Option<usize> {
+    let (&first, &last) = selected.first().zip(selected.last())?;
+    let gathered = last - first + 1 == selected.len();
+    if up {
+        match first.checked_sub(1) {
+            Some(above) => Some(stop(above).start),
+            None => (!gathered).then_some(0),
+        }
+    } else if last + 1 < len {
+        Some(stop(last + 1).end)
+    } else {
+        (!gathered).then_some(len)
+    }
+}
+
+/// Put `rows` back in `order` (row ids, first to last). A row the order does
+/// not name goes after the rest, in the place it has among such rows.
+pub fn put_back<T>(rows: &mut [T], order: &[u64], id: impl Fn(&T) -> u64) {
+    let places: std::collections::HashMap<u64, usize> =
+        order.iter().enumerate().map(|(at, &id)| (id, at)).collect();
+    rows.sort_by_cached_key(|row| places.get(&id(row)).copied().unwrap_or(usize::MAX));
+}
+
+/// The rows' positions with each group (an album) brought together, in the
+/// order its rows have. A row with an empty group stays by itself. No row from
+/// `playing` on ends up above it: a group with rows on both sides stays in
+/// two, or `join` brings the ones above down to the others.
+pub fn gathered(groups: &[&str], playing: usize, join: bool) -> Vec<usize> {
+    let mut above = std::collections::HashMap::new();
+    let mut below = std::collections::HashMap::new();
+    for (at, &group) in groups.iter().enumerate() {
+        let side = if at < playing { &mut above } else { &mut below };
+        side.entry(group).or_insert(at);
+    }
+    let place = |at: usize| {
+        let group = groups[at];
+        let first = if at < playing && !(join && below.contains_key(group)) {
+            above.get(group)
+        } else {
+            below.get(group)
+        };
+        first.copied().filter(|_| !group.is_empty()).unwrap_or(at)
+    };
+    let mut order: Vec<usize> = (0..groups.len()).collect();
+    // Stable, so a group's rows keep their order.
+    order.sort_by_key(|&at| place(at));
+    order
+}
+
+/// Where the block [`move_block_before`] moves to `target` starts.
+pub fn block_start(selected: &[usize], target: usize) -> usize {
+    target - selected.iter().filter(|&&row| row < target).count()
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -168,5 +232,92 @@ mod tests {
             reference_remove_insert(&mut clean, &distinct, target);
             prop_assert_eq!(with_noise, clean);
         }
+    }
+
+    #[test]
+    fn gathered_brings_an_album_to_its_first_song() {
+        let albums = ["a", "b", "", "a", "", "c", "b"];
+        assert_eq!(gathered(&albums, 0, false), [0, 3, 1, 6, 2, 4, 5]);
+    }
+
+    proptest! {
+        /// Whatever plays, no row still to come lands above it, and joined
+        /// groups end up in one piece.
+        #[test]
+        fn gathered_never_puts_a_coming_row_above_the_playing_one(
+            albums in prop::collection::vec(0..5_usize, 1..30),
+            playing in 0..30_usize,
+            join: bool,
+        ) {
+            let playing = playing % albums.len();
+            let names: Vec<&str> = albums.iter().map(|&a| ["", "a", "b", "c", "d"][a]).collect();
+            let order = gathered(&names, playing, join);
+            let row = order.iter().position(|&at| at == playing).unwrap();
+            prop_assert!(order[..row].iter().all(|&at| at < playing));
+            let mut all = order.clone();
+            all.sort_unstable();
+            prop_assert_eq!(all, (0..names.len()).collect::<Vec<_>>());
+            let side = |at: usize| !join && at < playing;
+            let mut runs: Vec<_> = order.iter().map(|&at| (names[at], side(at))).collect();
+            runs.dedup();
+            runs.retain(|(name, _)| !name.is_empty());
+            let count = runs.len();
+            runs.sort_unstable();
+            runs.dedup();
+            prop_assert_eq!(runs.len(), count, "one run per group");
+        }
+    }
+
+    #[test]
+    fn put_back_leaves_new_rows_last_and_skips_gone_ones() {
+        let mut rows = vec![9, 1, 8, 3, 2];
+        put_back(&mut rows, &[3, 7, 2, 1], |&row| row);
+        assert_eq!(rows, [3, 2, 1, 9, 8]);
+    }
+
+    #[test]
+    fn a_block_steps_past_a_row_or_an_album() {
+        let row = |i: usize| i..i + 1;
+        // Rows 3 to 5 are one album.
+        let album = |i: usize| if (3..6).contains(&i) { 3..6 } else { i..i + 1 };
+        let step = |selected: &[usize], up, by_album| {
+            let mut rows: Vec<usize> = (0..8).collect();
+            let target = if by_album {
+                step_block_target(8, selected, up, album)
+            } else {
+                step_block_target(8, selected, up, row)
+            }?;
+            move_block_before(&mut rows, selected, target);
+            assert_eq!(rows[block_start(selected, target)], selected[0]);
+            Some(rows)
+        };
+        assert_eq!(
+            step(&[1, 2], false, false).unwrap(),
+            [0, 3, 1, 2, 4, 5, 6, 7]
+        );
+        assert_eq!(
+            step(&[1, 2], false, true).unwrap(),
+            [0, 3, 4, 5, 1, 2, 6, 7]
+        );
+        assert_eq!(
+            step(&[6, 7], true, false).unwrap(),
+            [0, 1, 2, 3, 4, 6, 7, 5]
+        );
+        assert_eq!(step(&[6, 7], true, true).unwrap(), [0, 1, 2, 6, 7, 3, 4, 5]);
+        assert_eq!(step(&[0, 1], true, false), None);
+        assert_eq!(step(&[6, 7], false, false), None);
+        // Scattered rows gather, at the ends too.
+        assert_eq!(
+            step(&[0, 2], true, false).unwrap(),
+            [0, 2, 1, 3, 4, 5, 6, 7]
+        );
+        assert_eq!(
+            step(&[2, 4], false, false).unwrap(),
+            [0, 1, 3, 5, 2, 4, 6, 7]
+        );
+        assert_eq!(
+            step(&[5, 7], false, false).unwrap(),
+            [0, 1, 2, 3, 4, 6, 5, 7]
+        );
     }
 }

@@ -15,17 +15,26 @@
 //! - `view.rs`: `impl SongsPage { fn view }`. The Stars / Plays / Genre
 //!   auto-show-on-sort decisions are centralized in
 //!   `crate::views::auto_show_on_sort`.
+//! - `list.rs`: its rows as a scrolling list, under album headers or not
 
 use std::collections::HashMap;
 
 use iced::widget::image;
-use nokkvi_data::backend::songs::SongUIViewData;
+use nokkvi_data::{
+    backend::songs::SongUIViewData,
+    types::{
+        list_columns::{LibraryListColumn as _, SongsListColumn},
+        name_set::NameSet,
+    },
+};
 
+use super::list_menu::ListMenuMessage;
 use crate::{
     app_message::Message,
     widgets::{SlotListPageState, view_header::SortMode},
 };
 
+mod list;
 mod update;
 mod view;
 
@@ -35,6 +44,8 @@ pub struct SongsPage {
     pub common: SlotListPageState,
     /// Per-column visibility toggles surfaced via the columns-cog dropdown.
     pub column_visibility: SongsColumnVisibility,
+    /// The columns of the view drawn as a list, which are its own.
+    pub list_columns: NameSet,
 }
 
 // Toggleable songs columns, in columns-dropdown order (declaration order ==
@@ -42,17 +53,17 @@ pub struct SongsPage {
 // dynamic 18% slot still auto-renders Date/Year when sorted by those modes;
 // Genre lives in the album column slot via the dedicated Genre toggle.
 //
-// Stars and Plays opt-in (today only show on their sort modes).
-// Album/Duration/Love always-on today. Index/Thumbnail default on to match
-// historical always-on rendering. Genre opt-in; auto-shows when sort = Genre
+// Stars and Plays are opt-in and show on their sort modes. Duration, Love and
+// Thumbnail default on; Album and Index off, as they cut titles short in the
+// shipped layout's ~500 px list. Genre is opt-in and shows when sort = Genre
 // regardless of toggle. Select opt-in — checkbox column for multi-selection.
 super::define_view_columns! {
     SongsColumn => SongsColumnVisibility {
         Select("Select"): select = false => set_songs_show_select @ songs_show_select,
-        Index("Index"): index = true => set_songs_show_index @ songs_show_index,
+        Index("Index"): index = false => set_songs_show_index @ songs_show_index,
         Thumbnail("Thumbnail"): thumbnail = true => set_songs_show_thumbnail @ songs_show_thumbnail,
         Stars("Stars"): stars = false => set_songs_show_stars @ songs_show_stars,
-        Album("Album"): album = true => set_songs_show_album @ songs_show_album,
+        Album("Album"): album = false => set_songs_show_album @ songs_show_album,
         Genre("Genre"): genre = false => set_songs_show_genre @ songs_show_genre,
         Duration("Duration"): duration = true => set_songs_show_duration @ songs_show_duration,
         Plays("Plays"): plays = false => set_songs_show_plays @ songs_show_plays,
@@ -62,6 +73,9 @@ super::define_view_columns! {
 
 /// View data passed from root (read-only, borrows from app state to avoid allocations)
 pub struct SongsViewData<'a> {
+    /// The columns its rows show now as a list, `None` while the view is in
+    /// slots (`Nokkvi::list_ticks`).
+    pub(crate) columns: Option<super::library_row::RowTicks>,
     pub songs: &'a [SongUIViewData],
     pub album_art: &'a HashMap<String, image::Handle>, // album_id -> artwork
     /// Blurred stand-ins for album covers on their way, wherever nokkvi holds
@@ -98,6 +112,11 @@ pub enum SongsMessage {
 
     // Context menu
     ContextMenuAction(usize, crate::widgets::context_menu::LibraryContextEntry),
+    /// An entry of an album header's menu, for the loaded songs under it.
+    AlbumMenuAction(
+        std::ops::Range<usize>,
+        crate::widgets::context_menu::LibraryContextEntry,
+    ),
 
     /// Sort dropdown's "Roulette" entry was selected — intercepted at the
     /// root handler before the page's `update` runs.
@@ -114,6 +133,9 @@ pub enum SongsMessage {
     /// Navigate to Genres and auto-expand the genre with this id (no filter set).
     NavigateAndExpandGenre(String),
     ToggleColumnVisible(SongsColumn),
+    /// The layout button, or a pick in the list's menu: run at the root
+    /// (`Nokkvi::handle_list_menu`), the page never sees it.
+    List(ListMenuMessage<SongsListColumn>),
     /// Column-dropdown open/close request — bubbled to root
     /// `Message::SetOpenMenu`. Intercepted in `handle_songs` before the
     /// page's `update` runs.
@@ -154,6 +176,7 @@ impl Default for SongsPage {
                 false, // sort_ascending
             ),
             column_visibility: SongsColumnVisibility::default(),
+            list_columns: SongsListColumn::starting(),
         }
     }
 }
@@ -226,10 +249,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn songs_column_visibility_default_preserves_today_behavior() {
+    fn songs_column_visibility_default_leaves_the_title_its_room() {
         let v = SongsColumnVisibility::default();
         assert!(!v.stars);
-        assert!(v.album);
+        assert!(!v.album);
         assert!(v.duration);
         assert!(!v.plays);
         assert!(v.love);

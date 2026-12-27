@@ -48,6 +48,37 @@ fn byte_handle(tag: u8) -> Handle {
 // Entry and exit
 // ----------------------------------------------------------------------------
 
+/// The editor works on the panes, which Theater Mode covers: "Edit Layout"
+/// from the bar's menu opened it unseen, behind the cover.
+#[test]
+fn edit_layout_leaves_theater_first() {
+    let mut app = home_app();
+    let _ = app.enter_theater();
+    let _ = app.update(Message::PlayerBar(
+        crate::widgets::PlayerBarMessage::EditLayout,
+    ));
+    assert!(app.layout.editing, "the editor is open");
+    assert!(!app.theater.active, "and on screen");
+}
+
+/// Entered with the editor open, Theater Mode covers it: Edit Layout shows it
+/// again instead of closing it unseen.
+#[test]
+fn edit_layout_shows_the_editor_theater_covers() {
+    let mut app = home_app();
+    let _ = app.handle_toggle_layout_editor();
+    let _ = app.enter_theater();
+    let was_open = app.layout.editing;
+    let _ = app.handle_toggle_layout_editor();
+    assert!(!app.theater.active);
+    assert!(app.layout.editing, "open before Theater Mode: {was_open}");
+    // The key too: it leaves first and then runs, which would close it.
+    let _ = app.enter_theater();
+    press(&mut app, char_key("l"), Modifiers::CTRL);
+    assert!(!app.theater.active);
+    assert!(app.layout.editing, "Ctrl+L");
+}
+
 #[test]
 fn toggle_flips_active() {
     let mut app = home_app();
@@ -147,11 +178,10 @@ fn escape_leaves_theater_after_modals() {
 }
 
 #[test]
-fn captured_escape_is_swallowed_in_theater() {
-    // In theater no text input is mounted, so a Captured Escape is the one an
-    // overlay menu just consumed closing itself. It must not also leave.
+fn an_escape_that_closed_a_menu_stays_in_theater() {
     let mut app = home_app();
     let _ = app.enter_theater();
+    crate::widgets::menu_dismiss::note_escape_taken();
     let _ = app.handle_raw_key_event(
         Key::Named(Named::Escape),
         None,
@@ -445,7 +475,7 @@ fn blur_gate_admits_theater() {
 
     let mut app = home_app();
     app.current_view = View::Albums;
-    app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Al")];
+    app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Al")].into();
     app.scrobble.tracked_song_id = Some("s1".to_string());
     app.settings.lyrics_mode = LyricsMode::On;
     app.settings.lyrics_backdrop_blur = LyricsBackdropBlur::Medium;
@@ -497,7 +527,7 @@ fn a_lyrics_pane_is_frosted_only_while_no_pane_shows_the_cover() {
 
     let mut app = home_app();
     app.current_view = crate::View::Albums;
-    app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Al")];
+    app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Al")].into();
     app.scrobble.tracked_song_id = Some("s1".to_string());
     app.settings.lyrics_mode = LyricsMode::On;
     app.settings.lyrics_backdrop_blur = LyricsBackdropBlur::Medium;
@@ -542,7 +572,7 @@ fn stopped_queue_shows_sharp_cursor_cover_without_blur() {
     use nokkvi_data::types::player_settings::LyricsBackdropBlur;
 
     let mut app = home_app();
-    app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Al")];
+    app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Al")].into();
     app.scrobble.tracked_song_id = Some("s1".to_string());
     app.settings.lyrics_mode = LyricsMode::On;
     app.settings.lyrics_backdrop_blur = LyricsBackdropBlur::Medium;
@@ -692,19 +722,11 @@ mod transient {
         );
         assert!(
             chrome_target(&s, later, true, auto),
-            "an open menu holds it"
-        );
-
-        let mut hovered = active_state(now);
-        hovered.bar_hovered = true;
-        assert!(
-            chrome_target(&hovered, later, false, auto),
-            "hover holds it"
+            "an open menu or the pointer holds it"
         );
 
         let mut unfocused = active_state(now);
         unfocused.window_focused = false;
-        unfocused.bar_hovered = true;
         assert!(
             !chrome_target(&unfocused, now, true, auto),
             "an unfocused window never shows the bar"
@@ -939,7 +961,7 @@ mod transient {
         // A playing track with resolved, non-empty lyrics makes the split
         // layout the target (cover left).
         let mut app = home_app();
-        app.library.queue_songs = vec![super::make_queue_song("s1", "T", "A", "Al")];
+        app.library.queue_songs = vec![super::make_queue_song("s1", "T", "A", "Al")].into();
         app.scrobble.tracked_song_id = Some("s1".to_string());
         app.settings.lyrics_mode = LyricsMode::On;
         app.playback.playing = true;
@@ -1134,6 +1156,7 @@ mod r1 {
                 Modifiers::default(),
                 iced::event::Status::Ignored,
                 repeat,
+                None,
             )
         };
         let _ = app.update(raw(false));
@@ -1151,6 +1174,7 @@ mod r1 {
             Modifiers::CTRL,
             iced::event::Status::Ignored,
             true,
+            None,
         ));
         assert!(app.ui_scale() > scale, "a repeated zoom key is delivered");
         assert!(app.theater.active);
@@ -1195,7 +1219,7 @@ mod cover_art {
     /// Seed a playing queue track whose large art is cached.
     fn seeded() -> crate::Nokkvi {
         let mut app = home_app();
-        app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Al")];
+        app.library.queue_songs = vec![make_queue_song("s1", "T", "A", "Al")].into();
         app.scrobble.tracked_song_id = Some("s1".to_string());
         app.artwork
             .large_artwork
@@ -1236,12 +1260,10 @@ mod cover_art {
 mod corner {
     use std::time::{Duration, Instant};
 
-    use nokkvi_data::types::player_settings::TheaterControls;
-
     use super::home_app;
     use crate::{
         app_message::{Message, TheaterMessage},
-        update::theater::{HIDE_DELAY, chrome_target},
+        update::theater::HIDE_DELAY,
         views::QueueMessage,
         widgets::context_menu::PanelMenuEntry,
     };
@@ -1273,11 +1295,11 @@ mod corner {
         let _ = app.update(Message::Theater(TheaterMessage::CornerHover(true)));
         assert!(app.theater.corner_hovered);
         let later = Instant::now() + HIDE_DELAY + Duration::from_millis(5);
-        assert!(chrome_target(
+        assert!(crate::update::theater::chrome_target(
             &app.theater,
             later,
-            false,
-            TheaterControls::AutoHide
+            app.open_menu.is_some(),
+            app.settings.theater_controls,
         ));
 
         let _ = app.update(Message::WindowUnfocused);
@@ -1472,7 +1494,7 @@ mod theater_lyrics {
         matched: bool,
     ) -> crate::Nokkvi {
         let mut app = super::home_app();
-        app.library.queue_songs = vec![super::make_queue_song("s1", "T", "A", "Al")];
+        app.library.queue_songs = vec![super::make_queue_song("s1", "T", "A", "Al")].into();
         app.scrobble.tracked_song_id = Some("s1".to_string());
         app.settings.lyrics_mode = mode;
         app.playback.playing = playing;

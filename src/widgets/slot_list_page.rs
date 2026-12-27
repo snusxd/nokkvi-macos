@@ -5,6 +5,8 @@
 
 use std::collections::BTreeSet;
 
+use nokkvi_data::utils::noun::Noun;
+
 use crate::widgets::{SlotListView, slot_list_view::HoveredSlot, view_header::SortMode};
 
 /// Common state shared by all slot-list-based views
@@ -88,6 +90,10 @@ pub enum SlotListPageMessage {
     ScrollDown,
     SetOffset(usize, iced::keyboard::Modifiers),
     ScrollSeek(usize),
+    /// Scroll a list layout by pixels (the wheel), leaving the cursor alone.
+    ScrollListBy(f32),
+    /// Scroll a list layout to a share of its length (the scrollbar).
+    ScrollListTo(f32),
     // Activation
     /// Play the centered item / selection. `true` forces a one-shot Shuffle Play
     /// (Ctrl+Enter); `false` lets the view honor the `enter_shuffle` setting.
@@ -96,6 +102,8 @@ pub enum SlotListPageMessage {
     // Selection
     SelectionToggle(usize),
     SelectAllToggle,
+    /// Select a run of rows (an album header's songs).
+    SelectRange(std::ops::Range<usize>, iced::keyboard::Modifiers),
     // Queue/refresh/center
     AddCenterToQueue,
     RefreshViewData,
@@ -155,6 +163,9 @@ impl SlotListPageMessage {
             | Self::ScrollDown
             | Self::SetOffset(..)
             | Self::ScrollSeek(_)
+            | Self::ScrollListBy(_)
+            | Self::ScrollListTo(_)
+            | Self::SelectRange(..)
             | Self::ActivateCenter(_)
             | Self::ClickPlay(_)
             | Self::SelectionToggle(_)
@@ -215,6 +226,17 @@ impl SelectAllState {
 
 /// Helper functions for common slot list page update logic
 impl SlotListPageState {
+    /// What a view with no rows says: that the search or the filter left none,
+    /// or that the library has none.
+    pub fn empty_message(&self, noun: Noun) -> String {
+        let what = noun.word(0);
+        if self.search_query.is_empty() && self.active_filter.is_none() {
+            format!("No {what} yet.")
+        } else {
+            format!("No {what} match your search.")
+        }
+    }
+
     /// Handle slot list navigation up
     pub fn handle_navigate_up(&mut self, total_items: usize) {
         self.slot_list.move_up(total_items);
@@ -251,6 +273,13 @@ impl SlotListPageState {
         self.slot_list.record_scroll();
     }
 
+    /// [`Self::handle_set_offset`] that centres the row in a list layout too
+    /// ([`SlotListView::centre_offset`]).
+    pub fn handle_centre_offset(&mut self, offset: usize, total_items: usize) {
+        self.slot_list.centre_offset(offset, total_items);
+        self.slot_list.record_scroll();
+    }
+
     /// Handle click-to-focus: highlight the item without moving the viewport.
     /// Sets `selected_offset` so the item gets center styling in-place.
     /// Handles Shift and Ctrl modifiers to manage the multi-selection set.
@@ -260,7 +289,7 @@ impl SlotListPageState {
         total_items: usize,
         modifiers: iced::keyboard::Modifiers,
     ) {
-        if offset >= total_items {
+        if offset >= self.slot_list.reach(total_items) {
             return;
         }
 
@@ -273,6 +302,7 @@ impl SlotListPageState {
         // Cmd+click on macOS (where Ctrl+click is a right click), Ctrl+click
         // elsewhere: `command()`.
         if modifiers.command() {
+            self.drop_missing_marker(total_items);
             // Toggle selection for clicked item
             if self.slot_list.selected_indices.contains(&offset) {
                 self.slot_list.selected_indices.remove(&offset);
@@ -323,6 +353,50 @@ impl SlotListPageState {
         }
     }
 
+    /// A click on a header: its rows select together. Ctrl adds them, or takes
+    /// them out when all are in already; Shift stretches the selection from
+    /// the anchor over them.
+    pub fn handle_range_click(
+        &mut self,
+        items: std::ops::Range<usize>,
+        total_items: usize,
+        modifiers: iced::keyboard::Modifiers,
+    ) {
+        if items.is_empty() || items.end > total_items {
+            return;
+        }
+        let list = &mut self.slot_list;
+        if modifiers.command() {
+            if items.clone().all(|i| list.selected_indices.contains(&i)) {
+                list.selected_indices.retain(|i| !items.contains(i));
+                if list.anchor_index.is_some_and(|i| items.contains(&i)) {
+                    list.anchor_index = None;
+                }
+                if list.selected_offset.is_some_and(|i| items.contains(&i)) {
+                    list.selected_offset = list
+                        .selected_indices
+                        .iter()
+                        .copied()
+                        .min_by_key(|&row| row.abs_diff(items.start));
+                }
+                return;
+            }
+        } else {
+            list.selected_indices.clear();
+        }
+        let (range, anchor) = match list.anchor_index {
+            Some(anchor) if modifiers.shift() => (
+                anchor.min(items.start)..items.end.max(anchor + 1).min(total_items),
+                anchor,
+            ),
+            _ => (items.clone(), items.start),
+        };
+        list.selected_indices.extend(range);
+        list.anchor_index = Some(anchor);
+        list.selected_offset = Some(items.start);
+        list.selected_offset_pinned = false;
+    }
+
     /// Clear current multi-selection and return true if anything was cleared.
     ///
     /// Drops `selected_indices` + `anchor_index` but KEEPS the focus-cursor
@@ -352,6 +426,32 @@ impl SlotListPageState {
         self.clear_selection_for_refresh();
         self.slot_list.viewport_offset =
             self.slot_list.viewport_offset.min(total.saturating_sub(1));
+    }
+
+    /// [`Self::settle_after_shrink`] for rows the user removed: `gone` of the
+    /// `before` rows shown. The cursor stays on its song, or goes to the one
+    /// that moved up into its place, so a second press takes the neighbour.
+    /// Several rows leave it at the first place they had; a list, whose
+    /// cursor always shows as one, keeps it on a song that is still there.
+    pub fn settle_after_removal(&mut self, gone: &BTreeSet<usize>, before: usize) {
+        let cursor = self.get_center_item_index(before);
+        let list = self.slot_list.list().is_some();
+        let total = before - gone.len();
+        self.settle_after_shrink(total);
+        let Some(&first) = gone.first() else {
+            return;
+        };
+        let row = cursor
+            .filter(|row| !gone.contains(row) && (list || gone.len() == 1))
+            .map_or(first, |row| row - gone.range(..row).count())
+            .min(total.saturating_sub(1));
+        if list {
+            self.slot_list.viewport_offset = row;
+        } else if self.slot_list.shows_item(row, total) {
+            self.slot_list.set_selected(row, total);
+        } else {
+            self.slot_list.set_offset(row, total);
+        }
     }
 
     /// Drop only the click-to-focus marker, keeping indices + anchor.
@@ -387,6 +487,7 @@ impl SlotListPageState {
             return;
         }
         self.slot_list.selected_offset = None;
+        self.drop_missing_marker(total_items);
         if self.slot_list.selected_indices.contains(&offset) {
             self.slot_list.selected_indices.remove(&offset);
             if self.slot_list.anchor_index == Some(offset) {
@@ -398,14 +499,25 @@ impl SlotListPageState {
         }
     }
 
+    /// A tick beside a plain click's marker makes that row a tick too, but not
+    /// one a list shows and has not loaded (`total_items` rows are): nothing
+    /// could be done with it.
+    fn drop_missing_marker(&mut self, total_items: usize) {
+        let list = &mut self.slot_list;
+        if list.reach(total_items) > total_items {
+            list.selected_indices.retain(|&row| row < total_items);
+        }
+    }
+
     /// Tri-state derived from `selected_indices` against the visible
-    /// (filtered) item count. Drives the column-header checkbox icon.
+    /// (filtered) item count. Drives the column-header checkbox icon. The rows
+    /// a list has not loaded are not ticked, so it is never `All` before they
+    /// are here.
     pub fn select_all_state(&self, total_items: usize) -> SelectAllState {
-        let count = self.slot_list.selected_indices.len();
-        if total_items == 0 || count == 0 {
+        if total_items == 0 || self.slot_list.selected_indices.is_empty() {
             SelectAllState::None
-        } else if count >= total_items
-            && (0..total_items).all(|i| self.slot_list.selected_indices.contains(&i))
+        } else if self.has_all_ticked(total_items)
+            && self.slot_list.reach(total_items) == total_items
         {
             SelectAllState::All
         } else {
@@ -413,26 +525,25 @@ impl SlotListPageState {
         }
     }
 
+    fn has_all_ticked(&self, total_items: usize) -> bool {
+        let ticked = &self.slot_list.selected_indices;
+        ticked.len() >= total_items && (0..total_items).all(|row| ticked.contains(&row))
+    }
+
     /// Header checkbox click. If every visible row is already selected, clear
     /// the selection; otherwise fill `selected_indices` with every visible
-    /// index. Anchor lands at index 0 so a subsequent shift+click extends from
+    /// index, the loaded ones in a list. Anchor lands at index 0 so a subsequent shift+click extends from
     /// the top; viewport offset is intentionally unchanged so toggling
     /// select-all does not jump the view.
     pub fn handle_select_all_toggle(&mut self, total_items: usize) {
         if total_items == 0 {
             return;
         }
-        match self.select_all_state(total_items) {
-            SelectAllState::All => {
-                self.clear_multi_selection();
-            }
-            SelectAllState::None | SelectAllState::Some => {
-                self.slot_list.selected_indices.clear();
-                for i in 0..total_items {
-                    self.slot_list.selected_indices.insert(i);
-                }
-                self.slot_list.anchor_index = Some(0);
-            }
+        if self.has_all_ticked(total_items) {
+            self.clear_multi_selection();
+        } else {
+            self.slot_list.selected_indices = (0..total_items).collect();
+            self.slot_list.anchor_index = Some(0);
         }
     }
 
@@ -607,6 +718,25 @@ impl SlotListPageState {
                 self.handle_scroll_seek(offset, total);
                 SlotListPageAction::None
             }
+            SlotListPageMessage::ScrollListBy(pixels) => {
+                self.slot_list.scroll_list_by(pixels);
+                self.slot_list.record_scroll();
+                SlotListPageAction::None
+            }
+            SlotListPageMessage::ScrollListTo(fraction) => {
+                self.slot_list.seek_list(fraction);
+                self.slot_list.record_scroll();
+                SlotListPageAction::None
+            }
+            SlotListPageMessage::SelectRange(items, mods) => {
+                let first = items.start;
+                self.handle_range_click(items, total, mods);
+                // A Ctrl+click that took the album out leaves the list still.
+                if self.slot_list.selected_indices.contains(&first) {
+                    self.slot_list.show_album(first);
+                }
+                SlotListPageAction::None
+            }
             SlotListPageMessage::SelectionToggle(offset) => {
                 self.handle_selection_toggle(offset, total);
                 SlotListPageAction::None
@@ -722,6 +852,33 @@ impl SlotListPageState {
         self.slot_list.selected_offset_pinned = false;
     }
 
+    /// Tick the rows a key just moved from `rows` to a block at `start`. The
+    /// cursor stays on its song (an album's first, after a click on its
+    /// header, so Enter plays from there), and a list shows the end of the
+    /// block that leads the way.
+    pub fn select_moved_block(&mut self, rows: &[usize], start: usize, up: bool, total: usize) {
+        let cursor = self.get_center_item_index(total);
+        let at = cursor.and_then(|cursor| rows.binary_search(&cursor).ok());
+        let block = start..start + rows.len();
+        let lead = if up { block.start } else { block.end - 1 };
+        self.slot_list
+            .step_offset_showing(start + at.unwrap_or(0), lead, total);
+        self.slot_list.anchor_index = Some(start);
+        self.slot_list.selected_indices = block.collect();
+    }
+
+    /// Tick the rows a drag just dropped, with the cursor on the first, and
+    /// show them.
+    pub fn select_dropped_rows(&mut self, rows: BTreeSet<usize>, total: usize) {
+        let (Some(&first), Some(&last)) = (rows.first(), rows.last()) else {
+            return;
+        };
+        self.slot_list.set_selected(first, total);
+        self.slot_list.anchor_index = Some(first);
+        self.slot_list.selected_indices = rows;
+        self.slot_list.show_dropped(first..last + 1);
+    }
+
     /// Resolve target indices for context menu batch operations.
     ///
     /// Evaluates the context menu click (preserving selection if the clicked item
@@ -754,6 +911,30 @@ impl SlotListPageState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A library with nothing in it was told that nothing matched a search
+    /// nobody had made.
+    #[test]
+    fn an_empty_library_does_not_speak_of_a_search() {
+        use nokkvi_data::types::filter::LibraryFilter;
+
+        let mut state = SlotListPageState::default();
+        assert_eq!(state.empty_message(Noun::PLAYLIST), "No playlists yet.");
+        state.search_query = "wa".to_string();
+        assert_eq!(
+            state.empty_message(Noun::PLAYLIST),
+            "No playlists match your search."
+        );
+        state.search_query.clear();
+        state.active_filter = Some(LibraryFilter::GenreId {
+            id: "g".to_string(),
+            name: "Ambient".to_string(),
+        });
+        assert_eq!(
+            state.empty_message(Noun::ALBUM),
+            "No albums match your search."
+        );
+    }
 
     #[test]
     fn test_slot_list_page_state_default() {

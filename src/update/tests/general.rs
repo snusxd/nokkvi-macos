@@ -163,7 +163,7 @@ fn send_raw_key(
     status: iced::event::Status,
 ) -> iced::Task<crate::Message> {
     app.update(crate::Message::RawKeyEvent(
-        key, None, modifiers, status, false,
+        key, None, modifiers, status, false, None,
     ))
 }
 
@@ -253,6 +253,51 @@ fn login_screen_suppresses_global_hotkeys() {
         !app.modes.random,
         "global hotkeys must not fire on the login screen"
     );
+}
+
+/// One press, one meaning: the Escape that closed a menu leaves the list under
+/// it where it was, and the next one is the list's again.
+#[test]
+fn an_escape_that_closed_a_menu_leaves_the_list_alone() {
+    let mut app = test_app();
+    app.screen = crate::Screen::Home;
+    app.current_view = View::Songs;
+    app.songs_page.common.slot_list.selected_indices.insert(3);
+    let mut escape = || {
+        let _ = app.handle_raw_key_event(
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            None,
+            iced::keyboard::Modifiers::default(),
+            iced::event::Status::Captured,
+        );
+        app.songs_page.common.slot_list.selected_indices.len()
+    };
+    crate::widgets::menu_dismiss::note_escape_taken();
+    assert_eq!(escape(), 1, "the menu took this one");
+    assert_eq!(escape(), 0, "the next clears the selection");
+}
+
+/// So too while Settings waits for a key: the wait goes on, and the next
+/// Escape ends it.
+#[test]
+fn an_escape_that_closed_a_menu_ends_no_hotkey_capture() {
+    let mut app = test_app();
+    app.screen = crate::Screen::Home;
+    app.current_view = View::Settings;
+    app.settings_page.capturing_hotkey =
+        Some(nokkvi_data::types::hotkey_config::HotkeyAction::TogglePlay);
+    let mut escape = || {
+        let _ = app.handle_raw_key_event(
+            iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            None,
+            iced::keyboard::Modifiers::default(),
+            iced::event::Status::Captured,
+        );
+        app.settings_page.capturing_hotkey.is_some()
+    };
+    crate::widgets::menu_dismiss::note_escape_taken();
+    assert!(escape(), "the menu took this one");
+    assert!(!escape(), "the next ends the wait");
 }
 
 #[test]
@@ -666,7 +711,7 @@ fn radios_play_filtered_station_plays_correct_station() {
         cover_art: None,
     };
 
-    app.library.radio_stations = vec![s1, s2];
+    app.library.radio_stations = vec![s1, s2].into();
 
     let _ = app.handle_radios(RadiosMessage::SlotList(
         crate::widgets::SlotListPageMessage::SearchQueryChanged("soma".to_string()),
@@ -731,7 +776,7 @@ fn genres_and_playlists_loaded_unauthorized_trigger_logout() {
 
     let mut app = test_app();
     app.screen = crate::Screen::Home;
-    let _ = app.handle_genres_loaded(Err(err()), 0, None);
+    let _ = app.handle_genres_loaded(Err(err()), 0, None, false);
     assert_eq!(app.screen, crate::Screen::Login, "genres");
 
     let mut app = test_app();
@@ -757,6 +802,7 @@ fn a_failed_genres_or_playlists_load_keeps_the_rows_and_toasts() {
         Err("API GET /api/genre failed with status 500: boom".into()),
         0,
         None,
+        false,
     );
     assert_eq!(app.screen, crate::Screen::Home);
     assert_eq!(app.library.genres.len(), 1, "the genre rows stay");
@@ -890,7 +936,7 @@ fn seed_session_bound_state(app: &mut crate::Nokkvi) {
 
     // View-page state that points into the library buffers.
     app.albums_page.expansion.expanded_id = Some("a1".into());
-    app.albums_page.expansion.children = vec![make_song("s1", "Song", "Artist")];
+    app.albums_page.expansion.children = vec![make_song("s1", "Song", "Artist")].into();
     app.artists_page.expansion.expanded_id = Some("ar1".into());
     app.albums_page.common.slot_list.selected_indices = [0, 2].into_iter().collect();
     app.albums_page.common.slot_list.anchor_index = Some(0);
@@ -1502,6 +1548,35 @@ fn similar_songs_failure_toasts_the_error_not_an_empty_result() {
             .iter()
             .any(|m| m.contains("No similar songs found"))
     );
+}
+
+/// A new search brings other songs: rows ticked among the old ones would stand
+/// for songs nobody picked, and Enter or Shift+A would take those.
+#[test]
+fn a_new_similar_search_forgets_the_ticked_rows() {
+    use crate::{
+        app_message::{FindMessage, Message},
+        state::SimilarSource,
+    };
+    let mut app = crate::test_helpers::similar_focused_over_a_queue();
+    let slots = &mut app.similar_page.common.slot_list;
+    slots.selected_indices = [1, 2].into();
+    slots.anchor_index = Some(1);
+    slots.viewport_offset = 2;
+    let _ = app.update(Message::Find(FindMessage::Similar {
+        id: "s1".into(),
+        seed_name: "Seed".into(),
+    }));
+    let songs = crate::test_helpers::songs_indexed(5);
+    let _ = app.update(Message::Find(FindMessage::Loaded(
+        app.similar_songs_generation.current(),
+        Ok(songs.into_iter().map(Into::into).collect()),
+        SimilarSource::SimilarTo("Seed".into()),
+    )));
+    let common = &app.similar_page.common;
+    assert!(common.slot_list.selected_indices.is_empty());
+    assert_eq!(common.slot_list.anchor_index, None);
+    assert_eq!(common.get_center_item_index(5), Some(0));
 }
 
 /// A rejected token on the similar read routes to the login screen.
