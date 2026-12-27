@@ -1,0 +1,6 @@
+[advisories]
+ignore = [
+    # zbus 5.x is Linux-only (D-Bus / MPRIS / ksni) and not compiled or linked on macOS;
+    # major bump to 6.x is blocked by upstream Cargo.toml and mpris-server/ksni.
+    "RUSTSEC-2026-0724",
+]
