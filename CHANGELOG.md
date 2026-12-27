@@ -4,11 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## v0.38.0-macos.1 — 2026-12-27
+
 ### Added
 
-- Added an Auto theme mode that follows the operating system's dark and light appearance automatically.
-- Split theme selection into separate Dark Theme and Light Theme pickers, each previewing its own dark or light palette.
-- Added a Show on Pause toggle under Playback → Discord to control whether Discord Rich Presence stays visible while paused.
+- Auto theme mode follows macOS dark and light appearance automatically.
+- Separate Dark Theme and Light Theme pickers let you preview and choose each palette independently.
+- Show on Pause toggle under Playback → Discord controls whether Discord Rich Presence stays visible while paused.
+
+### Changed
+
+- Syncs with upstream `main` through v0.38.0: Queue and Library list layouts, Skip Low-Rated Songs, Single View Button, typed Settings numbers, and seek fixes.
+- Preserves macOS fork features: CoreAudio playback, unified titlebar search, resizable Now Playing sidebar, Theater Mode overhaul, and Cmd shortcuts.
 
 ### Fixed
 
